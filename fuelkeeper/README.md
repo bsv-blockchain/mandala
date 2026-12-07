@@ -60,6 +60,10 @@ module rules, the same as `lib/` and `overlay-go/`:
   `p color <txid>v0`. Its customInstructions are the BRC-207 custody receipt
   `{version, assetId, derivationPrefix, derivationSuffix, senderIdentityKey}`.
 
+The schema replaces `key_id` with `fee_prefix` and `fee_suffix`.
+`CREATE TABLE IF NOT EXISTS` does not change an old table, so delete any
+pre-1Color `fuelkeeper.sqlite` (or drop the tables) before you start.
+
 The overlay on `master` has no `/fuel/*` routes, and no client on `master`
 builds a fuel pair. The keeper is not wired into a live flow today.
 
