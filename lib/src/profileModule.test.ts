@@ -35,12 +35,13 @@ import { createMandalaProfile } from './profile.js'
 import { createHostLedger } from './hostLedger.js'
 import { FakeWallet } from './__fixtures__/fakeWallet.js'
 import { fakeMandalaOverlay, type FakeMandalaOverlay } from './__fixtures__/fakeMandalaOverlay.js'
-import { heldAmount, makeProfileHolder, messageBus, suffixTag, type ProfileHolder } from './__fixtures__/profileHolder.js'
+import { heldAmount, makeProfileHolder, messageBus, type ProfileHolder } from './__fixtures__/profileHolder.js'
 
 const URL_ = 'https://mandala.test'
 const PRIV = new PrivateKey(5555)
 const K = PRIV.toPublicKey().toString()
-const SUFFIX_TAG = /^p color [0-9a-f]{64}$/
+// @bsv/color-permission-module 0.2.1+ files each output with its own tag: `p color ` and 32 random bytes as hex.
+const OUTPUT_TAG = /^p color [0-9a-f]{64}$/
 const DESCRIPTOR = { version: 1, params: { identityKey: K } }
 
 let overlay: FakeMandalaOverlay
@@ -117,7 +118,7 @@ describe('the issuer-v1 handler is the module\'s RequiredProfileHandler', () => 
 })
 
 describe('receipts through admitReceipt', () => {
-  it('a receipt the host verified online is credited settled, filed with its suffix tag', async () => {
+  it('a receipt the host verified online is credited settled, filed with its own output tag', async () => {
     const a = holder()
     const assetId = await funded(a)
     const [coin] = await a.coins(assetId)
@@ -125,7 +126,7 @@ describe('receipts through admitReceipt', () => {
     const s = await stored(a, coin.outpoint)
     expect(s.basket).toBe(colorBasket(assetId))
     expect(s.tags).not.toContain('color_offline')
-    expect(s.tags.filter(t => SUFFIX_TAG.test(t))).toEqual([suffixTag(s.custody.derivationSuffix)])
+    expect(s.tags.filter(t => OUTPUT_TAG.test(t))).toHaveLength(1)
     expect((await a.ledger.get(coin.outpoint.split('.')[0]))?.state).toBe('settled')
     expect(await balance(a, assetId)).toBe('1000')
     expect(await balance(a, assetId, true)).toBe('0')
@@ -143,7 +144,7 @@ describe('receipts through admitReceipt', () => {
     expect(await b.coins(assetId)).toEqual([{ outpoint: `${h1.txid}.0`, amount: 400n, offline: true }])
     const s = await stored(b, `${h1.txid}.0`)
     expect(s.tags).toContain('color_offline')
-    expect(s.tags.filter(t => SUFFIX_TAG.test(t))).toEqual([suffixTag(h1.receipt.derivationSuffix)])
+    expect(s.tags.filter(t => OUTPUT_TAG.test(t))).toHaveLength(1)
     expect(await balance(b, assetId, true)).toBe('400')
 
     overlay.offline = false
@@ -198,7 +199,7 @@ describe('receipts through admitReceipt', () => {
 })
 
 describe('plain-noSend hand-over', () => {
-  it('keeps token change inside the transaction, tagged color_offline with its suffix tag, and never submits', async () => {
+  it('keeps token change inside the transaction, tagged color_offline with its own output tag, and never submits', async () => {
     const a = holder()
     const b = holder()
     const assetId = await funded(a)
@@ -217,7 +218,7 @@ describe('plain-noSend hand-over', () => {
     const change = await stored(a, `${h.txid}.1`)
     expect(change.basket).toBe(colorBasket(assetId))
     expect(change.tags).toContain('color_offline')
-    expect(change.tags.filter(t => SUFFIX_TAG.test(t))).toEqual([suffixTag(change.custody.derivationSuffix)])
+    expect(change.tags.filter(t => OUTPUT_TAG.test(t))).toHaveLength(1)
     expect(await a.coins(assetId)).toEqual([{ outpoint: `${h.txid}.1`, amount: 600n, offline: true }])
     // Never submitted by the module; the wallet holds it as noSend.
     expect(overlay.submissions.length).toBe(before)
@@ -235,13 +236,13 @@ describe('plain-noSend hand-over', () => {
     expect(await a.coins(assetId)).toEqual([{ outpoint: `${h.txid}.1`, amount: 600n, offline: false }])
   })
 
-  it('an output without its suffix tag is never selected (#1338), and nothing is reserved', async () => {
+  it('an output without its output tag is never selected (#1338), and nothing is reserved', async () => {
     const a = holder()
     const b = holder()
     const assetId = await funded(a)
     const [coin] = await a.coins(assetId)
     const o = a.fake.outputs.get(coin.outpoint)!
-    o.tags = o.tags.filter(t => !SUFFIX_TAG.test(t))
+    o.tags = o.tags.filter(t => !OUTPUT_TAG.test(t))
     await expect(sendHandover({ wallet: a.wallet, hostWallet: a.hostWallet, ledger: a.ledger, identityKey: a.identityKey, assetId, amount: 400n, recipientKey: b.identityKey }))
       .rejects.toThrow(/insufficient spendable balance/)
     expect(o.reservedBy).toBeUndefined()

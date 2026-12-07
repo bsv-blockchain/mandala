@@ -1,5 +1,5 @@
 /**
- * Pins the @bsv/mandala 0.5.0 surface the console consumes (contract §8.1, §9).
+ * Pins the @bsv/mandala 0.5.1 surface the console consumes (contract §8.1, §9).
  * This file is the arbiter under the plan's lib-mismatch policy: a missing
  * §8.1 name means lib/dist is stale or P-LIB has not landed.
  */
@@ -13,9 +13,9 @@ const pkgOf = (name: string): { version: string } =>
 const sdkPkg = pkgOf('@bsv/sdk'), tplPkg = pkgOf('@bsv/templates'), libPkg = pkgOf('@bsv/mandala')
 const ID = 'a'.repeat(64) + '_0'
 it('resolves the published stack', () => {
-  expect(sdkPkg.version).toBe('4.0.1'); expect(tplPkg.version).toMatch(/^2\.2\./); expect(libPkg.version).toBe('0.5.0')
+  expect(sdkPkg.version).toMatch(/^4\.2\./); expect(tplPkg.version).toMatch(/^2\.3\./); expect(libPkg.version).toBe('0.5.1')
 })
-it('locks exactly one @bsv/sdk (npm ^4.0.0) and one @bsv/templates (npm ^2.2.0) (contract §9)', () => {
+it('locks exactly one @bsv/sdk (npm ^4.2.2) and one @bsv/templates (npm ^2.3.0) (contract §9)', () => {
   const read = (rel: string) => JSON.parse(readFileSync(new URL(rel, import.meta.url), 'utf8'))
   const lock: { packages: Record<string, { version?: string, resolved?: string }> } = read('../package-lock.json')
   const manifest: { overrides?: Record<string, string> } = read('../package.json')
@@ -26,10 +26,10 @@ it('locks exactly one @bsv/sdk (npm ^4.0.0) and one @bsv/templates (npm ^2.2.0) 
     expect(manifest.overrides?.[name]).toBe(`$${name}`)
   }
   const deps = (manifest as { dependencies: Record<string, string> }).dependencies
-  expect(deps['@bsv/sdk']).toBe('^4.0.0')
-  expect(lock.packages['node_modules/@bsv/sdk'].resolved).toBe('https://registry.npmjs.org/@bsv/sdk/-/sdk-4.0.1.tgz')
-  expect(deps['@bsv/templates']).toBe('^2.2.0')
-  expect(lock.packages['node_modules/@bsv/templates'].resolved).toBe('https://registry.npmjs.org/@bsv/templates/-/templates-2.2.0.tgz')
+  expect(deps['@bsv/sdk']).toBe('^4.2.2')
+  expect(lock.packages['node_modules/@bsv/sdk'].resolved).toMatch(/^https:\/\/registry\.npmjs\.org\/@bsv\/sdk\/-\/sdk-4\.2\.\d+\.tgz$/)
+  expect(deps['@bsv/templates']).toBe('^2.3.0')
+  expect(lock.packages['node_modules/@bsv/templates'].resolved).toMatch(/^https:\/\/registry\.npmjs\.org\/@bsv\/templates\/-\/templates-2\.3\.\d+\.tgz$/)
   // The console never reaches lib/profile.js (wallet hosts register the module), and no vendored ts-stack build remains.
   expect(deps['@bsv/color-permission-module']).toBeUndefined()
   for (const build of ['4fa68e7', '993c98b']) expect(JSON.stringify(manifest) + JSON.stringify(lock)).not.toContain(build)
