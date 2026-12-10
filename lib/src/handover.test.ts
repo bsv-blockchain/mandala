@@ -449,6 +449,53 @@ describe('settleHandover', () => {
     expect(submitToOverlay).not.toHaveBeenCalled()
   })
 
+  // Review P2-6: the settle commit point reads its 'accepted' entry back too.
+  const acceptedRefused = (minimalFits: boolean): void => {
+    const mem = memoryStorage()
+    configureStorage({
+      ...mem,
+      setItem: async (k: string, v: string) => {
+        const e = JSON.parse(v)
+        if (k.startsWith('mandala.txJournal.') && e.stage === 'accepted' && (!minimalFits || e.offChainHex != null)) throw new Error('disk full')
+        await mem.setItem(k, v)
+      }
+    })
+  }
+
+  it("an 'accepted' write that does not land retries a minimal entry before anything else", async () => {
+    acceptedRefused(true)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      vi.mocked(submitToOverlay).mockResolvedValue(await admittedFor(h.txid))
+      // The background broadcast fails, so the entry it would clear stays.
+      wallet.state.broadcast = async () => { throw new Error('net down') }
+      expect(await settle()).toMatchObject({ status: 'admitted' })
+      await vi.waitFor(() => expect(wallet.createAction.mock.calls.some(c => c[0].options?.sendWith != null)).toBe(true))
+      const entry = await journalGet(h.txid)
+      expect(entry).toMatchObject({ stage: 'accepted', admissionIdentityKey: OVERLAY_KEY })
+      expect(entry?.offChainHex).toBeUndefined()
+    } finally {
+      configureStorage(null)
+      warn.mockRestore()
+    }
+  })
+
+  it("no 'accepted' entry lands: broadcasts in the foreground, and a failed broadcast rejects as committed", async () => {
+    acceptedRefused(false)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      vi.mocked(submitToOverlay).mockResolvedValue(await admittedFor(h.txid))
+      wallet.state.broadcast = async () => { throw new Error('net down') }
+      await expect(settle()).rejects.toMatchObject({ name: 'AcceptedNotDurableError', committed: true, txid: h.txid })
+      expect(wallet.abortAction).not.toHaveBeenCalled()
+      wallet.state.broadcast = async () => ({ sendWithResults: [{ txid: h.txid, status: 'unproven' }] })
+      expect(await settle()).toMatchObject({ status: 'admitted' })
+    } finally {
+      configureStorage(null)
+      warn.mockRestore()
+    }
+  })
+
   it('a retryable verdict ⇒ retry, attempts+1, never aborts', async () => {
     vi.mocked(submitToOverlay).mockRejectedValue(new OverlayRefusedError({ code: 'ERR_FROZEN', httpStatus: 409 }))
     expect(await settle()).toEqual({ status: 'retry', code: 'ERR_FROZEN' })

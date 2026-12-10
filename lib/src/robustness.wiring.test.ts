@@ -32,7 +32,7 @@ function fn (src: string, name: string): string {
 
 /** Every journal write the crash windows depend on (D3c). */
 const JOURNAL_CALLS = [
-  'journalPut(', 'journalRemove(', 'journalIntentBegin(', 'journalIntentEnd(', 'journalPromoteSigned(',
+  'journalPut(', 'journalAccepted(', 'journalRemove(', 'journalIntentBegin(', 'journalIntentEnd(', 'journalPromoteSigned(',
   'notifyPut(', 'notifyPutIntent(', 'notifyRemove(', 'blindingPut(', 'blindingReserve(', 'blindingCommit('
 ]
 const JOURNAL_FILES = ['overlay.ts', 'handover.ts', 'payout.ts', 'assets.ts', 'reconcile.ts', 'notifyJournal.ts', 'receipt.ts']
@@ -170,7 +170,8 @@ describe('robustness wiring (lib source)', () => {
 
   it("(10) D3c: the 'accepted' write is awaited before the background broadcast; every journal call is awaited", () => {
     const s = code('overlay.ts')
-    const put = s.search(/await journalPut\(\{\s*txid: signed\.txid,\s*stage: 'accepted'/)
+    expect(s).toMatch(/const acceptedEntry: JournalEntry = \{\s*txid: signed\.txid,\s*stage: 'accepted'/)
+    const put = s.indexOf('await journalAccepted(acceptedEntry)')
     const broadcast = s.indexOf('broadcastAcceptedTx(wallet, signed.txid)')
     expect(put).toBeGreaterThan(-1)
     expect(broadcast).toBeGreaterThan(put)

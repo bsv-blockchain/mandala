@@ -4,6 +4,7 @@ import {
 } from './reconcile.js'
 import { journalPut, journalList, journalListStranded, journalClear, JournalEntry } from './txJournal.js'
 import { configureMandala } from './constants.js'
+import { configureStorage, getStorage, memoryStorage } from './storage.js'
 import { Beef, LockingScript, Transaction, Utils } from '@bsv/sdk'
 import { OVERLAY_KEY, signedSteak } from './__fixtures__/overlaySigner.js'
 import { colorTopic } from './naming.js'
@@ -324,6 +325,31 @@ describe('reconcileWallet — retryable entries (§9.11)', () => {
       outputsToAdmit: [0, 2]
     }])
     expect(wallet.abortAction).not.toHaveBeenCalled()
+  })
+
+  // Review P2-6: the re-submit commit point reads its 'accepted' entry back.
+  // When it did not land, no host drain can see it, so the lib broadcasts it
+  // itself even under { broadcast: false }, and never aborts it.
+  it("an accepted re-submit whose 'accepted' entry does not land is broadcast here, even with broadcast: false", async () => {
+    await journalPut(retryableEntry())
+    const mem = memoryStorage()
+    for (const k of await getStorage().keys('')) { const v = await getStorage().getItem(k); if (v != null) await mem.setItem(k, v) }
+    configureStorage({ ...mem, setItem: async (k, v) => { if (JSON.parse(v).stage === 'accepted') throw new Error('disk full'); await mem.setItem(k, v) } })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      respond(200, await signedSteak(SUBJECT_TXID, { tm_mandala: [0] }))
+      const wallet = mkWallet()
+      const r = await reconcileWallet(wallet as any, { broadcast: false, sweep: false })
+      expect(r.resubmitted).toEqual(['held'])
+      expect(wallet.createAction).toHaveBeenCalledWith({
+        description: 'broadcast overlay-accepted tx',
+        options: { sendWith: ['held'], acceptDelayedBroadcast: false }
+      })
+      expect(wallet.abortAction).not.toHaveBeenCalled()
+    } finally {
+      configureStorage(null)
+      warn.mockRestore()
+    }
   })
 
   it('a still-retryable refusal keeps the entry (attempts++, code refreshed) and blocks the sweep', async () => {

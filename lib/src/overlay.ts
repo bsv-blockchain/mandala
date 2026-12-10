@@ -5,7 +5,7 @@ import {
 import { verifyAdmission } from './admission.js'
 import { type Attestation, attestationFromSteak, verifyAttestation } from './attestation.js'
 import { isColorTopic } from './naming.js'
-import { journalGet, journalPut, journalRemove } from './txJournal.js'
+import { journalGet, journalPut, journalRemove, type JournalEntry } from './txJournal.js'
 
 /**
  * The verified primary STEAK entry of a submit (contract gap G8: C§8.1 types
@@ -574,8 +574,23 @@ async function journalLanded (txid: string, stage: string): Promise<boolean> {
   }
 }
 
+/**
+ * Write an 'accepted' entry and read it back (journalPut swallows a store
+ * failure, S14). If it did not land, retry once with a minimal entry (no
+ * linkage or submit bytes): reconcile needs only the txid, reference and σ to
+ * rebroadcast. False when neither landed; the caller must then broadcast in
+ * the foreground (broadcastUnjournaled), since nothing else can see the tx.
+ */
+export async function journalAccepted (entry: JournalEntry): Promise<boolean> {
+  await journalPut(entry)
+  if (await journalLanded(entry.txid, 'accepted')) return true
+  const { offChainHex: _offChain, submit: _submit, ...minimal } = entry
+  await journalPut(minimal)
+  return await journalLanded(entry.txid, 'accepted')
+}
+
 /** The foreground broadcast of an admitted tx that has no journal entry; throws AcceptedNotDurableError unless it is posted. */
-async function broadcastUnjournaled (wallet: WalletInterface, txid: string, reference?: string): Promise<void> {
+export async function broadcastUnjournaled (wallet: WalletInterface, txid: string, reference?: string): Promise<void> {
   console.warn(`[mandala] the 'accepted' journal entry for ${txid} was not stored; broadcasting before resolving`)
   // Until it is posted, this process's reconcile sweep must not abort it.
   markUnjournaledAdmitted(txid, reference)
@@ -746,36 +761,25 @@ export async function submitAndBroadcast (
   // is forbidden), but it lets a host — and the reconcile sweep — recognise the
   // noSend action behind this txid as one the lib still owns.
   const linkageReceipt = offChainValues != null ? { offChainHex: Utils.toHex(offChainValues) } : {}
-  await journalPut({
+  const acceptedEntry: JournalEntry = {
     txid: signed.txid,
     stage: 'accepted',
     at: Date.now(),
     ...(reference != null ? { reference } : {}),
     ...linkageReceipt,
     ...admissionReceipt(admitted)
-  })
+  }
   // S14: journalPut swallows a store failure (a full localStorage quota), so
-  // read the entry back, as sendHandover does. Without it nothing could retry
+  // read the entry back (and retry a minimal one), as sendHandover does. Without it nothing could retry
   // a failed background broadcast, and the reconcile sweep could later abort
   // the unrecorded noSend action the overlay already counts. Failing or
   // aborting here is wrong too: the overlay has folded the tx in (and, with
   // Arcade configured, broadcasts it itself). So broadcast in the foreground:
   // a proven post leaves nothing to recover; anything else is reported as
   // committed (never re-run the operation) with the txid to broadcast.
-  if (!await journalLanded(signed.txid, 'accepted')) {
-    // A minimal entry (no linkage bytes) may still fit; reconcile only needs
-    // the txid to rebroadcast, and σ is kept.
-    await journalPut({
-      txid: signed.txid,
-      stage: 'accepted',
-      at: Date.now(),
-      ...(reference != null ? { reference } : {}),
-      ...admissionReceipt(admitted)
-    })
-    if (!await journalLanded(signed.txid, 'accepted')) {
-      await broadcastUnjournaled(wallet, signed.txid, reference)
-      return admitted
-    }
+  if (!await journalAccepted(acceptedEntry)) {
+    await broadcastUnjournaled(wallet, signed.txid, reference)
+    return admitted
   }
   void broadcastAcceptedTx(wallet, signed.txid)
     .then(async posted => {
