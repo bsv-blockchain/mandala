@@ -64,6 +64,8 @@ silent 0 or a truncated value.
 | `POST /arc-ingest` | Arcade callback token | Mounted only with Arcade and a non-empty token. |
 | `GET /health`, `/health/live`, `/health/ready` | public | Readiness includes the `mandala-owner-index` check. |
 
+A 5xx answer carries a fixed description (for example `admission record lookup failed`, `lookup unavailable: <service>`, `{"error":"internal error"}` on the admin routes); the underlying Mongo or engine error goes to the server log only. 4xx verdict descriptions are unchanged. A panic answers 500 `ERR_UNAVAILABLE` and logs its stack.
+
 | Variable | Required | Meaning |
 |---|---|---|
 | `NODE_NAME` | yes | Database `<NODE_NAME>_lookup_services`. Use a fresh name (e.g. `mandala_1color`); never reuse `mandala`, `mandala162` or `mandala_q3`, and never drop an existing database. An old-format database fails closed on every amount read. |

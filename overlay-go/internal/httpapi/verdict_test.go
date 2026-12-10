@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
+	"github.com/bsv-blockchain/go-sdk/transaction"
 
 	"github.com/sirdeggen/mandala/overlay-go/internal/mandala"
 )
@@ -75,11 +76,15 @@ func TestVerdictForSubmitError(t *testing.T) {
 		{"code outside the table", &mandala.RejectError{Code: "ERR_FUEL", Reason: "no fuel", Topic: testTopicA}, 400, CodeShape, "no fuel", testTopicA, "", false},
 		{"engine unknown topic", engine.ErrUnknownTopic, 400, CodeShape, "unknown-topic", "", "", false},
 		{"wrapped unknown topic", fmt.Errorf("submit: %w", engine.ErrUnknownTopic), 400, CodeShape, "unknown-topic", "", "", false},
-		{"dependency fault", errors.New("mongo down"), 503, CodeUnavailable, "mongo down", "", "", false},
+		{"dependency fault", errors.New("mongo down"), 503, CodeUnavailable, "service unavailable; retry", "", "", false},
+		{"broadcast failure", &transaction.BroadcastFailure{Code: "REJECTED", Description: "arcade said no"}, 503, CodeUnavailable, "transaction broadcast failed; retry", "", "", false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			sv := VerdictForSubmitError(c.err)
+			if !sv.Typed && sv.Verdict.HTTP >= 500 && sv.Cause != c.err {
+				t.Fatalf("Cause = %v, want the error itself for the log", sv.Cause)
+			}
 			if sv.Verdict.HTTP != c.http || sv.Verdict.Code != c.code || sv.Description != c.desc || sv.Topic != c.topic || sv.SpendTxid != c.spend || sv.Typed != c.typedV {
 				t.Fatalf("verdict = %+v, want HTTP %d %s %q topic %q spend %q typed %v", sv, c.http, c.code, c.desc, c.topic, c.spend, c.typedV)
 			}

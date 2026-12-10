@@ -77,7 +77,7 @@ func TestRegistry_EmptyIsAnArray(t *testing.T) {
 func TestRegistry_StoreFaultAndNilStoreAre500(t *testing.T) {
 	app := newServer(&stubSubmitter{}, &stubLookuper{}, &stubAdminStore{err: errors.New("boom")}, nil)
 	resp := doRequest(t, app, httptest.NewRequest(http.MethodGet, "/admin/registry", nil))
-	if body := decodeJSON(t, resp); resp.StatusCode != 500 || body["error"] != "boom" {
+	if body := decodeJSON(t, resp); resp.StatusCode != 500 || body["error"] != "internal error" {
 		t.Fatalf("store fault: %d %v", resp.StatusCode, body)
 	}
 	app = newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil)

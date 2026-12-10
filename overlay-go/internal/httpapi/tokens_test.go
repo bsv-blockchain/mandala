@@ -175,10 +175,10 @@ func TestTokenRoutesAnswer500OnAStoreFault(t *testing.T) {
 	f := newServer(nil, nil, st, nil, WithTokenHosting(tokHosting(tokA)))
 	for _, route := range tokIDRoutes {
 		code, _, body := tokGet(t, f, fmt.Sprintf(route, tokA), nil)
-		tokRequireJSON(t, code, body, 500, `{"error":"mongo down"}`)
+		tokRequireJSON(t, code, body, 500, `{"error":"internal error"}`)
 	}
 	code, _, body := tokGet(t, f, "/admin/tokens", nil)
-	tokRequireJSON(t, code, body, 500, `{"error":"mongo down"}`)
+	tokRequireJSON(t, code, body, 500, `{"error":"internal error"}`)
 }
 
 type tokListEntry struct {
@@ -522,7 +522,7 @@ func TestAuthoritiesBeefServesOnlyATokenTopicCopy(t *testing.T) {
 
 	faulty := newServer(nil, nil, &tokStubStore{}, nil, WithOutputBeefWhere(tokBeefWhere(nil, errors.New("engine down"))))
 	code, _, body = tokGet(t, faulty, "/admin/authorities/beef/"+deployTx, nil)
-	tokRequireJSON(t, code, body, 500, `{"error":"engine down"}`)
+	tokRequireJSON(t, code, body, 500, `{"error":"internal error"}`)
 	none := newServer(nil, nil, &tokStubStore{}, nil)
 	code, _, body = tokGet(t, none, "/admin/authorities/beef/"+deployTx, nil)
 	tokRequireJSON(t, code, body, 500, `{"error":"engine store unavailable"}`)

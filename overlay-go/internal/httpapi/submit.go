@@ -113,6 +113,12 @@ func submitHandler(d submitDeps) fiber.Handler {
 
 		// 5. Script-rules parity with TS; never persisted.
 		if cerr := wiring.CheckChronicleSighashRule(beef); cerr != nil {
+			// The rule's own refusal text is fixed and says what to fix; anything else (a recovered interpreter
+			// panic) is logged, not echoed.
+			var chronicle *wiring.ChronicleSighashError
+			if !errors.As(cerr, &chronicle) {
+				return verdictResponse(c, verdictUnavailable, logCause(c, "script rules check failed", cerr), "")
+			}
 			return verdictResponse(c, verdictUnavailable, cerr.Error(), "")
 		}
 
@@ -122,7 +128,7 @@ func submitHandler(d submitDeps) fiber.Handler {
 		if d.prepare != nil {
 			var err error
 			if compensate, restore, err = d.prepare(ctx, beef, topics); err != nil {
-				return verdictResponse(c, verdictUnavailable, "broadcast-failure compensation unavailable: "+err.Error(), "")
+				return verdictResponse(c, verdictUnavailable, logCause(c, "broadcast-failure compensation unavailable", err), "")
 			}
 		}
 
@@ -130,7 +136,7 @@ func submitHandler(d submitDeps) fiber.Handler {
 		if d.recorder != nil && sigmaSubmit {
 			if err := d.recorder.RecordAdmission(ctx, mandala.AdmissionRecord{Txid: txid, Topics: topics, Restore: restore, Pending: true}); err != nil {
 				log.Printf("submit: provisional admission record write for %s failed: %v", txid, err)
-				return verdictResponse(c, verdictUnavailable, "provisional admission record write failed: "+err.Error(), "")
+				return verdictResponse(c, verdictUnavailable, "provisional admission record write failed", "")
 			}
 		}
 
@@ -150,6 +156,9 @@ func submitHandler(d submitDeps) fiber.Handler {
 				}
 			}
 			sv := VerdictForSubmitError(err)
+			if sv.Cause != nil {
+				log.Printf("submit: %s failed: %v", txid, sv.Cause)
+			}
 			if sv.Persistable() && d.recorder != nil && txidErr == nil {
 				if perr := d.recorder.MarkRefused(ctx, mandala.Refusal{
 					Txid: txid, Code: sv.Verdict.Code, Description: sv.Description, SpendTxid: sv.SpendTxid, PayloadHash: payloadHash, Topic: sv.Topic,
@@ -168,7 +177,7 @@ func submitHandler(d submitDeps) fiber.Handler {
 		if txidErr == nil && d.proof != nil && emptyUncoveredSigmaEntry(steak, known) {
 			proof, err := d.proof(ctx, txid)
 			if err != nil {
-				return verdictResponse(c, verdictUnavailable, "applied-transaction lookup failed: "+err.Error(), "")
+				return verdictResponse(c, verdictUnavailable, logCause(c, "applied-transaction lookup failed", err), "")
 			}
 			known.proof = proof
 		}
@@ -178,7 +187,7 @@ func submitHandler(d submitDeps) fiber.Handler {
 				Txid: txid, Topics: topics, Admissions: admissions, AdmissionIdentityKey: ident, Restore: restore,
 			}); err != nil {
 				log.Printf("submit: admission record write for %s failed: %v", txid, err)
-				return verdictResponse(c, verdictUnavailable, "admission record write failed: "+err.Error(), "")
+				return verdictResponse(c, verdictUnavailable, "admission record write failed", "")
 			}
 		}
 		return c.Status(fiber.StatusOK).JSON(entries)
@@ -277,7 +286,7 @@ func serveKnownVerdict(c *fiber.Ctx, ctx context.Context, d submitDeps, txid, pa
 	if d.recorder != nil {
 		record, err := d.recorder.GetAdmission(ctx, txid)
 		if err != nil {
-			return true, k, verdictResponse(c, verdictUnavailable, "admission record lookup failed: "+err.Error(), "")
+			return true, k, verdictResponse(c, verdictUnavailable, logCause(c, "admission record lookup failed", err), "")
 		}
 		if record != nil {
 			if record.EvictedAt != "" {
@@ -294,7 +303,7 @@ func serveKnownVerdict(c *fiber.Ctx, ctx context.Context, d submitDeps, txid, pa
 	if d.proof != nil {
 		proof, err := d.proof(ctx, txid)
 		if err != nil {
-			return true, k, verdictResponse(c, verdictUnavailable, "applied-transaction lookup failed: "+err.Error(), "")
+			return true, k, verdictResponse(c, verdictUnavailable, logCause(c, "applied-transaction lookup failed", err), "")
 		}
 		k.proof = proof
 	}
@@ -324,7 +333,7 @@ func serveKnownVerdict(c *fiber.Ctx, ctx context.Context, d submitDeps, txid, pa
 	if d.recorder != nil && len(finalize) > 0 {
 		if err := d.recorder.RecordAdmission(ctx, mandala.AdmissionRecord{Txid: txid, Topics: topics, Admissions: finalize, AdmissionIdentityKey: ident}); err != nil {
 			log.Printf("submit: finalizing the admission record of %s from the applied proof failed: %v", txid, err)
-			return true, k, verdictResponse(c, verdictUnavailable, "admission record write failed: "+err.Error(), "")
+			return true, k, verdictResponse(c, verdictUnavailable, "admission record write failed", "")
 		}
 	}
 	return true, k, c.Status(fiber.StatusOK).JSON(body)
@@ -518,7 +527,7 @@ func submitGateMiddleware(g SubmitGate) fiber.Handler {
 		}
 		release, err := g.Enter(c.UserContext())
 		if err != nil {
-			return verdictResponse(c, hostRuleVerdict(mandala.CodeUnavailable), "maintenance gate unavailable: "+err.Error(), "")
+			return verdictResponse(c, hostRuleVerdict(mandala.CodeUnavailable), logCause(c, "maintenance gate unavailable", err), "")
 		}
 		defer release()
 		return c.Next()
@@ -575,6 +584,9 @@ func submitHostRulesMiddleware(h hostRules) fiber.Handler {
 		admit, err := h.precheck(ctx, parsed, txHash)
 		if err != nil {
 			sv := VerdictForSubmitError(err)
+			if sv.Cause != nil {
+				log.Printf("submit: registry precheck of %s failed: %v", txid, sv.Cause)
+			}
 			if sv.Persistable() && h.rec != nil {
 				if perr := h.rec.MarkRefused(ctx, mandala.Refusal{
 					Txid:        txid,
@@ -595,7 +607,7 @@ func submitHostRulesMiddleware(h hostRules) fiber.Handler {
 		// Shared gate slot held (step 0) → registrar mutex (inside Ensure). A false result (allowlisted out) falls
 		// through to the pre-check, which answers 400 unknown-topic: tm_color_<txid>_0 and writes nothing.
 		if _, err := h.registrar.Ensure(tokenID); err != nil {
-			return verdictResponse(c, hostRuleVerdict(mandala.CodeUnavailable), "token topic registration failed: "+err.Error(), "")
+			return verdictResponse(c, hostRuleVerdict(mandala.CodeUnavailable), logCause(c, "token topic registration failed", err), "")
 		}
 		return c.Next()
 	}

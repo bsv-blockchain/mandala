@@ -114,7 +114,7 @@ func arcIngestHandler(h MerkleProofHandler, callbackToken string, evict EvictTx)
 				// 4xx/5xx-final answer would have Arcade give up on a callback
 				// that must not be lost.
 				log.Printf("arc-ingest: eviction for terminal status %q txid %s failed (nothing stamped, inputs still spent): %v", body.TxStatus, body.Txid, err)
-				return errorResponse(c, fiber.StatusServiceUnavailable, "failed to evict transaction: "+err.Error())
+				return errorResponse(c, fiber.StatusServiceUnavailable, "failed to evict transaction")
 			} else {
 				log.Printf("arc-ingest: terminal status %q for txid %s — applied transaction evicted (outpoints=%d tokenRows=%d alreadyEvicted=%v)",
 					body.TxStatus, body.Txid, outcome.RestoredOutpoints, outcome.RestoredTokenRows, outcome.AlreadyEvicted)

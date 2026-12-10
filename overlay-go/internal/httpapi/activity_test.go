@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -140,4 +141,29 @@ func TestActivityRouteIsGatedAndMountedOnlyWithWithActivity(t *testing.T) {
 	if code, _ = actGet(t, bare, "/admin/activity", nil); code != 404 {
 		t.Fatalf("without WithActivity: %d, want the 404 catch-all", code)
 	}
+}
+
+// faultLinkage fails every read with a driver-looking error.
+type faultLinkage struct{}
+
+func (faultLinkage) ListLinkage(context.Context, int64, *time.Time) ([]mandala.LinkageRecord, error) {
+	return nil, fmt.Errorf("connection(mongodb:27017[-3]) incomplete read of message header: EOF")
+}
+
+func (faultLinkage) FindLinkageByOutpoints(context.Context, []mandala.Outpoint) ([]mandala.LinkageRecord, error) {
+	return nil, nil
+}
+
+// S19: a store fault answers a generic 500, never the driver's text.
+func TestActivityStoreFaultHidesTheCause(t *testing.T) {
+	app := newServer(&stubSubmitter{}, nil, nil, nil, WithActivity(faultLinkage{}, func(context.Context, []string) (map[string]string, error) { return nil, nil }))
+	resp := doRequest(t, app, httptestGet("/admin/activity"))
+	raw := string(readRawBody(t, resp))
+	if resp.StatusCode != http.StatusInternalServerError || strings.TrimSpace(raw) != `{"error":"internal error"}` {
+		t.Fatalf("%d %s", resp.StatusCode, raw)
+	}
+}
+
+func httptestGet(path string) *http.Request {
+	return httptest.NewRequest(http.MethodGet, path, nil)
 }

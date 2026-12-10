@@ -447,8 +447,8 @@ func TestSubmit_NonVerdictEngineErrorIs503Unavailable(t *testing.T) {
 		t.Fatalf("status = %d, want 503", resp.StatusCode)
 	}
 	body := decodeJSON(t, resp)
-	if body["status"] != "error" || body["code"] != CodeUnavailable || body["retryable"] != true || body["description"] != "mongo down" {
-		t.Fatalf("body = %v, want ERR_UNAVAILABLE retryable \"mongo down\"", body)
+	if body["status"] != "error" || body["code"] != CodeUnavailable || body["retryable"] != true || body["description"] != "service unavailable; retry" {
+		t.Fatalf("body = %v, want ERR_UNAVAILABLE retryable with a generic description (S19: never the Mongo text)", body)
 	}
 }
 
@@ -543,8 +543,8 @@ func TestSubmit_BroadcastFailureRunsCompensation(t *testing.T) {
 		t.Fatalf("status = %d, want 503 (a broadcast failure is retryable, not a verdict)", resp.StatusCode)
 	}
 	body := decodeJSON(t, resp)
-	if body["status"] != "error" {
-		t.Fatalf("body = %v, want status:error", body)
+	if body["status"] != "error" || body["description"] != "transaction broadcast failed; retry" {
+		t.Fatalf("body = %v, want status:error with the generic broadcast description (S19)", body)
 	}
 	if comp.prepareCalls != 1 {
 		t.Fatalf("prepare calls = %d, want 1 (snapshot must be taken before Submit)", comp.prepareCalls)

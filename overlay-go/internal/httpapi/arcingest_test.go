@@ -247,8 +247,8 @@ func TestArcIngestTerminalStatusEvictionErrorIs503(t *testing.T) {
 		t.Fatalf("status = %d, want 503", resp.StatusCode)
 	}
 	body := decodeJSON(t, resp)
-	if body["status"] != "error" {
-		t.Fatalf("body = %v, want status:error", body)
+	if body["status"] != "error" || body["message"] != "failed to evict transaction" {
+		t.Fatalf("body = %v, want status:error without the store's text (S19)", body)
 	}
 	if ev.calls != 1 {
 		t.Fatalf("EvictTx calls = %d, want 1", ev.calls)

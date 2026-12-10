@@ -64,7 +64,7 @@ func activityHandler(linkage ActivityLinkage, findRawTxs FindRawTxsFunc) fiber.H
 			FindRawTxs:             findRawTxs,
 		}, activity.Opts{TokenID: tokenID, Limit: activityLimitParam(c), Before: before})
 		if err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+			return adminErrorResponse(c, err)
 		}
 		return c.Status(fiber.StatusOK).JSON(page)
 	}

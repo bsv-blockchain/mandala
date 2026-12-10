@@ -2,10 +2,12 @@ package httpapi
 
 import (
 	"errors"
+	"log"
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
 	"github.com/gofiber/fiber/v2"
 
+	"github.com/sirdeggen/mandala/overlay-go/internal/arcade"
 	"github.com/sirdeggen/mandala/overlay-go/internal/mandala"
 )
 
@@ -77,6 +79,8 @@ type SubmitVerdict struct {
 	SpendTxid   string
 	Topic       string
 	Typed       bool
+	// Cause is an untyped fault's error, for the server log only: the wire gets Description (S19).
+	Cause error
 }
 
 // Persistable is A1.3: a refusal becomes the transaction's recorded verdict (for this payload) only when a manager
@@ -88,7 +92,8 @@ func (s SubmitVerdict) Persistable() bool {
 
 // VerdictForSubmitError classifies an engine.Submit error. A typed manager refusal answers its row; an untyped one, or
 // a code outside the table, answers 400 ERR_SHAPE untyped (never persisted); the engine's unknown-topic answers 400
-// ERR_SHAPE untyped (TT §9); every other error is a dependency fault, 503 ERR_UNAVAILABLE.
+// ERR_SHAPE untyped (TT §9); every other error is a dependency fault, 503 ERR_UNAVAILABLE with a stable description
+// (a broadcast failure says so) and the error kept in Cause for the log, never on the wire (S19).
 func VerdictForSubmitError(err error) SubmitVerdict {
 	var rej *mandala.RejectError
 	if errors.As(err, &rej) {
@@ -100,7 +105,24 @@ func VerdictForSubmitError(err error) SubmitVerdict {
 	if errors.Is(err, engine.ErrUnknownTopic) {
 		return SubmitVerdict{Verdict: verdictShape, Description: unknownTopicDescription}
 	}
-	return SubmitVerdict{Verdict: verdictUnavailable, Description: err.Error()}
+	description := faultDescription
+	if arcade.IsBroadcastFailureErr(err) {
+		description = broadcastFailedDescription
+	}
+	return SubmitVerdict{Verdict: verdictUnavailable, Description: description, Cause: err}
+}
+
+// The stable descriptions of untyped /submit faults (S19).
+const (
+	faultDescription           = "service unavailable; retry"
+	broadcastFailedDescription = "transaction broadcast failed; retry"
+)
+
+// logCause logs a 5xx's cause server-side and returns the stable description the client gets instead (S19: a 5xx
+// never carries driver or engine text).
+func logCause(c *fiber.Ctx, description string, err error) string {
+	log.Printf("httpapi: %s %s: %s: %v", c.Method(), c.Path(), description, err)
+	return description
 }
 
 // verdictResponse writes the D §6.3 error body {status, code, retryable, description, message, spendTxid?}.
