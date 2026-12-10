@@ -61,7 +61,7 @@ silent 0 or a truncated value.
 | `GET /admin/authorities/beef/:txid?vout=` | public | Served only from a `tm_color_<assetId>` copy. |
 | `GET /admin/registry/beef/:txid?vout=` | public | KYC registry outputs. |
 | `GET /admin/registry`, `/admin/activity?tokenId&limit&before`, `/admin/admission/:txid?payloadHash=` | `ADMIN_API_TOKEN` | Narrowed CORS. |
-| `POST /arc-ingest` | Arcade callback token | Mounted only with Arcade and a non-empty token. |
+| `POST /arc-ingest` | Arcade callback token | Mounted only with Arcade and a non-empty token. Evicts only on a final rejection (`REJECTED`, `INVALID`, `MALFORMED`) that `GET $ARCADE_URL/tx/{txid}` confirms (no `blockHash`, no `merklePath`), and takes the transaction's admitted descendants with it; any other Arcade answer keeps the transaction (200), a failed query answers 503. |
 | `GET /health`, `/health/live`, `/health/ready` | public | Readiness includes the `mandala-owner-index` check. |
 
 | Variable | Required | Meaning |
