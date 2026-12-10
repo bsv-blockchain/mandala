@@ -8,7 +8,7 @@ Previous (2026-09-15): TS overlay (`:8080`) rebuilt from `overlay/dist` and rest
 
 ## BRC-162 P2 overlay (2026-10-03)
 
-- `MANDALA_ISSUER_KEYS` (required, JSON array of compressed identity pubkeys, lowercase) is set to `["0215643bc656ca42007faa32e94f70050f64a566ffd9e3a2ebc098389936dea57e"]`, the overlay admin identity. Boot fails if it is missing or invalid.
+- `MANDALA_ISSUER_KEYS` (required, JSON array of compressed identity pubkeys, lowercase) is set to `["0215643bc656ca42007faa32e94f70050f64a566ffd9e3a2ebc098389936dea57e"]`, the issuer identity (on this testnet still the same key as the overlay; see "Issuer and overlay keys must differ"). Boot fails if it is missing or invalid.
 - Readiness: `GET /health/ready` is **public** and includes the non-critical `mandala-owner-index` check (degraded before the first run, on error, or when rows are unrepairable). Messages carry counts and error classes only.
 - Maintenance: at boot and every 30 min, the overlay refolds all tokens with `/submit` briefly paused (log: `owner index refold: N token(s) in Xms`, watch it), then reconciles while submits keep flowing. An eviction can answer a retryable 503 if a pass exceeds 60s.
 - v3 admin routes are keyed by tokenId `<txid>_0`: `/admin/authorities/:tokenId`, `/admin/authorities/beef/:txid`, `/admin/asset-state/:tokenId`, `/admin/admin-history[-page]/:tokenId`, `/admin/admin-summary/:tokenId`. An old `txid.vout` id answers 400. `/admin/asset-auth*` is gone.
@@ -94,7 +94,9 @@ issuer. So:
 Testnet migration (split the shared `0215643b…` key):
 
 1. Keep `0215643b…` as the issuer (its wallet holds the authority outputs). Keep it in `MANDALA_ISSUER_KEYS` and set
-   repository variable `VITE_ISSUER_IDENTITY_KEY` to it (the workflow already defaults to it).
+   repository variable `VITE_ISSUER_IDENTITY_KEY` to it. The workflow defaults it to `0215643b…` only while
+   `VITE_OVERLAY_IDENTITY_KEY` is unset too; once the overlay variable is set, the console build fails until the
+   issuer variable is set.
 2. Generate a new overlay key (`openssl rand -hex 32`), store it in SSM as `SERVER_PRIVATE_KEY` (or mount it and
    use `SERVER_PRIVATE_KEY_FILE`), and set repository variable `VITE_OVERLAY_IDENTITY_KEY` to its identity key (the
    `identity=` field of the boot log). Rebuild the console (new `v*` tag).

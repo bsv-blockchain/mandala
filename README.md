@@ -56,8 +56,10 @@ cp .env.example .env
 openssl rand -hex 32
 ```
 
-Paste the output into `.env` as `SERVER_PRIVATE_KEY` (or put it in a file and
-set `SERVER_PRIVATE_KEY_FILE` to its path). Set `MANDALA_ISSUER_KEYS` to a JSON
+Paste the output into `.env` as `SERVER_PRIVATE_KEY`. (Deployments that mount
+the key as a secret file can instead set `SERVER_PRIVATE_KEY_FILE` to the path
+inside the container and remove the `SERVER_PRIVATE_KEY` line; the compose
+quick start mounts no such file.) Set `MANDALA_ISSUER_KEYS` to a JSON
 array holding the identity key of the issuer's MetaNet wallet. The overlay key
 and the issuer key must be different keys: the overlay key decrypts linkage
 and signs admissions, the issuer key holds the token authority. With
@@ -265,7 +267,7 @@ See `overlay-go/.env.example` for every option. Required:
 
 ```env
 NODE_NAME=mandala
-SERVER_PRIVATE_KEY=<openssl rand -hex 32>   # or SERVER_PRIVATE_KEY_FILE=<path to a file holding it>
+SERVER_PRIVATE_KEY=<openssl rand -hex 32>   # or, with a mounted secret, SERVER_PRIVATE_KEY_FILE=<path in the container> instead
 HOSTING_URL=http://localhost:8081
 MONGO_URL=mongodb://mongodb:27017/mandala
 NETWORK=test                # or main
