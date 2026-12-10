@@ -23,7 +23,8 @@ Requires Docker, Go 1.26, `taskset`, `bc` and `python3`.
 
 - **Mongo**: a dedicated `mongo:7` container (`mandala-perf-mongo`, `127.0.0.1:27117`, pinned to `MONGO_CPUS`).
 - **Overlay**: the real `cmd/overlay` binary, a fresh `NODE_NAME` per scenario, pinned to `OVERLAY_CPUS`
-  (default 8 cores, `GOMAXPROCS` to match). `PPROF_ADDR` turns on its pprof listener.
+  (default 8 cores, `GOMAXPROCS` to match). `PPROF_ADDR` turns on its pprof listener; `run.sh` sets it
+  only for scenarios that take profiles (`-pprof`), since it also turns on block and mutex profiling.
 - **cmd/loadgen**: deploys tokens, issues one coin per worker, signs chains of holder transfers (1 input,
   2 outputs, the wallet module's outputs-only envelope under p color derivations, real BRC-42 locks and
   BRC-72 linkage), then submits them closed-loop: each worker waits for its previous answer. Pinned to
@@ -52,7 +53,8 @@ The overlay must use the kit's keys (`internal/mandalatest`): `SERVER_PRIVATE_KE
 
 `resources` (`-overlay-pid`, `-mongo-cgroup`; `run.sh` passes both) is the server cost of the transfer phase
 alone, per admitted transfer: overlay CPU (from `/proc/<pid>/stat`), Mongo CPU and Mongo disk writes (from the
-container's cgroup), plus the average cores each used.
+container's cgroup), plus the average cores each used. The cgroup path assumes cgroup v2 and docker's systemd
+driver; `loadgen` refuses a path without `cpu.stat` rather than report zero.
 
 Per phase (`deploy`, `issue`, `fanout`, `transfer`, `post-issue`, `arc-ingest`): ok/failed with error classes, TPS,
 latency mean/p50/p90/p99/max, submitted BEEF size, completions per second. `mongo.perTx`: serverStatus deltas
@@ -66,4 +68,6 @@ filter shape, per transfer, with its plan.
   disjoint CPUs and read `environment.txt` (load average at start).
 - Mongo runs in a container without a volume and without replication. A production replica set with
   `w: majority` adds a network round trip to every write. Multiply the per-transfer operation count by that RTT.
+- The mock miner delivers a MINED callback only for transactions the overlay has admitted: the overlay broadcasts
+  inside `/submit` before it commits, and a proof that arrives in that gap finds nothing to update.
 - The mock Arcade answers instantly unless `-arcade-latency` is set, and its Chaintracks is a local map.

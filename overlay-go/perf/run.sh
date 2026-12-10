@@ -49,6 +49,23 @@ cpu_count() { # "0-7" or "0-3,8-11" -> 8
 	echo "$n"
 }
 
+cpu_max() { # "0-7" or "0-3,8-11" -> 11
+	local m=0 part hi
+	IFS=, read -ra parts <<<"$1"
+	for part in "${parts[@]}"; do
+		hi=${part#*-}
+		((hi > m)) && m=$hi
+	done
+	echo "$m"
+}
+
+for set in "$OVERLAY_CPUS" "$MONGO_CPUS" "$LOADGEN_CPUS"; do
+	if (($(cpu_max "$set") >= $(nproc))); then
+		echo "cpu set $set needs more than this host's $(nproc) cpus: set OVERLAY_CPUS, MONGO_CPUS and LOADGEN_CPUS" >&2
+		exit 1
+	fi
+done
+
 log() { printf '\033[1m[perf %s]\033[0m %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 
 build() {
@@ -64,6 +81,7 @@ build() {
 
 start_mongo() {
 	if docker inspect -f '{{.State.Running}}' "$MONGO_CONTAINER" 2>/dev/null | grep -q true; then
+		docker update --cpuset-cpus "$MONGO_CPUS" "$MONGO_CONTAINER" >/dev/null # environment.txt records MONGO_CPUS
 		return
 	fi
 	docker rm -f "$MONGO_CONTAINER" >/dev/null 2>&1 || true
@@ -79,13 +97,15 @@ start_mongo() {
 
 OVERLAY_PID=
 READY=
-# start_overlay NODE ARCADE(0|1) LOG — boots the overlay and waits for /health/ready; sets OVERLAY_PID and READY
-# (seconds to ready). Never call it in $(…): the PID must reach this shell so stop_overlay can stop it.
+# start_overlay NODE ARCADE(0|1) LOG [PPROF(0|1)] — boots the overlay and waits for /health/ready; sets OVERLAY_PID
+# and READY (seconds to ready). Never call it in $(…): the PID must reach this shell so stop_overlay can stop it.
+# PPROF=1 serves pprof, which also turns on block and mutex profiling: only for scenarios that take profiles.
 start_overlay() {
-	local node=$1 arcade=$2 logf=$3
+	local node=$1 arcade=$2 logf=$3 pprof=${4:-0}
 	local -a env=(NODE_NAME="$node" SERVER_PRIVATE_KEY="$OVERLAY_KEY" HOSTING_URL="http://127.0.0.1:$OVERLAY_PORT"
 		MONGO_URL="$MONGO_URL" NETWORK=test MANDALA_ISSUER_KEYS="[\"$ISSUER_KEY\"]" PORT="$OVERLAY_PORT"
-		PPROF_ADDR="127.0.0.1:$PPROF_PORT" GOMAXPROCS="$(cpu_count "$OVERLAY_CPUS")" ADMIN_API_TOKEN=perf)
+		GOMAXPROCS="$(cpu_count "$OVERLAY_CPUS")" ADMIN_API_TOKEN=perf)
+	[[ $pprof == 1 ]] && env+=(PPROF_ADDR="127.0.0.1:$PPROF_PORT")
 	if [[ $arcade == 1 ]]; then
 		env+=(ARCADE_URL="http://127.0.0.1:$MOCK_PORT" ARCADE_CALLBACK_TOKEN="$CALLBACK_TOKEN")
 	fi
@@ -147,14 +167,21 @@ scenario() {
 	local node="perf_${name//[^a-zA-Z0-9]/_}_$$"
 	local logf="$OUT/$name.overlay.log"
 	log "scenario $name: $*"
-	start_overlay "$node" "$arcade" "$logf"
+	local pprof=0
+	[[ " $* " == *" -pprof "* ]] && pprof=1
+	start_overlay "$node" "$arcade" "$logf" "$pprof"
 	local ready=$READY
 	local -a mock=()
 	[[ $arcade == 1 ]] && mock=(-mock-arcade "127.0.0.1:$MOCK_PORT" -callback-token "$CALLBACK_TOKEN")
+	# Mongo's CPU and disk writes come from its cgroup (v2, systemd docker driver); loadgen refuses a missing one
 	local cg
 	cg=/sys/fs/cgroup/system.slice/docker-$(docker inspect -f '{{.Id}}' "$MONGO_CONTAINER").scope
-	taskset -c "$LOADGEN_CPUS" "$BIN/loadgen" -url "http://127.0.0.1:$OVERLAY_PORT" -mongo "$MONGO_URL" -node "$node" \
-		-out "$OUT/$name.json" -profile-dir "$OUT/$name.profiles" -overlay-pid "$OVERLAY_PID" -mongo-cgroup "$cg" "${mock[@]}" "$@" 2>"$OUT/$name.loadgen.log" | tee "$OUT/$name.txt"
+	# a failed scenario is reported and the suite goes on: its overlay is stopped and its database dropped below
+	if ! taskset -c "$LOADGEN_CPUS" "$BIN/loadgen" -url "http://127.0.0.1:$OVERLAY_PORT" -mongo "$MONGO_URL" -node "$node" \
+		-out "$OUT/$name.json" -profile-dir "$OUT/$name.profiles" -overlay-pid "$OVERLAY_PID" -mongo-cgroup "$cg" "${mock[@]}" "$@" 2>"$OUT/$name.loadgen.log" | tee "$OUT/$name.txt"; then
+		log "scenario $name FAILED: see $OUT/$name.loadgen.log"
+		echo "FAILED" >>"$OUT/$name.txt"
+	fi
 	echo "boot to ready (empty db): ${ready}s" >>"$OUT/$name.txt"
 	stop_overlay
 	pprof_tops "$OUT/$name.profiles"

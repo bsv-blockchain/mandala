@@ -148,15 +148,12 @@ func (m *mockArcade) register(tx *transaction.Transaction) error {
 	return walk(tx)
 }
 
-// addProof registers tx's own proof (tx must carry its MerklePath) so the miner can deliver it.
-func (m *mockArcade) addProof(tx *transaction.Transaction) error {
-	if err := m.register(tx); err != nil {
-		return err
-	}
+// release hands tx's proof (tx must carry its MerklePath) to the miner once the overlay has admitted tx. The
+// overlay broadcasts inside /submit before it commits, so a proof delivered earlier finds no outputs and is lost.
+func (m *mockArcade) release(tx *transaction.Transaction) {
 	m.mu.Lock()
 	m.proofs[tx.TxID().String()] = tx.MerklePath
 	m.mu.Unlock()
-	return nil
 }
 
 // startMiner mines every interval until stopMiner. Without proofs (unmined chains) a broadcast is never mined.
@@ -208,7 +205,7 @@ func (m *mockArcade) mineBlock() {
 			cbs = append(cbs, cb{p, proof})
 			delete(m.proofs, p.txid)
 		} else {
-			m.pending = append(m.pending, p) // its proof is not handed over yet (setup mines right after submit)
+			m.pending = append(m.pending, p) // not admitted yet, or never mined (unmined chains)
 		}
 	}
 	m.mu.Unlock()

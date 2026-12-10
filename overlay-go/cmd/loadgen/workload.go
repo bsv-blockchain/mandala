@@ -70,7 +70,7 @@ func (c config) mine(tx *transaction.Transaction) error {
 	if c.Mock == nil {
 		return nil
 	}
-	return c.Mock.addProof(tx)
+	return c.Mock.register(tx) // its block root, for the overlay's SPV; the miner gets the proof on release
 }
 
 // settle mines a setup tx right after it is admitted and, when the overlay takes callbacks (CallbackToken), delivers
@@ -80,7 +80,11 @@ func (c config) settle(tx *transaction.Transaction) error {
 	if err := c.mine(tx); err != nil {
 		return err
 	}
-	if c.Mock == nil || c.CallbackToken == "" {
+	if c.Mock == nil {
+		return nil
+	}
+	if c.CallbackToken == "" {
+		c.Mock.release(tx)
 		return nil
 	}
 	return c.Mock.settle(c.URL, c.CallbackToken, tx, c.cbPhase)
@@ -427,6 +431,9 @@ func fire(ctx context.Context, cfg config, s *submitter, workers []*worker, ph *
 				ph.add(dur, e, len(j.b.Beef))
 				if e != "" {
 					return
+				}
+				if cfg.Mock != nil && cfg.Chain == chainMined {
+					cfg.Mock.release(j.b.Tx) // admitted: the next block may carry it
 				}
 			}
 		}(w)

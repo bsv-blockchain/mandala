@@ -267,6 +267,16 @@ func collectMongoProfile(ctx context.Context, uri, node string, txs int) ([]opSh
 	if err := db.RunCommand(ctx, bson.D{{Key: "profile", Value: 0}}).Err(); err != nil {
 		return nil, err
 	}
+	// the capped collection drops its oldest entries once full: counts per transfer would then be too low
+	var st bson.Raw
+	if err := db.RunCommand(ctx, bson.D{{Key: "collStats", Value: "system.profile"}}).Decode(&st); err != nil {
+		return nil, err
+	}
+	size, _ := rawInt(st.Lookup("size"))
+	maxSize, _ := rawInt(st.Lookup("maxSize"))
+	if maxSize > 0 && size >= maxSize*95/100 {
+		return nil, fmt.Errorf("system.profile is full (%d of %d bytes): it dropped ops, so run fewer transfers with -mongo-profile", size, maxSize)
+	}
 	cur, err := db.Collection("system.profile").Find(ctx, bson.D{})
 	if err != nil {
 		return nil, err
@@ -418,6 +428,23 @@ func readResources(pid int, cgroup string) resources {
 		}
 	}
 	return r
+}
+
+// checkCgroup refuses a Mongo cgroup dir without cpu.stat (cgroup v1, another docker cgroup driver): reading it
+// would report zero Mongo CPU and disk writes as if measured.
+func checkCgroup(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	if _, err := os.Stat(filepath.Join(dir, "cpu.stat")); err != nil {
+		return fmt.Errorf("-mongo-cgroup: %w", err)
+	}
+	return nil
+}
+
+// windowCovered: the profile window ended inside the transfer phase. A zero end means no profile was taken.
+func windowCovered(end, transferEnd time.Time) bool {
+	return !end.IsZero() && !end.After(transferEnd)
 }
 
 // ResourceReport is the server cost of the transfer phase, per admitted transfer.

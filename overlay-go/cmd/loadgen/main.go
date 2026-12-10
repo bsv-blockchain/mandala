@@ -108,6 +108,9 @@ func run(ctx context.Context, cfg config) (*Report, error) {
 	if cfg.Shape == "" {
 		cfg.Shape = shapeChain
 	}
+	if err := checkCgroup(cfg.MongoCgroup); err != nil {
+		return nil, err
+	}
 	if cfg.Shape != shapeChain && cfg.Shape != shapeFanout {
 		return nil, fmt.Errorf("shape must be %q or %q", shapeChain, shapeFanout)
 	}
@@ -193,7 +196,7 @@ func run(ctx context.Context, cfg config) (*Report, error) {
 		rep.MongoOps = ops
 	}
 	if p := <-profDone; p != nil {
-		p.WindowCovered = !p.WindowEnd.After(transferEnd)
+		p.WindowCovered = windowCovered(p.WindowEnd, transferEnd)
 		rep.Profiles = p
 	}
 
