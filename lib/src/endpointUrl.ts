@@ -10,6 +10,13 @@
  */
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]'])
 const ABSOLUTE = /^([a-z][a-z0-9+.-]*):\/\/([^/?#]*)/i
+/**
+ * WHATWG URL parsing (what `fetch` uses) reads `\` as `/` in http(s) URLs and
+ * strips tabs and newlines, so `http://evil.example\@localhost` connects to
+ * evil.example while this parser would see host "localhost". Such URLs are
+ * refused outright rather than parsed the way fetch would.
+ */
+const AMBIGUOUS = /[\\\s\u0000-\u001f\u007f]/
 
 /** The lowercase host of a URL authority (userinfo and port dropped). */
 function hostOf (authority: string): string {
@@ -22,7 +29,7 @@ function hostOf (authority: string): string {
 /** Throws unless `url` is '' (unconfigured), https, or http to localhost / 127.0.0.1 / [::1]. */
 export function assertSecureEndpoint (name: string, url: string | undefined): void {
   if (url == null || url === '') return
-  const m = ABSOLUTE.exec(url)
+  const m = AMBIGUOUS.test(url) ? null : ABSOLUTE.exec(url)
   const scheme = m?.[1].toLowerCase()
   if (m != null && (scheme === 'https' || (scheme === 'http' && LOOPBACK.has(hostOf(m[2]))))) return
   throw new TypeError(`@bsv/mandala: ${name} must be an https URL (plain http only to localhost, 127.0.0.1 or [::1]): ${JSON.stringify(url)}`)

@@ -31,8 +31,13 @@ describe('configureMandala refuses insecure endpoints', () => {
     'ftp://overlay.example',
     'ws://localhost:8081',
     'overlay.example',
-    'localhost:8081'
-  ])('refuses %s for both endpoints and leaves the bindings unchanged', (url) => {
+    'localhost:8081',
+    'http://evil.example\\@localhost',
+    'http://evil.example\\@localhost:8081',
+    'http://evil.example @localhost',
+    'http://evil.example\t@localhost',
+    'http://evil.example\u0000@localhost'
+  ])('refuses %j for both endpoints and leaves the bindings unchanged', (url) => {
     configureMandala({ overlayUrl: 'https://keep.example', messageBoxUrl: 'https://keep-mb.example' })
     expect(() => configureMandala({ overlayUrl: url })).toThrow(/overlayUrl/)
     expect(() => configureMandala({ messageBoxUrl: url })).toThrow(/messageBoxUrl/)

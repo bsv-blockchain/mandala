@@ -9,6 +9,7 @@
  * than normalized, so `identityKey === overlayIdentityKey` comparisons can
  * never silently disagree with the overlay's own key.
  */
+import { assertSecureEndpoint } from '@bsv/mandala/endpointUrl'
 
 export interface AppMandalaConfig {
   overlayUrl: string
@@ -23,21 +24,17 @@ export type MandalaConfigResult =
 
 const IDENTITY_KEY = /^0[23][0-9a-f]{64}$/
 
-// S12: plain http only to a loopback host (local development); anything
-// else must be https, or a network attacker can forge and drop answers.
-const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]'])
-
+// S12: https, or plain http only to a loopback host (local development).
+// The lib's own check, so a URL accepted here can never make configureMandala
+// throw later (a blank page instead of the config-error screen).
 function httpUrl(v: string | undefined): string | null {
   if (typeof v !== 'string' || v === '') return null
-  let u: URL
   try {
-    u = new URL(v)
+    assertSecureEndpoint('url', v)
   } catch {
     return null
   }
-  if (u.protocol === 'https:') return v
-  if (u.protocol === 'http:' && LOOPBACK.has(u.hostname)) return v
-  return null
+  return v
 }
 
 export function readMandalaConfig(env: Record<string, string | undefined>): MandalaConfigResult {

@@ -42,7 +42,10 @@ describe('readMandalaConfig refuses plain http except to a loopback host', () =>
     expect(r.ok).toBe(true)
   })
 
-  it.each(['http://overlay.example', 'http://10.0.0.5:8082', 'http://localhost@evil.example', 'http://localhost.evil.example'])('refuses %s', (url) => {
+  // The same rule as the lib's configureMandala (assertSecureEndpoint), so a
+  // URL the app accepts can never throw later at configureMandala.
+  it.each(['http://overlay.example', 'http://10.0.0.5:8082', 'http://localhost@evil.example', 'http://localhost.evil.example',
+    'http://127.1:8082', 'http:/localhost:8082', 'https:/overlay.example', 'http://evil.example\\@localhost'])('refuses %s', (url) => {
     const o = readMandalaConfig({ ...good, VITE_OVERLAY_URL: url })
     expect(o.ok).toBe(false)
     expect((o as any).reason).toContain('VITE_OVERLAY_URL')
