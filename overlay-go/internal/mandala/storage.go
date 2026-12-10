@@ -279,7 +279,8 @@ func (s *Store) StoreTokenIfAbsent(ctx context.Context, r TokenRecord) (bool, er
 }
 
 // TakeToken removes and returns the value row of (txid, vout), or nil: exactly one caller gets it, and that call
-// takes the amount off the token's supply counter. A counter fault is returned with the row: the row is gone.
+// takes the amount off the token's supply counter. A counter fault is returned with the row: the row is gone, so the
+// caller still debits the owner. StoreTokenIfAbsent likewise returns inserted=true with a counter fault.
 func (s *Store) TakeToken(ctx context.Context, txid string, vout uint32) (*TokenRecord, error) {
 	var r TokenRecord
 	err := s.tokens.FindOneAndDelete(ctx, storeOutpoint(txid, vout),
@@ -471,12 +472,9 @@ func (s *Store) RepairOwnerRow(ctx context.Context, journal OwnerRecord) (bool, 
 		return false, err
 	}
 	if journal.Role == brc162.RoleValue {
-		if err := s.adjustSupply(ctx, journal.TokenID, journal.Txid, journal.Amount); err != nil {
-			return true, err
-		}
-		if err := s.AdjustBalance(ctx, journal.IdentityKey, journal.Amount); err != nil {
-			return true, err
-		}
+		// Both derived writes run whatever the other's outcome: the row is in, and a retry would not credit it.
+		return true, errors.Join(s.adjustSupply(ctx, journal.TokenID, journal.Txid, journal.Amount),
+			s.AdjustBalance(ctx, journal.IdentityKey, journal.Amount))
 	}
 	return true, nil
 }

@@ -2,6 +2,7 @@ package mandala
 
 import (
 	"context"
+	"errors"
 	"slices"
 )
 
@@ -104,11 +105,12 @@ func RetireOutputs(ctx context.Context, store *Store, txid string) (int, error) 
 // takeRow removes the outpoint's value row (debiting its owner once) or else its authority row.
 func takeRow(ctx context.Context, store *Store, txid string, vout uint32) (bool, error) {
 	row, err := store.TakeToken(ctx, txid, vout)
+	if row != nil {
+		// Debit whenever the row came back, even with a supply-counter fault: the row is gone either way.
+		return true, errors.Join(err, store.AdjustBalance(ctx, row.IdentityKey, row.Amount.Neg()))
+	}
 	if err != nil {
 		return false, err
-	}
-	if row != nil {
-		return true, store.AdjustBalance(ctx, row.IdentityKey, row.Amount.Neg())
 	}
 	a, err := store.TakeAuthority(ctx, txid, vout)
 	if err != nil {

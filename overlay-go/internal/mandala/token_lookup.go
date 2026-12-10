@@ -296,10 +296,11 @@ func (l *TokenLookupService) storeOwnerRow(ctx context.Context, a *lookupAdmitte
 	}
 	inserted, err := l.store.StoreTokenIfAbsent(ctx, TokenRecord{Txid: a.txid, OutputIndex: o.Index, TokenID: o.TokenID,
 		Amount: amount.FromUint64(o.Amount), IdentityKey: identityKey, CreatedAt: createdAt})
-	if err != nil || !inserted {
+	if !inserted {
 		return err // credit on insert only: a replay never credits twice
 	}
-	return l.store.AdjustBalance(ctx, identityKey, amount.FromUint64(o.Amount))
+	// The row is in even when its supply-counter write failed (err): credit it, a retry would find it and not credit.
+	return errors.Join(err, l.store.AdjustBalance(ctx, identityKey, amount.FromUint64(o.Amount)))
 }
 
 func (l *TokenLookupService) OutputSpent(ctx context.Context, p *engine.OutputSpent) error {

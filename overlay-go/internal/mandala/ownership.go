@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"strings"
 	"time"
@@ -319,10 +320,11 @@ func TakeBackRepair(ctx context.Context, s RepairUndoStore, txid string, vout ui
 		return err
 	}
 	row, err := s.TakeToken(ctx, txid, vout)
-	if err != nil || row == nil {
+	if row == nil {
 		return err
 	}
-	return s.AdjustBalance(ctx, row.IdentityKey, row.Amount.Neg())
+	// Debit whenever the row came back, even with a supply-counter fault (err): the row is gone either way.
+	return errors.Join(err, s.AdjustBalance(ctx, row.IdentityKey, row.Amount.Neg()))
 }
 
 // JournalOwners writes one journal row per verified owner (D §4.2a rule 1) with one shared

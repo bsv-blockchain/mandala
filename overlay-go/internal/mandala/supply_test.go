@@ -5,6 +5,7 @@ import (
 	"math/big"
 	"testing"
 
+	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
@@ -186,4 +187,61 @@ func TestCirculatingSupplyIsIndexServed(t *testing.T) {
 	}
 	requireIndexServed(t, "evicted rows", winningPlan(t, db, findCmd(TokensCollection, ev, nil, 0, 0)), tokenRowsIndex)
 	_ = ctx
+}
+
+// poisonSupply makes every $inc on the counter shard of (tokenID, txid) fail: the shard holds a string.
+func poisonSupply(t *testing.T, s *Store, tokenID, txid string) {
+	t.Helper()
+	if _, err := s.supply.UpdateOne(context.Background(), bson.D{{Key: "tokenId", Value: tokenID}, {Key: "shard", Value: supplyShard(txid)}},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "supply", Value: "poison"}}}}, options.UpdateOne().SetUpsert(true)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func requireBalance(t *testing.T, s *Store, key string, want int64, step string) {
+	t.Helper()
+	if b, err := s.GetBalance(context.Background(), key); err != nil || b.Cmp(amt(want)) != 0 {
+		t.Fatalf("%s: balance %v, %v; want %d", step, b, err, want)
+	}
+}
+
+// Review P1-2: a counter write that fails after the row write still leaves the balance adjusted (the row write
+// happened, and a retry finds nothing to do); the counter fault is returned.
+func TestACounterFaultNeverSuppressesTheBalance(t *testing.T) {
+	st, _, ctx := lkStore(t)
+	d := mandalatest.Deploy(t, mandalatest.Issuer, "USD")
+	id := brc162.DeployTokenID(d.Txid, 0)
+	ls := lkToken(t, st, id)
+	iss := mandalatest.Issue(t, d, 0, mandalatest.Issuer, mandalatest.Holder, 100)
+	holder := mandalatest.Holder.Identity
+	lkAdmit(t, ls, d, ls.Topic(), 0)
+
+	// The lookup's store of an issued row: credited although the counter write fails.
+	poisonSupply(t, st, id, iss.Txid)
+	p := &engine.OutputAdmittedByTopic{Topic: ls.Topic(), OutputIndex: 1, AtomicBEEF: iss.Beef, OffChainValues: iss.OffChain}
+	if err := ls.OutputAdmittedByTopic(ctx, p); err == nil {
+		t.Fatal("a counter fault on the store was not returned")
+	}
+	requireBalance(t, st, holder, 100, "stored")
+
+	// The lookup's spend (takeRow): debited although the counter write fails; a retry takes nothing.
+	if err := ls.OutputSpent(ctx, &engine.OutputSpent{Topic: ls.Topic(), Outpoint: lkOutpoint(t, iss.Txid, 1)}); err == nil {
+		t.Fatal("a counter fault on the take was not returned")
+	}
+	requireBalance(t, st, holder, 0, "taken")
+	if err := ls.OutputSpent(ctx, &engine.OutputSpent{Topic: ls.Topic(), Outpoint: lkOutpoint(t, iss.Txid, 1)}); err != nil {
+		t.Fatal(err)
+	}
+	requireBalance(t, st, holder, 0, "retried take")
+
+	// The repair: credited although the counter write fails; TakeBackRepair debits likewise.
+	j := OwnerRecord{Txid: iss.Txid, OutputIndex: 1, Topic: ls.Topic(), TokenID: id, Role: brc162.RoleValue, Amount: amt(100), IdentityKey: holder, CreatedAt: stEpoch}
+	if inserted, err := st.RepairOwnerRow(ctx, j); !inserted || err == nil {
+		t.Fatalf("repair = %v, %v; want inserted and the counter fault", inserted, err)
+	}
+	requireBalance(t, st, holder, 100, "repaired")
+	if err := TakeBackRepair(ctx, st, iss.Txid, 1, brc162.RoleValue); err == nil {
+		t.Fatal("a counter fault on the take-back was not returned")
+	}
+	requireBalance(t, st, holder, 0, "taken back")
 }
