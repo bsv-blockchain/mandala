@@ -83,16 +83,31 @@ func TestHealthReady_ReadinessBodies(t *testing.T) {
 	}
 }
 
-// New(app) wires the owner index into /health/ready: degraded until the boot run, ok after Start.
+// New(app) wires the owner index into /health/ready: degraded until the boot run ends, ok after it. Start does not
+// wait for that run (finding P2), and /health/live stays 200 while it is held up (here by a quiesce).
 func TestHealthReady_FollowsTheOwnerIndex(t *testing.T) {
 	f := newFlowApp(t, "mandala3_test_httpapi_health")
 	resp := doRequest(t, f.srv, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
 	if body := decodeJSON(t, resp); resp.StatusCode != 200 || body["status"] != "degraded" {
 		t.Fatalf("before Start: %d %v", resp.StatusCode, body)
 	}
+	held, err := f.app.Locks.Quiesce(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := f.app.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	resp = doRequest(t, f.srv, httptest.NewRequest(http.MethodGet, "/health/live", nil))
+	if body := decodeJSON(t, resp); resp.StatusCode != 200 || body["status"] != "ok" {
+		t.Fatalf("liveness during the boot run: %d %v", resp.StatusCode, body)
+	}
+	resp = doRequest(t, f.srv, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
+	if body := decodeJSON(t, resp); resp.StatusCode != 200 || body["status"] != "degraded" {
+		t.Fatalf("readiness during the boot run: %d %v", resp.StatusCode, body)
+	}
+	held()
+	<-f.app.OwnerIndex.FirstRun()
 	resp = doRequest(t, f.srv, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
 	if got := strings.TrimSpace(string(readRawBody(t, resp))); resp.StatusCode != 200 || got != `{"status":"ok"}` {
 		t.Fatalf("after Start: %d %s", resp.StatusCode, got)

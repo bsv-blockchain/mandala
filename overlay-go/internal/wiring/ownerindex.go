@@ -2,6 +2,7 @@ package wiring
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -50,7 +51,7 @@ type OwnerIndexDeps struct {
 	RebuildBalances func(ctx context.Context, quiesce mandala.Section) (mandala.BalanceRebuild, error)
 }
 
-// OwnerIndexMaintenance is D §4.2a rule 5 on the host: at boot and on the interval it (1) refolds every token
+// OwnerIndexMaintenance is D §4.2a rule 5 on the host: right after boot and on the interval it (1) refolds every token
 // with admin history whose stamp moved since its last refold, (2) sweeps the phantom index rows of every registered
 // token (V-13), (3) heals the balances (V-11), then (4) reconciles each topic. No step stops the overlay (finding P1):
 // a refold, a sweep batch or a reconcile page holds only its own token's topic, and only for a bounded piece of work,
@@ -58,6 +59,10 @@ type OwnerIndexDeps struct {
 // survived two re-reads. A token whose topic cannot be taken in time (a hung submit on it) faults that token's step
 // alone. A run never fails the caller: faults are recorded, readiness degrades, and the next run comes sooner (10 s,
 // doubling, capped at the interval).
+//
+// The first run starts at once in the background (finding P2: the listener does not wait for it), and readiness
+// reads "not yet reconciled" until it ends. Until a token's first refold since boot has run, Pending reports its topic,
+// so /submit answers a retryable 503 for it rather than fold onto a state a crash may have left stale.
 type OwnerIndexMaintenance struct {
 	d          OwnerIndexDeps
 	mu         sync.Mutex
@@ -68,6 +73,12 @@ type OwnerIndexMaintenance struct {
 	interval   time.Duration
 	failures   int
 	stamps     map[string]string // token id -> the stamp of its last refold
+	pending    map[string]bool   // token topics whose first refold since boot has not run
+	firstRun   chan struct{}     // closed when the first run ends
+	firstOnce  sync.Once
+	runCtx     context.Context // the scheduled runs' ctx; Close cancels it
+	cancel     context.CancelFunc
+	inflight   sync.WaitGroup // scheduled runs in flight
 }
 
 // NewOwnerIndexMaintenance builds the maintenance; nothing runs until RunOnce or Start. A nil SweepOwnerIndex or
@@ -79,8 +90,32 @@ func NewOwnerIndexMaintenance(d OwnerIndexDeps) *OwnerIndexMaintenance {
 	if d.Logf == nil {
 		d.Logf = func(string, ...any) {}
 	}
-	return &OwnerIndexMaintenance{d: d, interval: OwnerIndexInterval, stamps: map[string]string{}}
+	runCtx, cancel := context.WithCancel(context.Background())
+	return &OwnerIndexMaintenance{d: d, interval: OwnerIndexInterval, stamps: map[string]string{}, pending: map[string]bool{},
+		firstRun: make(chan struct{}), runCtx: runCtx, cancel: cancel}
 }
+
+// MarkPending holds submits on the topics of tokenIDs back until each token's first refold has run (App.Start, before
+// the listener). An id that is not a canonical token id is skipped.
+func (m *OwnerIndexMaintenance) MarkPending(tokenIDs []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, id := range tokenIDs {
+		if topic, err := mandala.TokenTopic(id); err == nil {
+			m.pending[topic] = true
+		}
+	}
+}
+
+// Pending reports whether topic's token still waits for its first refold since boot.
+func (m *OwnerIndexMaintenance) Pending(topic string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.pending[topic]
+}
+
+// FirstRun is closed when the first run (RunOnce or the first Start run) has ended.
+func (m *OwnerIndexMaintenance) FirstRun() <-chan struct{} { return m.firstRun }
 
 // ownerIndexTopics is the production Topics: every registered token topic, then KYC. tm_mandala is never in it: the
 // registry never journals, so there is nothing to reconcile there (C10).
@@ -167,6 +202,7 @@ func (m *OwnerIndexMaintenance) RunOnce(ctx context.Context) {
 		m.mu.Lock()
 		m.running = false
 		m.mu.Unlock()
+		m.firstOnce.Do(func() { close(m.firstRun) })
 	}()
 	m.run(ctx)
 }
@@ -184,6 +220,13 @@ func (m *OwnerIndexMaintenance) shared(topic string) mandala.Section {
 	}
 }
 
+// lockFault reports an error that means the step never got its section (it timed out waiting or ctx ended).
+func lockFault(err error) bool {
+	var busy *maintenance.BusyError
+	var wait *maintenance.WaitError
+	return errors.As(err, &busy) || errors.As(err, &wait)
+}
+
 func (m *OwnerIndexMaintenance) run(ctx context.Context) {
 	ids, err := m.d.TokenIDsWithHistory(ctx)
 	if err != nil {
@@ -198,6 +241,7 @@ func (m *OwnerIndexMaintenance) run(ctx context.Context) {
 	// 1. Refold, one token's exclusive section at a time.
 	var refoldErrs []error
 	started, refolded := time.Now(), 0
+	unfolded := map[string]bool{} // topics whose refold could not take its section
 	for _, id := range ids {
 		topic, err := mandala.TokenTopic(id)
 		if err == nil {
@@ -214,12 +258,24 @@ func (m *OwnerIndexMaintenance) run(ctx context.Context) {
 				m.mu.Unlock()
 			}
 		}
+		if err != nil && lockFault(err) {
+			unfolded[topic] = true
+		}
 		if err != nil {
 			refoldErrs = append(refoldErrs, err)
 			m.d.Logf("[mandala] owner index error: refold %s: %s: %v", id, errorClass(err), err)
 		}
 	}
 	m.d.Logf("[mandala] owner index refold: %d token(s), %d refolded, in %dms", len(ids), refolded, time.Since(started).Milliseconds())
+	// A token stays pending only while its refold could not run at all; one whose fold faulted goes on as before (its
+	// submits are not refused for a fault that maintenance reports), and one with no history left needs no refold.
+	m.mu.Lock()
+	for topic := range m.pending {
+		if !unfolded[topic] {
+			delete(m.pending, topic)
+		}
+	}
+	m.mu.Unlock()
 
 	// 2. Sweep (V-13), then 3. balances (V-11). The sweep's debits come first, so the rebuild sums the rows that remain.
 	// A fault in either is recorded like a refold fault (readiness degrades, the next run comes sooner) and the
@@ -300,21 +356,24 @@ func (m *OwnerIndexMaintenance) nextDelay() time.Duration {
 	return backoff
 }
 
-// Start arms a timer chain: each run is scheduled only after the previous one finished, so runs never overlap.
+// Start arms a timer chain whose first run starts at once: each run is scheduled only after the previous one
+// finished, so runs never overlap.
 func (m *OwnerIndexMaintenance) Start(interval time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.stopLocked()
 	m.interval = interval
-	m.armLocked(m.generation, m.nextDelay())
+	m.armLocked(m.generation, 0)
 }
 
 func (m *OwnerIndexMaintenance) armLocked(generation int, delay time.Duration) {
 	if generation != m.generation {
 		return
 	}
+	m.inflight.Add(1)
 	m.timer = time.AfterFunc(delay, func() {
-		m.RunOnce(context.Background())
+		defer m.inflight.Done()
+		m.RunOnce(m.runCtx)
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		m.armLocked(generation, m.nextDelay())
@@ -331,9 +390,19 @@ func (m *OwnerIndexMaintenance) Stop() {
 func (m *OwnerIndexMaintenance) stopLocked() {
 	m.generation++
 	if m.timer != nil {
-		m.timer.Stop()
+		if m.timer.Stop() {
+			m.inflight.Done() // never fired
+		}
 		m.timer = nil
 	}
+}
+
+// Close stops the chain, cancels a scheduled run in flight (its lock waits and store calls end with ctx) and waits for
+// it to return. Idempotent.
+func (m *OwnerIndexMaintenance) Close() {
+	m.Stop()
+	m.cancel()
+	m.inflight.Wait()
 }
 
 func (m *OwnerIndexMaintenance) armed() bool {

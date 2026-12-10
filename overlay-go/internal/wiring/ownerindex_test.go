@@ -186,6 +186,11 @@ func TestOwnerIndexRefoldsSweepsRebuildsThenReconcilesEveryTopic(t *testing.T) {
 	if s, msg := m.Readiness(); s != "ok" || msg != "" {
 		t.Fatalf("readiness = %q %q, want ok", s, msg)
 	}
+	select {
+	case <-m.FirstRun():
+	default:
+		t.Fatal("FirstRun is not closed after the first run")
+	}
 }
 
 // Finding P1: each step holds only its own section. A refold or a sweep holds its token's topic exclusively and no
@@ -315,6 +320,7 @@ func TestOwnerIndexBusyTokenFaultsOnlyThatToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := NewOwnerIndexMaintenance(f.deps(locks))
+	m.MarkPending([]string{fakeA, fakeB})
 	m.RunOnce(ctx)
 	release()
 	if st := m.Status(); !st.Ran || st.LastError != "refold failed for 1 token(s) (BusyError); sweep failed for 1 token(s) (BusyError)" {
@@ -323,24 +329,42 @@ func TestOwnerIndexBusyTokenFaultsOnlyThatToken(t *testing.T) {
 	if got, want := f.seen(), []string{"ids", "refold b", "reconcile tm_a", "reconcile kyc"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("calls = %v, want %v", got, want)
 	}
+	if !m.Pending(fakeTopicA) || m.Pending(fakeTopicB) {
+		t.Fatalf("pending A %v B %v; want A still pending (its refold never ran), B not", m.Pending(fakeTopicA), m.Pending(fakeTopicB))
+	}
 	if d := delayOf(m); d != OwnerIndexRetryBase {
 		t.Fatalf("next delay = %v, want %v", d, OwnerIndexRetryBase)
 	}
 	m.RunOnce(ctx)
-	if s, _ := m.Readiness(); s != "ok" || delayOf(m) != OwnerIndexInterval {
-		t.Fatalf("after recovery: readiness %q, delay %v", s, delayOf(m))
+	if s, _ := m.Readiness(); s != "ok" || delayOf(m) != OwnerIndexInterval || m.Pending(fakeTopicA) {
+		t.Fatalf("after recovery: readiness %q, delay %v, A pending %v", s, delayOf(m), m.Pending(fakeTopicA))
 	}
 }
 
-// The refold is incremental: each token's next refold gets the stamp its last one returned.
-func TestOwnerIndexRefoldIsIncremental(t *testing.T) {
+// The refold is incremental: each token's next refold gets the stamp its last one returned, and a token pending since
+// boot stops being pending once its refold ran, faulted or not; a pending token with no history left is let go too.
+func TestOwnerIndexRefoldIsIncrementalAndClearsPending(t *testing.T) {
 	ctx := context.Background()
 	f := newOwnerIndexFake()
 	f.refoldErr[fakeB] = refoldBoom{}
 	m := NewOwnerIndexMaintenance(f.deps(testLocks()))
+	gone := strings.Repeat("c", 64) + "_0"
+	m.MarkPending([]string{fakeA, fakeB, gone, "not-a-token"})
+	for _, id := range []string{fakeA, fakeB, gone} {
+		topic, _ := mandala.TokenTopic(id)
+		if !m.Pending(topic) {
+			t.Fatalf("%s not pending after MarkPending", short(id))
+		}
+	}
 	m.RunOnce(ctx)
 	if f.since[fakeA] != "" || f.since[fakeB] != "" {
 		t.Fatalf("first run since = %v, want \"\" for every token", f.since)
+	}
+	for _, id := range []string{fakeA, fakeB, gone} {
+		topic, _ := mandala.TokenTopic(id)
+		if m.Pending(topic) {
+			t.Fatalf("%s still pending after the first run", short(id))
+		}
 	}
 	m.RunOnce(ctx)
 	if f.since[fakeA] != "stamp-a" || f.since[fakeB] != "" {
@@ -552,8 +576,8 @@ func TestOwnerIndexTopicsAreTheRegisteredTokensPlusKYC(t *testing.T) {
 	}
 }
 
-// App.Start: the boot union registers the token first, then the boot run refolds and reconciles its topic, then the
-// interval is armed; Close disarms it.
+// App.Start: the boot union registers the token first, then the boot run (in the background) refolds and reconciles
+// its topic, and the interval is armed; Close disarms it.
 func TestAppStartReconcilesTheBootUnionThenArmsTheInterval(t *testing.T) {
 	app := buildV3App(t, v3Config("mandala3_test_wiring_ownerindex"))
 	ctx := context.Background()
@@ -589,6 +613,7 @@ func TestAppStartReconcilesTheBootUnionThenArmsTheInterval(t *testing.T) {
 	if err := app.Start(ctx); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
+	<-app.OwnerIndex.FirstRun()
 	if row, _ := app.Store.GetTokenRow(ctx, iss.Txid, 1); row == nil || row.Amount.Cmp(amt(100)) != 0 || row.IdentityKey != mandalatest.Holder.Identity {
 		t.Fatalf("value row = %+v: the boot reconcile did not cover the topic the boot union registered", row)
 	}
@@ -607,6 +632,72 @@ func TestAppStartReconcilesTheBootUnionThenArmsTheInterval(t *testing.T) {
 	app.Close()
 	if app.OwnerIndex.armed() {
 		t.Fatal("Close must stop the timer")
+	}
+}
+
+// Finding P2: Start returns once the token topics are registered, without waiting for the boot run, so the listener
+// starts at once. Until the run ends readiness is degraded, and a submit naming a token with admin history is refused
+// (retryable) until that token's refold has run; a submit on a token with no history, and every token's lookup, is
+// served meanwhile. Here the boot run is held up by an eviction holding A's topic.
+func TestAppStartReturnsBeforeTheBootRunAndHoldsPendingTokens(t *testing.T) {
+	app := buildV3App(t, v3Config("mandala3_test_wiring_boot_async"))
+	ctx := context.Background()
+	depA := mandalatest.Deploy(t, mandalatest.Issuer, "AAA")
+	depB := mandalatest.Deploy(t, mandalatest.Issuer, "BBB")
+	tokA, topicA := depA.Txid+"_0", mandala.TokenTopicOfTxid(depA.Txid)
+	tokB, topicB := depB.Txid+"_0", mandala.TokenTopicOfTxid(depB.Txid)
+	for _, r := range []mandala.TokenRegistryRecord{
+		{TokenID: tokA, DeployTxid: depA.Txid, Sym: "AAA", Dec: 2, Label: "A", Issuer: mandalatest.Issuer.Identity, CreatedAt: time.Now()},
+		{TokenID: tokB, DeployTxid: depB.Txid, Sym: "BBB", Dec: 2, Label: "B", Issuer: mandalatest.Issuer.Identity, CreatedAt: time.Now()},
+	} {
+		if _, err := app.Store.StoreRegistryRecord(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, err := mandala.EncodeAdminDetails(mandala.AdminDetails{Kind: "pause"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.Store.AppendAdminHistory(ctx, mandala.AdminHistoryEntry{TokenID: tokA, Txid: strings.Repeat("5", 64), Kind: "pause",
+		DetailsHex: fmt.Sprintf("%x", raw), Height: 1, AdmitSeq: 1, CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	evicting, err := app.Locks.Exclusive(ctx, []string{topicA})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := app.Start(ctx); err != nil { // returns although A's refold cannot start
+		t.Fatalf("Start: %v", err)
+	}
+	if !app.Tokens.Hosted(tokA) || !app.Tokens.Hosted(tokB) {
+		t.Fatal("the boot union must be registered before Start returns")
+	}
+	if s, msg := app.OwnerIndex.Readiness(); s != "degraded" || msg != "owner index not yet reconciled" {
+		t.Fatalf("readiness during the boot run = %q %q", s, msg)
+	}
+	var pending *errTokenPending
+	if _, err := app.SubmitGate.Enter(ctx, []string{topicA}); !errors.As(err, &pending) {
+		t.Fatalf("a submit on A before its refold: %v, want *errTokenPending", err)
+	}
+	release, err := app.SubmitGate.Enter(ctx, []string{topicB})
+	if err != nil {
+		t.Fatalf("a submit on B (no history) waited for the boot run: %v", err)
+	}
+	release()
+
+	evicting()
+	<-app.OwnerIndex.FirstRun()
+	if s, msg := app.OwnerIndex.Readiness(); s != "ok" {
+		t.Fatalf("readiness after the boot run = %q %q", s, msg)
+	}
+	release, err = app.SubmitGate.Enter(ctx, []string{topicA})
+	if err != nil {
+		t.Fatalf("a submit on A after its refold: %v", err)
+	}
+	release()
+	if st, _ := app.Store.GetAssetState(ctx, tokA); !st.IsPaused {
+		t.Fatal("the boot run did not refold A")
 	}
 }
 
@@ -783,6 +874,7 @@ func TestAppStartSweepsPhantomRowsAndRebuildsBalances(t *testing.T) {
 	if err := app.Start(ctx); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
+	<-app.OwnerIndex.FirstRun()
 	if row, err := app.Store.GetTokenRow(ctx, phantom, 0); err != nil || row != nil {
 		t.Fatalf("phantom row = %+v (%v), want it taken back", row, err)
 	}

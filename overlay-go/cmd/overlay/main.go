@@ -1,8 +1,8 @@
 // Command overlay is the mandala overlay-go server entrypoint: BRC-162 Mandala tokens laid out as token topics on
 // one overlay. It reads config from the environment and fails fast on any bad variable, assembles the engine with
-// wiring.Build, runs the boot (App.Start: the token-topic boot union, then the owner-index boot run) before it
-// listens, builds the Fiber app with httpapi.New and serves it on $PORT (default 8080), shutting down gracefully on
-// SIGINT/SIGTERM.
+// wiring.Build, runs the boot (App.Start: the token-topic boot union, which must finish before it listens, and the
+// owner-index boot run, which starts in the background), builds the Fiber app with httpapi.New and serves it on $PORT
+// (default 8080), shutting down gracefully on SIGINT/SIGTERM.
 package main
 
 import (
@@ -65,8 +65,10 @@ func run() error {
 		return app.Mongo.Client().Disconnect(ctx)
 	}
 
-	// The boot, before the listener exists: a Mongo read fault in the boot union fails here instead of answering
-	// unknown-topic for every token (Review Focus 4), and the first submit meets a reconciled owner index.
+	// The boot union, before the listener exists: a Mongo read fault in it fails here instead of answering
+	// unknown-topic for every token (Review Focus 4). The owner-index boot run (O(history) and O(outputs)) does not hold
+	// the listener (finding P2): it runs in the background, /health/live answers at once, /health/ready reads degraded
+	// until it ends, and a submit naming a token whose refold has not run yet gets a retryable 503.
 	if err := app.Start(context.Background()); err != nil {
 		_ = stop(context.Background())
 		return fmt.Errorf("boot: %w", err)

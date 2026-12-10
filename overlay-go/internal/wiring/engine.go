@@ -67,7 +67,8 @@ type App struct {
 	// Locks are the per-topic shared/exclusive locks: submits take their topics shared, evictions and the owner-index
 	// steps take one token's topic exclusively (finding P1).
 	Locks *maintenance.Locks
-	// SubmitGate is what /submit holds for the whole request: its topics' shared slots.
+	// SubmitGate is what /submit holds for the whole request: its topics' shared slots, refused (retryable) while a
+	// named token still waits for its first refold since boot.
 	SubmitGate *SubmitGate
 	// OwnerIndex runs the boot and interval refold, sweep, balance rebuild and reconcile and answers the readiness check.
 	OwnerIndex *OwnerIndexMaintenance
@@ -284,7 +285,7 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		Tokens:                    tokens,
 		Registry:                  registry,
 		Locks:                     locks,
-		SubmitGate:                &SubmitGate{locks: locks},
+		SubmitGate:                &SubmitGate{locks: locks, pending: ownerIndex.Pending},
 		OwnerIndex:                ownerIndex,
 		ArcadeEnabled:             cfg.ArcadeURL != "",
 		ArcadeCallbackToken:       cfg.ArcadeCallbackToken,
@@ -301,10 +302,13 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	return app, nil
 }
 
-// Start runs the boot union (TT §6.2.1), then the registry's boot repair (D-21), then the boot refold + reconcile over
-// the topics it registered (before the overlay listens), then arms the 30-minute interval and, with Arcade, the eviction
-// worker. A boot-union or repair
-// fault fails boot; an owner-index fault only degrades readiness.
+// Start runs the boot union (TT §6.2.1) and the registry's boot repair (D-21), marks every token with admin history
+// pending, and starts the owner-index maintenance in the background: its first run (refold, sweep, balances,
+// reconcile; O(history) and O(outputs)) begins at once, and the 30-minute interval follows; with Arcade, the eviction worker starts too. It returns without waiting
+// for that run (finding P2): the caller listens at once, readiness reads degraded until the run ends, and a submit
+// naming a pending token gets a retryable 503 until that token's refold has run. What Start does before it returns is
+// a read of the registry, the journal topics, the metadata and the history's token ids, so a known token never answers
+// unknown-topic (Review Focus 4). A fault in any of those fails boot; an owner-index fault only degrades readiness.
 func (a *App) Start(ctx context.Context) error {
 	if _, err := a.Tokens.Boot(ctx, a.Store.AllRegistryTokenIDs, journalTokenIDs(a.Store)); err != nil {
 		return fmt.Errorf("wiring: start: %w", err)
@@ -316,7 +320,11 @@ func (a *App) Start(ctx context.Context) error {
 	if len(restored) > 0 {
 		log.Printf("wiring: restored %d lost token registry record(s): %v", len(restored), restored)
 	}
-	a.OwnerIndex.RunOnce(ctx)
+	withHistory, err := a.Store.TokenIDsWithHistory(ctx)
+	if err != nil {
+		return fmt.Errorf("wiring: start: tokens with admin history: %w", err)
+	}
+	a.OwnerIndex.MarkPending(withHistory)
 	a.OwnerIndex.Start(OwnerIndexInterval)
 	if a.Evictions != nil {
 		a.Evictions.Start(EvictionCheckInterval)
@@ -324,20 +332,35 @@ func (a *App) Start(ctx context.Context) error {
 	return nil
 }
 
-// SubmitGate is /submit's hold on its topics (httpapi.SubmitGate): a shared slot on every named topic.
+// SubmitGate is /submit's hold on its topics (httpapi.SubmitGate): a shared slot on every named topic, after refusing
+// a topic whose token still waits for its first refold since boot.
 type SubmitGate struct {
-	locks *maintenance.Locks
+	locks   *maintenance.Locks
+	pending func(topic string) bool
 }
 
-// Enter takes topics shared (maintenance.Locks.Shared). release is idempotent.
+// errTokenPending is a named token whose first refold since boot has not run; the submit is retryable.
+type errTokenPending struct{ topic string }
+
+func (e *errTokenPending) Error() string {
+	return fmt.Sprintf("%s is still being checked after a restart; retry", e.topic)
+}
+
+// Enter takes topics shared (maintenance.Locks.Shared) unless one is pending. release is idempotent.
 func (g *SubmitGate) Enter(ctx context.Context, topics []string) (release func(), err error) {
+	for _, topic := range topics {
+		if g.pending != nil && g.pending(topic) {
+			return nil, &errTokenPending{topic: topic}
+		}
+	}
 	return g.locks.Shared(ctx, topics)
 }
 
-// Close stops the owner-index interval and the eviction worker. It never disconnects Mongo; the caller owns the client.
+// Close stops the owner-index maintenance (cancelling a run in flight and waiting for it to end) and the eviction
+// worker. It never disconnects Mongo; the caller owns the client.
 func (a *App) Close() {
 	if a.OwnerIndex != nil {
-		a.OwnerIndex.Stop()
+		a.OwnerIndex.Close()
 	}
 	if a.Evictions != nil {
 		a.Evictions.Stop()

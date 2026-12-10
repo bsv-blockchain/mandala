@@ -54,7 +54,7 @@ silent 0 or a truncated value.
 
 | Route | Access | Notes |
 |---|---|---|
-| `POST /submit` | public | Holds a shared slot on each topic it names (see Maintenance below); pairing rule and deploy hook; typed verdicts; an unhosted topic answers 400 `unknown-topic: <name>`. A topic held by maintenance or an eviction past the wait bound answers 503 `ERR_UNAVAILABLE` (retryable). |
+| `POST /submit` | public | Holds a shared slot on each topic it names (see Maintenance below); pairing rule and deploy hook; typed verdicts; an unhosted topic answers 400 `unknown-topic: <name>`. A topic held by maintenance or an eviction past the wait bound, or a token whose first refold after a restart has not run yet, answers 503 `ERR_UNAVAILABLE` (retryable). |
 | `POST /lookup` | public | Outputs only, each item with its `txid` (read from the AtomicBEEF header). `ls_color_<assetId>` takes the Mandala keys (`metadataTokenId`, `authoritiesTokenId`, `tokenId`, `txid` + `outputIndex`) and the `color-spendability` / `color-admission` queries (`version` 1, 1-1000 unique lowercase `<txid>.<vout>` outpoints). An invalid or unsupported query, or an unknown service (`unknown-topic`), answers 400 (final); any other lookup error, a store fault or an engine fault while hydrating the answer on any lookup service, answers 503 `ERR_UNAVAILABLE` (retryable). |
 | `GET /admin/tokens?limit&skip` | public | The registry list with a `hosted` flag (`limit` 1–100, `skip` 0–100000). |
 | `GET /admin/authorities/:tokenId`, `/admin/asset-state/:tokenId`, `/admin/admin-history/:tokenId`, `/admin/admin-history-page/:tokenId?limit&offset`, `/admin/admin-summary/:tokenId` | public | 400 `invalid tokenId`; 404 `token not hosted`. |
@@ -62,7 +62,7 @@ silent 0 or a truncated value.
 | `GET /admin/registry/beef/:txid?vout=` | public | KYC registry outputs. |
 | `GET /admin/registry`, `/admin/activity?tokenId&limit&before`, `/admin/admission/:txid?payloadHash=` | `ADMIN_API_TOKEN` | Narrowed CORS. |
 | `POST /arc-ingest` | Arcade callback token | Mounted only with Arcade and a non-empty token. Never evicts directly: `REJECTED`/`INVALID`/`MALFORMED` is queued (200) and `DOUBLE_SPEND_ATTEMPTED`/`MINED_IN_STALE_BLOCK`/`*ORPHAN*` queued for a re-check (202; an orphan `extraInfo` makes a callback doubtful only when it carries no merkle path); a failed queue write answers 503. The eviction worker evicts only after two `REJECTED` reads of `GET $ARCADE_URL/tx/{txid}` at least `EVICTION_SETTLE_DELAY` apart, with the admitted descendants, and never a closure holding a stored merkle proof the chain tracker still accepts or a descendant Arcade reports mined; a descendant Arcade reports `SEEN` defers it. A terminal status for an already-evicted txid re-runs its eviction steps (the repair). See runbook, "Go eviction". A `MINED` report for an evicted txid logs an `ALERT`; nothing un-evicts automatically. |
-| `GET /health`, `/health/live`, `/health/ready` | public | Readiness includes the `mandala-owner-index` check. |
+| `GET /health`, `/health/live`, `/health/ready` | public | Liveness is the process alone. Readiness includes the `mandala-owner-index` check, degraded until the first maintenance run after boot ends. |
 
 ### Maintenance and boot
 
@@ -81,6 +81,10 @@ overlay:
 
 Every lock wait gives up after 60 s, and a held section is cut off after 5 minutes. A hung submit therefore delays
 maintenance of its own token only, and maintenance of one token never blocks submits on another.
+
+At boot `App.Start` registers the token topics (registry and journal reads) before the listener starts, so a known
+token never answers `unknown-topic`. The first maintenance run starts in the background. Until a token with admin
+history has been refolded, a submit naming it answers a retryable 503.
 
 | Variable | Required | Meaning |
 |---|---|---|
