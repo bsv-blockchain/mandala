@@ -138,6 +138,11 @@ func Load(getenv func(string) string) (Config, error) {
 	c.PairsPerMinute = intOr(getenv, "FUEL_PAIRS_PER_MIN", 60, &errs)
 	c.OverlayURL = strings.TrimRight(getenv("FK_OVERLAY_URL"), "/")
 	c.OverlayAdminToken = getenv("FK_OVERLAY_ADMIN_TOKEN")
+	// The overlay's GET /admin/admission/:txid fails closed (issuer signature or its ADMIN_API_TOKEN bearer), so a
+	// sweeper pointed at it without the bearer would get 401 on every tick and never resettle consumed fuel.
+	if c.OverlayURL != "" && c.OverlayAdminToken == "" {
+		fail("FK_OVERLAY_ADMIN_TOKEN is required when FK_OVERLAY_URL is set (it must equal the overlay's ADMIN_API_TOKEN)")
+	}
 
 	c.PoolBasket = orDefault(getenv("FK_POOL_BASKET"), "fuel")
 	c.ReserveBasket = orDefault(getenv("FK_RESERVE_BASKET"), "reserve")
