@@ -278,7 +278,12 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		AdminCORSOrigins:          cfg.AdminCORSOrigins,
 	}
 	if cfg.RetentionDepth > 0 {
-		app.Retention = NewRetention(cfg.RetentionDepth, tracker.CurrentHeight, es.PruneSettledOutputs, log.Printf)
+		if err := es.EnsureRetentionIndex(ctx); err != nil {
+			return fail(err)
+		}
+		app.Retention = NewRetention(cfg.RetentionDepth, tracker.CurrentHeight, func(ctx context.Context, horizon uint32) (int, error) {
+			return es.PruneSettled(ctx, horizon, tracker.IsValidRootForHeight)
+		}, log.Printf)
 	}
 	return app, nil
 }

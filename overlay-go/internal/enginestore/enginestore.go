@@ -72,8 +72,6 @@ func New(db *mongo.Database) (*Store, error) {
 		{Keys: bson.D{{Key: "txid", Value: 1}}},
 		{Keys: bson.D{{Key: "topic", Value: 1}, {Key: "spent", Value: 1}, {Key: "score", Value: 1}}},
 		{Keys: bson.D{{Key: "topic", Value: 1}, {Key: "merkleState", Value: 1}}},
-		// retention scans spent outputs by height (PruneSettledOutputs); only spent documents are indexed
-		{Keys: bson.D{{Key: "blockHeight", Value: 1}}, Options: options.Index().SetPartialFilterExpression(bson.D{{Key: "spent", Value: true}})},
 	}); err != nil {
 		return nil, fmt.Errorf("engine store: index creation failed on %s: %w", "engineOutputs", err)
 	}
@@ -222,13 +220,12 @@ func outpointFilter(topic string, o *transaction.Outpoint) bson.D {
 	}
 }
 
-// proofInfo extracts merkle facts for txid from the BEEF's bump, if any.
+// proofInfo extracts merkle facts for txid from the BUMP its own BEEF entry
+// names, if any (subjectProof). A loose BUMP that merely lists txid as a leaf
+// is ignored: SPV never checked it, and retention deletes on these facts.
 func proofInfo(beef *transaction.Beef, txid *chainhash.Hash) (root string, state engine.MerkleState, height uint32, idx uint64) {
 	state = engine.MerkleStateUnmined
-	if beef == nil {
-		return
-	}
-	bump := beef.FindBumpByHash(txid)
+	bump := subjectProof(beef, txid)
 	if bump == nil {
 		return
 	}
@@ -275,7 +272,7 @@ func (s *Store) InsertOutputs(ctx context.Context, topic string, txid *chainhash
 	var entry *beefEntry
 	if beef != nil {
 		var err error
-		if entry, err = s.prepareBeef(ctx, txid, beef); err != nil {
+		if entry, err = entryFor(txid, beef); err != nil {
 			return err
 		}
 	}
@@ -650,8 +647,8 @@ func (s *Store) IsUnspent(ctx context.Context, topic, txid string, vout uint32) 
 }
 
 // AdmittedOutputIndexes lists, ascending, the output indexes this topic
-// admitted for txid — spent ones included, because admission is history, not
-// current liquidity. It is FIX C's fallback source of outputsToAdmit when the
+// admitted for txid — spent ones included, and ones retention pruned, because
+// admission is history, not current liquidity. It is FIX C's fallback source of outputsToAdmit when the
 // mandalaAdmissions row is missing but the engine's applied-transaction store
 // still proves the transaction went through the topic. Not part of
 // engine.Storage.
@@ -673,6 +670,16 @@ func (s *Store) AdmittedOutputIndexes(ctx context.Context, topic, txid string) (
 	}
 	if err := cur.Err(); err != nil {
 		return nil, err
+	}
+	// Retention-pruned vouts were admitted too: without them a fallback record would be a subset (retention.go).
+	pruned, err := s.prunedVouts(ctx, topic, txid)
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range pruned {
+		if !slices.Contains(out, v) {
+			out = append(out, v)
+		}
 	}
 	slices.Sort(out)
 	return out, nil
@@ -839,14 +846,25 @@ func (s *Store) UpdateConsumedBy(ctx context.Context, outpoint *transaction.Outp
 // merkle facts; block height/idx stay put because the engine follows up
 // with UpdateOutputBlockHeight for the outputs it re-anchored. The BEEF goes
 // to the txid's engineBeefs document and to the inline field of any pre-split
-// output document. When it proves the txid, every other stored BEEF carrying
-// the txid is compacted to the proof (compactDescendants).
+// output document. When it proves the txid with a proof its descendants were
+// not compacted with yet, every other stored BEEF carrying the txid is
+// compacted to it (compactDescendants) — once per proof, although the engine
+// calls this once per output of the txid.
 func (s *Store) UpdateTransactionBEEF(ctx context.Context, txid *chainhash.Hash, beef *transaction.Beef) error {
-	entry, err := s.prepareBeef(ctx, txid, beef)
+	entry, err := entryFor(txid, beef)
 	if err != nil {
 		return err
 	}
-	root, state, _, _ := proofInfo(beef, txid)
+	root, state, height, _ := proofInfo(beef, txid)
+	var prior struct {
+		MerkleRoot string `bson:"merkleRoot"`
+	}
+	if root != "" { // a txid with only pre-split outputs has no compactedProof: compare the stored root instead
+		if err := s.outputs.FindOne(ctx, bson.D{{Key: "txid", Value: txid.String()}},
+			options.FindOne().SetProjection(bson.D{{Key: "merkleRoot", Value: 1}})).Decode(&prior); err != nil && err != mongo.ErrNoDocuments {
+			return err
+		}
+	}
 	set := bson.D{{Key: "merkleState", Value: uint8(state)}}
 	if root != "" {
 		set = append(set, bson.E{Key: "merkleRoot", Value: root})
@@ -866,8 +884,16 @@ func (s *Store) UpdateTransactionBEEF(ctx context.Context, txid *chainhash.Hash,
 	if err := s.replaceBeef(ctx, txid.String(), entry); err != nil {
 		return err
 	}
-	if entry.proof != nil {
-		s.compactDescendants(ctx, txid, entry.proof)
+	if root == "" {
+		return nil
+	}
+	key := fmt.Sprintf("%d:%s", height, root)
+	compact, err := s.claimCompaction(ctx, txid.String(), key, prior.MerkleRoot != root)
+	if err != nil {
+		return err
+	}
+	if compact {
+		s.compactDescendants(ctx, txid, subjectProof(beef, txid).Bytes())
 	}
 	return nil
 }

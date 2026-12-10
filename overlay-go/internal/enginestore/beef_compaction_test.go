@@ -1,7 +1,8 @@
 package enginestore
 
-// P5 compaction: once an ancestor's proof is known, a stored BEEF that carries it raw switches to the proof and drops
-// the ancestor's own unproven ancestry — the cut lookups already make (Beef.AtomicBytes stops at a proven tx).
+// P5 compaction: when the Arcade proof path (UpdateTransactionBEEF) lands an ancestor's proof, a stored BEEF that
+// carries it raw switches to the proof and drops the ancestor's own unproven ancestry — the cut lookups already make
+// (Beef.AtomicBytes stops at a proven tx).
 
 import (
 	"context"
@@ -104,22 +105,4 @@ func TestAProofCompactsEveryStoredBeefCarryingTheTxid(t *testing.T) {
 	// A re-proof (the block was reorged out, T mined again) moves the descendants to the new proof.
 	proveAlone(t, st, tx, 501)
 	assertCompacted(t, storedBeef(t, st, d.TxID()), d.TxID(), tx.TxID(), p.TxID(), 501)
-}
-
-func TestAnInsertTakesTheKnownProofOfAnAncestorItCarriesRaw(t *testing.T) {
-	st := readerStore(t)
-	p, tx, _ := chain(t, st, 0x50)
-	proveAlone(t, st, tx, 600)
-
-	// E spends T with a BEEF built before T was mined: T raw, P raw.
-	rawT := tx.ShallowClone()
-	rawT.MerklePath = nil
-	rawT.Inputs[0].SourceTransaction = p
-	e := scriptTx(0x5f, []byte{0x54})
-	e.Inputs[0].SourceTXID = tx.TxID()
-	e.Inputs[0].SourceTransaction = rawT
-	if err := st.InsertOutputs(context.Background(), tokenTopicA, e.TxID(), []uint32{0}, nil, beefFor(t, e), nil); err != nil {
-		t.Fatal(err)
-	}
-	assertCompacted(t, storedBeef(t, st, e.TxID()), e.TxID(), tx.TxID(), p.TxID(), 600)
 }

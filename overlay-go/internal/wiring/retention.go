@@ -16,8 +16,6 @@ const (
 	MinRetentionDepth = 100
 	// RetentionInterval is the period of the retention pass.
 	RetentionInterval = 10 * time.Minute
-	// retentionBatch bounds one PruneSettledOutputs call; a pass repeats until one comes up short.
-	retentionBatch = 500
 )
 
 var retentionDepthPattern = regexp.MustCompile(`^(0|[1-9][0-9]{0,9})$`)
@@ -42,23 +40,23 @@ func ParseRetentionDepth(raw, arcadeURL string) (uint32, error) {
 	return uint32(n), nil
 }
 
-// Retention runs enginestore's PruneSettledOutputs on an interval with the horizon tip - depth. It takes no
-// maintenance gate: it only deletes spent outputs whose spender is proven depth blocks deep, which no submit,
-// eviction or refold writes or needs (enginestore/retention.go lists every reader).
+// Retention runs enginestore's PruneSettled on an interval with the horizon tip - depth. It takes no maintenance
+// gate: it only deletes spent outputs whose spender is proven depth blocks deep (and confirmed by the chain tracker),
+// which no submit, eviction or refold writes or needs (enginestore/retention.go lists every reader).
 type Retention struct {
 	depth uint32
 	tip   func(ctx context.Context) (uint32, error)
-	prune func(ctx context.Context, horizon uint32, limit int) (int, error)
+	prune func(ctx context.Context, horizon uint32) (int, error)
 	logf  func(format string, args ...any)
 
-	mu   sync.Mutex
-	stop chan struct{}
-	done chan struct{}
+	mu     sync.Mutex
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
-// NewRetention builds the runner; tip is the chain tracker's CurrentHeight, prune the engine store's
-// PruneSettledOutputs.
-func NewRetention(depth uint32, tip func(context.Context) (uint32, error), prune func(context.Context, uint32, int) (int, error), logf func(string, ...any)) *Retention {
+// NewRetention builds the runner; tip is the chain tracker's CurrentHeight, prune one whole pass at a horizon (the
+// engine store's PruneSettled with the chain tracker's root check).
+func NewRetention(depth uint32, tip func(context.Context) (uint32, error), prune func(context.Context, uint32) (int, error), logf func(string, ...any)) *Retention {
 	return &Retention{depth: depth, tip: tip, prune: prune, logf: logf}
 }
 
@@ -73,17 +71,11 @@ func (r *Retention) RunOnce(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 	horizon := tip - r.depth
-	total := 0
-	for {
-		n, err := r.prune(ctx, horizon, retentionBatch)
-		total += n
-		if err != nil {
-			return total, fmt.Errorf("retention: prune below %d: %w", horizon, err)
-		}
-		if n < retentionBatch || ctx.Err() != nil {
-			return total, ctx.Err()
-		}
+	n, err := r.prune(ctx, horizon)
+	if err != nil {
+		return n, fmt.Errorf("retention: prune below %d: %w", horizon, err)
 	}
+	return n, nil
 }
 
 // Start runs a pass every interval until Stop. A second Start replaces the first.
@@ -91,36 +83,43 @@ func (r *Retention) Start(interval time.Duration) {
 	r.Stop()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	stop, done := make(chan struct{}), make(chan struct{})
-	r.stop, r.done = stop, done
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	r.cancel, r.done = cancel, done
 	go func() {
 		defer close(done)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-stop:
+			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				n, err := r.RunOnce(context.Background())
-				if err != nil {
-					r.logf("[mandala] engine retention error: %v", err)
-				} else if n > 0 {
-					r.logf("[mandala] engine retention pruned %d settled spent output(s)", n)
-				}
+			}
+			if ctx.Err() != nil { // a tick and Stop raced: Stop wins
+				return
+			}
+			n, err := r.RunOnce(ctx)
+			switch {
+			case ctx.Err() != nil:
+				return
+			case err != nil:
+				r.logf("[mandala] engine retention error: %v", err)
+			case n > 0:
+				r.logf("[mandala] engine retention pruned %d settled spent output(s)", n)
 			}
 		}
 	}()
 }
 
-// Stop ends the interval and waits for a pass in flight. Idempotent.
+// Stop cancels a pass in flight, ends the interval and waits for the goroutine. Idempotent.
 func (r *Retention) Stop() {
 	r.mu.Lock()
-	stop, done := r.stop, r.done
-	r.stop, r.done = nil, nil
+	cancel, done := r.cancel, r.done
+	r.cancel, r.done = nil, nil
 	r.mu.Unlock()
-	if stop != nil {
-		close(stop)
+	if cancel != nil {
+		cancel()
 		<-done
 	}
 }

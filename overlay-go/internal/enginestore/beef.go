@@ -1,30 +1,31 @@
 package enginestore
 
-// engineBeefs (P5): one document per txid, `{_id: txid, beef, txids, proof, refs, ver}`.
+// engineBeefs (P5): one document per txid, `{_id: txid, beef, txids, refs, ver, compactedProof}`.
 //
 //   - beef  the BEEF every output document of the txid reads (beefShared), byte for byte what used to sit inline on
-//     each of them, except where compaction has applied a known ancestor proof (below).
+//     each of them, except where compaction has applied an ancestor's proof (below).
 //   - txids every other transaction carried in beef, raw (multikey-indexed): the documents a newly proven ancestor
 //     can compact.
-//   - proof the BUMP proving the txid itself, once beef carries one: what a later BEEF that still carries this txid
-//     unproven is compacted with.
 //   - refs  how many beefShared output documents point here. InsertOutputs claims its vouts before writing them and
-//     gives back the ones that already existed; DeleteOutput / DeleteOutputsByTxid give back what they removed; the
-//     document goes when refs reaches 0. Claiming first means a release racing an insert of the same txid on another
-//     topic never sees 0 while the insert's output documents are being written. A fault part-way can only leave refs
-//     too high (the BEEF outlives its outputs), never too low.
+//     gives back the ones that already existed; DeleteOutput / DeleteOutputsByTxid / retention give back what they
+//     removed; the document goes when refs reaches 0. Claiming first means a release racing an insert of the same
+//     txid on another topic never sees 0 while the insert's output documents are being written. A fault part-way can
+//     only leave refs too high (the BEEF outlives its outputs), never too low.
 //   - ver   bumped on every beef write; compaction writes compare-and-swap on it.
+//   - compactedProof  "<height>:<root>" of the last proof of this txid its descendants were compacted with.
 //
-// Compaction. The engine already rewrites a consumer's BEEF when a proof lands (propagateMerkleProofToConsumers),
-// but only along consumedBy, and its submit path merges stored input BEEFs without upgrading an ancestor the
-// submitted BEEF carries raw. So the store also applies proofs it knows: at insert and update, every raw ancestor
-// whose own engineBeefs document carries a proof is switched to that proof, and when UpdateTransactionBEEF lands a
-// proof every stored BEEF carrying that txid is switched too. A switched BEEF is then cut to the subject's atomic
-// ancestry: the same selection lookups already serve (engine hydrateOneFormula -> Beef.AtomicBytes), which stops at a
-// proven transaction. What is dropped is the proven ancestor's own raw ancestry and anything unrelated to the
-// subject; a client verifying the subject needs neither. Proofs only come from BEEFs the engine accepted
-// (SPV-verified at submit, chain-tracker-checked in HandleNewMerkleProof). A BEEF that cannot be compacted is kept
-// as it is; it is still a complete BEEF.
+// Proofs. A transaction's proof is only ever the BUMP its own BEEF entry names (RawTxAndBumpIndex + bump index):
+// that is the one the engine's SPV check verifies. A loose BUMP that merely has the txid as a leaf proves nothing
+// (subjectProof).
+//
+// Compaction runs only on the Arcade proof path: when UpdateTransactionBEEF lands a proof that changed
+// (compactedProof), every stored BEEF carrying that txid switches it to the proof. HandleNewMerkleProof checked the
+// proof against the chain tracker just before. An insert stores the submitted BEEF as it is: substituting a proof
+// stored earlier would need a chain-tracker check the store does not have (a stored proof can be stale after a
+// reorg), and the engine's own propagation plus the Arcade path cover the rest. A switched BEEF drops what only the
+// proven ancestor needed: it keeps the subject's atomic ancestry (the cut lookups already serve through
+// Beef.AtomicBytes, which stops at a proven tx) and every transaction outside that ancestry with its own ancestry
+// (ancillary transactions ride there). A BEEF that cannot be compacted is kept as it is; it is still complete.
 
 import (
 	"context"
@@ -43,7 +44,6 @@ import (
 type beefEntry struct {
 	beef  []byte
 	txids []string
-	proof []byte
 }
 
 // beefProjection is the slice of an output document needed to find its BEEF.
@@ -51,7 +51,27 @@ func beefProjection() bson.D {
 	return bson.D{{Key: "txid", Value: 1}, {Key: "beef", Value: 1}, {Key: "beefShared", Value: 1}}
 }
 
-// describeBeef records raw as txid's BEEF, listing the other raw transactions it carries and the proof of txid.
+// subjectProof is the BUMP b's own entry for txid names (RawTxAndBumpIndex), when it proves txid; nil otherwise.
+// A loose BUMP elsewhere in b that happens to have txid as a leaf is not a proof: SPV never checked it.
+func subjectProof(b *transaction.Beef, txid *chainhash.Hash) *transaction.MerklePath {
+	if b == nil || txid == nil {
+		return nil
+	}
+	bt := b.Transactions[*txid]
+	if bt == nil || bt.DataFormat != transaction.RawTxAndBumpIndex || bt.BumpIndex < 0 || bt.BumpIndex >= len(b.BUMPs) {
+		return nil
+	}
+	bump := b.BUMPs[bt.BumpIndex]
+	if bump == nil {
+		return nil
+	}
+	if _, err := bump.ComputeRoot(txid); err != nil {
+		return nil
+	}
+	return bump
+}
+
+// describeBeef records raw as txid's BEEF, listing the other transactions it carries.
 func describeBeef(b *transaction.Beef, txid *chainhash.Hash, raw []byte) *beefEntry {
 	e := &beefEntry{beef: raw, txids: []string{}}
 	for id, tx := range b.Transactions {
@@ -60,71 +80,48 @@ func describeBeef(b *transaction.Beef, txid *chainhash.Hash, raw []byte) *beefEn
 		}
 	}
 	slices.Sort(e.txids)
-	if bump := b.FindBumpByHash(txid); bump != nil {
-		if _, err := bump.ComputeRoot(txid); err == nil {
-			e.proof = bump.Bytes()
-		}
-	}
 	return e
 }
 
-// prepareBeef serializes beef for txid, first applying every proof engineBeefs knows for a transaction beef carries
-// raw. Without such a proof the bytes are exactly beef.Bytes(). beef itself is never modified (the engine reuses
-// it for every topic of the submit).
-func (s *Store) prepareBeef(ctx context.Context, txid *chainhash.Hash, beef *transaction.Beef) (*beefEntry, error) {
+// entryFor serializes beef for txid exactly as submitted (beef.Bytes()).
+func entryFor(txid *chainhash.Hash, beef *transaction.Beef) (*beefEntry, error) {
 	raw, err := beef.Bytes()
 	if err != nil {
 		return nil, fmt.Errorf("enginestore: serialize BEEF: %w", err)
 	}
-	var unproven []string
-	for id, tx := range beef.Transactions {
-		if id != *txid && tx.DataFormat == transaction.RawTx {
-			unproven = append(unproven, id.String())
-		}
-	}
-	if len(unproven) == 0 {
-		return describeBeef(beef, txid, raw), nil
-	}
-	cur, err := s.beefs.Find(ctx,
-		bson.D{{Key: "_id", Value: bson.D{{Key: "$in", Value: unproven}}}, {Key: "proof", Value: bson.D{{Key: "$exists", Value: true}}}},
-		options.Find().SetProjection(bson.D{{Key: "proof", Value: 1}}))
-	if err != nil {
-		return nil, err
-	}
-	var known []struct {
-		ID    string `bson:"_id"`
-		Proof []byte `bson:"proof"`
-	}
-	if err := cur.All(ctx, &known); err != nil {
-		return nil, err
-	}
-	if len(known) == 0 {
-		return describeBeef(beef, txid, raw), nil
-	}
-	proofs := make(map[chainhash.Hash][]byte, len(known))
-	for _, k := range known {
-		if h, err := chainhash.NewHashFromHex(k.ID); err == nil {
-			proofs[*h] = k.Proof
-		}
-	}
-	work, err := transaction.NewBeefFromBytes(raw)
-	if err != nil {
-		return describeBeef(beef, txid, raw), nil
-	}
-	compacted, ok := applyProofs(work, txid, proofs)
-	if !ok {
-		return describeBeef(beef, txid, raw), nil
-	}
-	compactRaw, err := compacted.Bytes()
-	if err != nil {
-		return describeBeef(beef, txid, raw), nil
-	}
-	return describeBeef(compacted, txid, compactRaw), nil
+	return describeBeef(beef, txid, raw), nil
 }
 
-// applyProofs switches every transaction b carries raw (or under a different proof) that proofs proves, then cuts b
-// to subject's atomic ancestry. ok=false (b unusable, keep the original) when nothing changed or anything fails.
+// atomicIDs is the set of transactions b's atomic selection for txid carries (nil when it cannot be made).
+func atomicIDs(b *transaction.Beef, txid *chainhash.Hash) map[chainhash.Hash]bool {
+	sel, err := atomicCopy(b, txid)
+	if err != nil {
+		return nil
+	}
+	ids := make(map[chainhash.Hash]bool, len(sel.Transactions))
+	for id := range sel.Transactions {
+		ids[id] = true
+	}
+	return ids
+}
+
+func atomicCopy(b *transaction.Beef, txid *chainhash.Hash) (*transaction.Beef, error) {
+	atomic, err := b.AtomicBytes(txid)
+	if err != nil {
+		return nil, err
+	}
+	out, _, err := transaction.NewBeefFromAtomicBytes(atomic)
+	return out, err
+}
+
+// applyProofs switches every transaction b carries raw (or under a different proof) that proofs proves, then keeps
+// subject's atomic ancestry plus every transaction outside that ancestry (with its own ancestry). ok=false (b
+// unusable, keep the original) when nothing changed or anything fails.
 func applyProofs(b *transaction.Beef, subject *chainhash.Hash, proofs map[chainhash.Hash][]byte) (*transaction.Beef, bool) {
+	ancestry := atomicIDs(b, subject)
+	if ancestry == nil {
+		return nil, false
+	}
 	changed := false
 	for id, proofBytes := range proofs {
 		if id == *subject {
@@ -142,8 +139,7 @@ func applyProofs(b *transaction.Beef, subject *chainhash.Hash, proofs map[chainh
 		if err != nil {
 			continue
 		}
-		if bt.DataFormat == transaction.RawTxAndBumpIndex && bt.BumpIndex >= 0 && bt.BumpIndex < len(b.BUMPs) {
-			old := b.BUMPs[bt.BumpIndex]
+		if old := subjectProof(b, &id); old != nil {
 			if oldRoot, err := old.ComputeRoot(&id); err == nil && oldRoot.Equal(*root) && old.BlockHeight == mp.BlockHeight {
 				continue
 			}
@@ -160,13 +156,24 @@ func applyProofs(b *transaction.Beef, subject *chainhash.Hash, proofs map[chainh
 	if !changed {
 		return nil, false
 	}
-	atomic, err := b.AtomicBytes(subject)
+	out, err := atomicCopy(b, subject)
 	if err != nil {
 		return nil, false
 	}
-	out, _, err := transaction.NewBeefFromAtomicBytes(atomic)
-	if err != nil {
-		return nil, false
+	for id, bt := range b.Transactions {
+		if ancestry[id] || bt.DataFormat == transaction.TxIDOnly {
+			continue
+		}
+		if _, kept := out.Transactions[id]; kept {
+			continue
+		}
+		other, err := atomicCopy(b, &id)
+		if err != nil {
+			return nil, false
+		}
+		if err := out.MergeBeef(other); err != nil {
+			return nil, false
+		}
 	}
 	return out, true
 }
@@ -177,9 +184,6 @@ func (s *Store) acquireBeef(ctx context.Context, txid string, entry *beefEntry, 
 	onInsert := bson.D{{Key: "ver", Value: int64(1)}}
 	if entry != nil {
 		onInsert = append(onInsert, bson.E{Key: "beef", Value: entry.beef}, bson.E{Key: "txids", Value: entry.txids})
-		if entry.proof != nil {
-			onInsert = append(onInsert, bson.E{Key: "proof", Value: entry.proof})
-		}
 	}
 	update := bson.D{{Key: "$setOnInsert", Value: onInsert}, {Key: "$inc", Value: bson.D{{Key: "refs", Value: n}}}}
 	_, err := s.beefs.UpdateOne(ctx, bson.D{{Key: "_id", Value: txid}}, update, options.UpdateOne().SetUpsert(true))
@@ -200,14 +204,30 @@ func (s *Store) releaseBeef(ctx context.Context, txid string, n int64) error {
 
 // beefWrite is the update that stores entry over an existing document.
 func beefWrite(entry *beefEntry) bson.D {
-	set := bson.D{{Key: "beef", Value: entry.beef}, {Key: "txids", Value: entry.txids}}
-	update := bson.D{}
-	if entry.proof != nil {
-		set = append(set, bson.E{Key: "proof", Value: entry.proof})
-	} else {
-		update = append(update, bson.E{Key: "$unset", Value: bson.D{{Key: "proof", Value: ""}}})
+	return bson.D{
+		{Key: "$set", Value: bson.D{{Key: "beef", Value: entry.beef}, {Key: "txids", Value: entry.txids}}},
+		{Key: "$inc", Value: bson.D{{Key: "ver", Value: int64(1)}}},
 	}
-	return append(update, bson.E{Key: "$set", Value: set}, bson.E{Key: "$inc", Value: bson.D{{Key: "ver", Value: int64(1)}}})
+}
+
+// claimCompaction records key as the last proof txid's descendants were compacted with; true when it differs from
+// the one recorded (so this call compacts), or, for a txid with no engineBeefs document (only pre-split outputs),
+// when legacyChanged says the stored proof changed.
+func (s *Store) claimCompaction(ctx context.Context, txid, key string, legacyChanged bool) (bool, error) {
+	res, err := s.beefs.UpdateOne(ctx,
+		bson.D{{Key: "_id", Value: txid}, {Key: "compactedProof", Value: bson.D{{Key: "$ne", Value: key}}}},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "compactedProof", Value: key}}}})
+	if err != nil {
+		return false, err
+	}
+	if res.MatchedCount == 1 {
+		return true, nil
+	}
+	n, err := s.beefs.CountDocuments(ctx, bson.D{{Key: "_id", Value: txid}}, options.Count().SetLimit(1))
+	if err != nil {
+		return false, err
+	}
+	return n == 0 && legacyChanged, nil
 }
 
 // replaceBeef overwrites txid's BEEF (UpdateTransactionBEEF). A txid with no document has no shared outputs: nothing
@@ -336,30 +356,28 @@ func (s *Store) loadSharedBeefs(ctx context.Context, docs []outputDoc) (map[stri
 	return out, nil
 }
 
-// txBeefBytes is the BEEF stored for txid by any of its output documents, on any topic: a pre-split document's
-// inline BEEF first, else the shared one; found=false when no output document of txid has one. Like the inline
-// layout, a txid with no output document left has no BEEF.
+// txBeefBytes is the BEEF stored for txid: its engineBeefs document first (one read on the common path), else a
+// pre-split output document's inline BEEF; found=false when neither has one.
 func (s *Store) txBeefBytes(ctx context.Context, txid string) ([]byte, bool, error) {
+	raw, err := s.beefOf(ctx, &outputDoc{Txid: txid, BeefShared: true})
+	if err != nil {
+		return nil, false, err
+	}
+	if len(raw) > 0 {
+		return raw, true, nil
+	}
 	var legacy struct {
 		Beef []byte `bson:"beef"`
 	}
-	err := s.outputs.FindOne(ctx,
+	err = s.outputs.FindOne(ctx,
 		bson.D{{Key: "txid", Value: txid}, {Key: "beef", Value: bson.D{{Key: "$exists", Value: true}}}},
 		options.FindOne().SetProjection(bson.D{{Key: "beef", Value: 1}}),
 	).Decode(&legacy)
-	if err == nil {
-		return legacy.Beef, true, nil
+	if err == mongo.ErrNoDocuments {
+		return nil, false, nil
 	}
-	if err != mongo.ErrNoDocuments {
+	if err != nil {
 		return nil, false, err
 	}
-	n, err := s.outputs.CountDocuments(ctx, bson.D{{Key: "txid", Value: txid}, {Key: "beefShared", Value: true}}, options.Count().SetLimit(1))
-	if err != nil || n == 0 {
-		return nil, false, err
-	}
-	raw, err := s.beefOf(ctx, &outputDoc{Txid: txid, BeefShared: true})
-	if err != nil || len(raw) == 0 {
-		return nil, false, err
-	}
-	return raw, true, nil
+	return legacy.Beef, true, nil
 }
