@@ -44,9 +44,13 @@ type EvictTx func(ctx context.Context, txid string) (EvictionOutcome, error)
 // register this only when Arcade is configured (see WithArcade); a
 // non-empty callbackToken gates every request behind
 // "Authorization: Bearer <token>" or "x-callback-token: <token>".
-func registerArcIngestRoutes(f *fiber.App, h MerkleProofHandler, callbackToken string, evict EvictTx) {
-	f.Post("/arc-ingest", arcIngestHandler(h, callbackToken, evict))
+func registerArcIngestRoutes(f *fiber.App, h MerkleProofHandler, callbackToken string, status TxStatusQuery, evict EvictTx) {
+	f.Post("/arc-ingest", arcIngestHandler(h, callbackToken, status, evict))
 }
+
+// TxStatusQuery reads Arcade's current record of a txid (arcade.StatusClient.Status). /arc-ingest asks it before any
+// eviction: the callback alone is not trusted to unwind admitted history.
+type TxStatusQuery func(ctx context.Context, txid string) (arcade.TxStatus, error)
 
 // arcIngestBody mirrors the JSON body Arcade posts to /arc-ingest
 // (OverlayExpress.ts destructures txid, merklePath, blockHeight, txStatus,
@@ -66,15 +70,19 @@ type arcIngestBody struct {
 // "<txStatus> <extraInfo>" trimmed and bounded to 256 UTF-16 units, so the
 // §9.12 body is the same on both engines.
 //
-// A terminal txStatus evicts the applied transaction via evict (mirroring
-// the TS route's Engine.evictAppliedTransaction — a real @bsv/overlay
-// method that deletes the tx's outputs and notifies lookup services'
-// OutputEvicted; the Go engine has no such API, so the equivalent is
-// assembled in wiring.Build). Eviction success is logged and acknowledged
-// with 200; an eviction error answers 500 so Arcade retries the callback.
-// With a nil evict (eviction not wired) the terminal status is log-only,
-// acknowledged 200 to stop Arcade retrying.
-func arcIngestHandler(h MerkleProofHandler, callbackToken string, evict EvictTx) fiber.Handler {
+// A terminal txStatus (arcade.IsTerminalStatus: a final rejection only) may evict the applied transaction via evict
+// (mirroring the TS route's Engine.evictAppliedTransaction — a real @bsv/overlay method that deletes the tx's outputs
+// and notifies lookup services' OutputEvicted; the Go engine has no such API, so the equivalent is assembled in
+// wiring.Build). Before evicting, the handler asks Arcade for its own record of the txid (status) and evicts only when
+// that record is a final rejection with no block hash and no merkle path (arcade.TxStatus.FinallyRejected). Any other
+// answer keeps the transaction and is acknowledged with 200; a query that fails (or no query wired) answers 503 so
+// Arcade retries — a failure to confirm is never an eviction. Eviction success is logged and acknowledged with 200;
+// an eviction error answers 503 so Arcade retries the callback. With a nil evict (eviction not wired) the terminal
+// status is log-only, acknowledged 200 to stop Arcade retrying.
+//
+// Divergence from the TS overlay (overlay/src/eviction.ts, not deployed): it still evicts on overlay-express's wider
+// isTerminalArcStatus set (DOUBLE_SPEND_ATTEMPTED, MINED_IN_STALE_BLOCK, *ORPHAN*) and on the callback alone.
+func arcIngestHandler(h MerkleProofHandler, callbackToken string, status TxStatusQuery, evict EvictTx) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		if callbackToken != "" && !hasValidCallbackToken(c, callbackToken) {
 			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
@@ -99,12 +107,14 @@ func arcIngestHandler(h MerkleProofHandler, callbackToken string, evict EvictTx)
 			return errorResponse(c, fiber.StatusBadRequest, "Provider callback txid must be 64 hex characters")
 		}
 
-		if arcade.IsTerminalStatus(body.TxStatus, body.ExtraInfo) {
+		if arcade.IsTerminalStatus(body.TxStatus) {
 			reason := evictionReason(body.TxStatus, body.ExtraInfo)
 			var outcome EvictionOutcome
 			var err error
 			if evict == nil {
 				log.Printf("arc-ingest: terminal status %q for txid %s (eviction not wired — state left in place)", body.TxStatus, body.Txid)
+			} else if confirmed, refusal := confirmRejected(c, status, body); !confirmed {
+				return refusal
 			} else if outcome, err = evict(c.UserContext(), body.Txid); err != nil {
 				// Wire contract §9.8: the restore is the whole point of the
 				// eviction, and it runs BEFORE evictedAt is stamped. A failure
@@ -159,6 +169,35 @@ func arcIngestHandler(h MerkleProofHandler, callbackToken string, evict EvictTx)
 			"message": "Transaction status updated",
 		})
 	}
+}
+
+// confirmRejected asks Arcade whether body.Txid is finally rejected. It returns true when eviction may proceed;
+// otherwise it has already written the answer: 503 (retryable) when Arcade could not be asked, 200 with the
+// transaction kept when Arcade's record is anything but a final rejection without a block.
+func confirmRejected(c *fiber.Ctx, status TxStatusQuery, body arcIngestBody) (bool, error) {
+	if status == nil {
+		log.Printf("arc-ingest: terminal status %q for txid %s not evicted: no Arcade status query is wired to confirm it", body.TxStatus, body.Txid)
+		return false, errorResponse(c, fiber.StatusServiceUnavailable, "cannot confirm the terminal status of "+body.Txid+" with Arcade; retry")
+	}
+	st, err := status(c.UserContext(), body.Txid)
+	if err != nil {
+		log.Printf("arc-ingest: terminal status %q for txid %s not evicted: Arcade status query failed: %v", body.TxStatus, body.Txid, err)
+		return false, errorResponse(c, fiber.StatusServiceUnavailable, "cannot confirm the terminal status of "+body.Txid+" with Arcade; retry")
+	}
+	if st.FinallyRejected() {
+		return true, nil
+	}
+	log.Printf("arc-ingest: terminal status %q for txid %s not evicted: Arcade reports %q (blockHash=%q merklePath=%t)",
+		body.TxStatus, body.Txid, st.TxStatus, st.BlockHash, st.MerklePath != "")
+	return false, c.Status(fiber.StatusOK).JSON(fiber.Map{
+		"status":  "success",
+		"message": "Terminal status not confirmed by Arcade; transaction kept",
+		"data": fiber.Map{
+			"txid":         body.Txid,
+			"txStatus":     body.TxStatus,
+			"arcadeStatus": st.TxStatus,
+		},
+	})
 }
 
 // isTxidHex reports whether s is exactly 64 lowercase hex characters.

@@ -53,7 +53,7 @@ func New(app *wiring.App) *fiber.App {
 		if app.EvictTx != nil {
 			evict = app.EvictTx
 		}
-		opts = append(opts, WithArcade(app.Engine, app.ArcadeCallbackToken, evict))
+		opts = append(opts, WithArcade(app.Engine, app.ArcadeCallbackToken, app.ArcadeTxStatus, evict))
 	}
 	return newServer(app.Engine, app.Engine, app.Store, func(ctx context.Context) error {
 		return app.Mongo.Client().Ping(ctx, nil)
@@ -66,6 +66,7 @@ type serverOptions struct {
 	merkleHandler       MerkleProofHandler
 	arcCallbackToken    string
 	evictTx             EvictTx
+	txStatus            TxStatusQuery
 	prepareCompensation PrepareSubmitCompensation
 	admissionSigner     mandala.AdmissionSigner
 	admissionRecorder   AdmissionRecorder
@@ -90,13 +91,15 @@ func WithOutputBeefWhere(f OutputBeefWhereFunc) ServerOption {
 	return func(o *serverOptions) { o.outputBeefWhere = f }
 }
 
-// WithArcade mounts POST /arc-ingest (only with a non-empty callback token).
-func WithArcade(handler MerkleProofHandler, callbackToken string, evict EvictTx) ServerOption {
+// WithArcade mounts POST /arc-ingest (only with a non-empty callback token). status confirms a terminal status with
+// Arcade before evict runs; without it a terminal status is never evicted (503, retryable).
+func WithArcade(handler MerkleProofHandler, callbackToken string, status TxStatusQuery, evict EvictTx) ServerOption {
 	return func(o *serverOptions) {
 		o.arcadeEnabled = true
 		o.merkleHandler = handler
 		o.arcCallbackToken = callbackToken
 		o.evictTx = evict
+		o.txStatus = status
 	}
 }
 
@@ -185,7 +188,7 @@ func newServer(submitter Submitter, lookuper Lookuper, store AdminStore, ping Pi
 		if o.arcCallbackToken == "" {
 			log.Printf("arc-ingest: NOT mounted — ARCADE_CALLBACK_TOKEN is empty; merkle-proof ingestion and terminal-status eviction are disabled until it is set")
 		} else {
-			registerArcIngestRoutes(f, o.merkleHandler, o.arcCallbackToken, o.evictTx)
+			registerArcIngestRoutes(f, o.merkleHandler, o.arcCallbackToken, o.txStatus, o.evictTx)
 		}
 	}
 	f.Use(notFoundMiddleware)

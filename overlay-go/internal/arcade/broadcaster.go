@@ -18,25 +18,31 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 )
 
-// terminalStatuses mirrors ArcadeProvider.ts's TERMINAL_STATUSES set: Arcade
-// txStatus values that will never resolve to a successful broadcast, so the
-// caller must treat them as a failure even when the HTTP status was 2xx.
+// terminalStatuses are the Arcade/ARC txStatus values that are final rejections: the transaction can never be mined,
+// so a broadcast answering one failed, and an /arc-ingest callback naming one may evict.
+//
+// Narrower than ArcadeProvider.ts's TERMINAL_STATUSES (which the TS overlay, never deployed, still uses through
+// isTerminalArcStatus). These are NOT final and are deliberately left out:
+//   - MINED_IN_STALE_BLOCK: the block was orphaned by a reorg; the transaction normally goes back to the mempool and is
+//     re-mined;
+//   - any status or extraInfo naming ORPHAN: the orphan mempool resolves once the missing parent arrives;
+//   - DOUBLE_SPEND_ATTEMPTED: ARC holds the transaction while a competitor exists, and either one may still be mined;
+//     ARC reports REJECTED once the competitor wins.
+//
+// Evicting on any of them unwound history that could still be (or already was) on chain, permanently.
 var terminalStatuses = map[string]bool{
-	"DOUBLE_SPEND_ATTEMPTED": true,
-	"REJECTED":               true,
-	"INVALID":                true,
-	"MALFORMED":              true,
-	"MINED_IN_STALE_BLOCK":   true,
+	"REJECTED":  true,
+	"INVALID":   true,
+	"MALFORMED": true,
 }
 
-// IsTerminalStatus reports whether an Arcade txStatus/extraInfo pair
-// indicates a broadcast (or a later /arc-ingest callback) that will never
-// succeed — port of ArcadeProvider.ts's isTerminalArcStatus, shared by the
-// Broadcaster here and the /arc-ingest handler in internal/httpapi.
-func IsTerminalStatus(status, extraInfo string) bool {
-	upperStatus := strings.ToUpper(status)
-	upperExtra := strings.ToUpper(extraInfo)
-	return terminalStatuses[upperStatus] || strings.Contains(upperStatus, "ORPHAN") || strings.Contains(upperExtra, "ORPHAN")
+// IsTerminalStatus reports whether an Arcade txStatus is a final rejection (terminalStatuses). It is shared by the
+// Broadcaster here (a 2xx answer with a final rejection is a failed broadcast, which /submit compensates) and by the
+// /arc-ingest handler in internal/httpapi (a callback with one may evict, once Arcade confirms it; see TxStatus).
+// Any other status, including the non-final ones above, is not a failure: the synchronous broadcast succeeds and the
+// submit stands.
+func IsTerminalStatus(status string) bool {
+	return terminalStatuses[strings.ToUpper(status)]
 }
 
 // IsBroadcastFailureErr reports whether err is (or wraps) the
@@ -137,8 +143,9 @@ func (b *Broadcaster) Broadcast(tx *transaction.Transaction) (*transaction.Broad
 
 // BroadcastCtx POSTs {"rawTx": <hex>} to {baseURL}/tx and classifies the
 // result (ArcadeProvider.ts's broadcast()): non-2xx is always a failure;
-// 2xx with a terminal txStatus in the body is also a failure; anything else
-// 2xx is a success.
+// 2xx with a final-rejection txStatus in the body (IsTerminalStatus) is also a
+// failure; anything else 2xx, a non-final status such as
+// DOUBLE_SPEND_ATTEMPTED included, is a success.
 func (b *Broadcaster) BroadcastCtx(ctx context.Context, tx *transaction.Transaction) (*transaction.BroadcastSuccess, *transaction.BroadcastFailure) {
 	payload, err := json.Marshal(map[string]string{"rawTx": rawTxForArcade(tx)})
 	if err != nil {
@@ -183,7 +190,7 @@ func (b *Broadcaster) BroadcastCtx(ctx context.Context, tx *transaction.Transact
 		return nil, &transaction.BroadcastFailure{Code: code, Description: data.describe(resp.Status)}
 	}
 
-	if IsTerminalStatus(data.TxStatus, data.ExtraInfo) {
+	if IsTerminalStatus(data.TxStatus) {
 		code := data.TxStatus
 		if code == "" {
 			code = "UNKNOWN"

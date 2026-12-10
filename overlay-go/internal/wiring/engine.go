@@ -67,6 +67,9 @@ type App struct {
 
 	ArcadeEnabled       bool
 	ArcadeCallbackToken string
+	// ArcadeTxStatus reads Arcade's current record of a txid (GET $ARCADE_URL/tx/{txid}); /arc-ingest confirms a final
+	// rejection with it before EvictTx runs. Set only with Arcade.
+	ArcadeTxStatus func(ctx context.Context, txid string) (arcade.TxStatus, error)
 
 	// PrepareSubmitCompensation snapshots a submit's inputs before Engine.Submit and returns the broadcast-failure
 	// compensation (prepareSubmitCompensation). Always set: the snapshot is also what the admission record keeps for
@@ -131,7 +134,9 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		opt(&o)
 	}
 
+	var txStatus func(ctx context.Context, txid string) (arcade.TxStatus, error)
 	if cfg.ArcadeURL != "" {
+		txStatus = arcade.NewStatusClient(cfg.ArcadeURL, cfg.ArcadeAPIKey, nil).Status
 		if o.broadcaster == nil {
 			callbackURL := cfg.ArcadeCallbackURL
 			if callbackURL == "" && cfg.HostingURL != "" {
@@ -265,6 +270,7 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		OwnerIndex:                ownerIndex,
 		ArcadeEnabled:             cfg.ArcadeURL != "",
 		ArcadeCallbackToken:       cfg.ArcadeCallbackToken,
+		ArcadeTxStatus:            txStatus,
 		PrepareSubmitCompensation: prepareSubmitCompensation(es, store),
 		EvictTx:                   evictTx(evictDeps{es: es, store: store, quiesce: maintenance.ReconcileThenSubmit(reconcileLock, gate)}),
 		AppliedAdmissionProof:     appliedAdmissionProof(es),
