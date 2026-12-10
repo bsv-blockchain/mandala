@@ -809,3 +809,33 @@ func TestAdmissionEndpoint_UsesNarrowedCORS(t *testing.T) {
 		t.Fatalf("Access-Control-Allow-Origin = %q, want it withheld from a non-console origin", got)
 	}
 }
+
+// S18 review P2-6: a refusal persisted before S11 with a code a Live refusal can carry may be a
+// poisoned child-before-parent verdict, so it is re-evaluated instead of replayed; one persisted
+// since (marked RefusedStateFree) replays.
+func TestSubmit_PreUpgradeLiveCapableRefusalIsReEvaluated(t *testing.T) {
+	beef, txid := submitBeef(t, 0x1b)
+	for _, c := range []struct {
+		code      string
+		stateFree bool
+		replay    bool
+	}{
+		{CodeConservation, false, false},
+		{CodeAuthority, false, false},
+		{CodeShape, false, false},
+		{CodeLinkage, false, true},
+		{CodeConservation, true, true},
+		{CodeShape, true, true},
+	} {
+		rec := &stubAdmissionStore{record: &mandala.AdmissionRecord{
+			Txid: txid, RefusedCode: c.code, RefusedDescription: "r", RefusedPayloadHash: emptyPayloadHash(), RefusedTopic: testTopicA,
+			RefusedStateFree: c.stateFree,
+		}}
+		stub := &stubSubmitter{steak: overlay.Steak{testTopicA: {OutputsToAdmit: []uint32{0}}}}
+		app := newServer(stub, nil, nil, nil, WithAdmissionSigner(testSigner(t)), WithAdmissionStore(rec, proofOf(nil)))
+		resp := doRequest(t, app, submitBeefReq(beef))
+		if replayed := resp.StatusCode == http.StatusBadRequest && stub.gotCtx == nil; replayed != c.replay {
+			t.Fatalf("%s stateFree=%v: status %d, reached Submit %v; want replay=%v", c.code, c.stateFree, resp.StatusCode, stub.gotCtx != nil, c.replay)
+		}
+	}
+}

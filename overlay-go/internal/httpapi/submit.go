@@ -262,7 +262,7 @@ func serveKnownVerdict(c *fiber.Ctx, ctx context.Context, d submitDeps, txid, pa
 			if record.EvictedAt != "" {
 				return true, k, verdictResponse(c, verdictEvicted, evictedDescription(txid), "")
 			}
-			if record.RefusedCode != "" && record.RefusedPayloadHash == payloadHash {
+			if record.ReplayableRefusal(payloadHash) {
 				return true, k, verdictResponse(c,
 					Verdict{Code: record.RefusedCode, HTTP: fiber.StatusBadRequest, Retryable: false, Final: true},
 					record.RefusedDescription, record.RefusedSpendTxid)

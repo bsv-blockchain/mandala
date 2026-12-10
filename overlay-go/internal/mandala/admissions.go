@@ -276,7 +276,8 @@ type AdmissionRecord struct {
 	RefusedSpendTxid     string                    `bson:"refusedSpendTxid,omitempty"`
 	RefusedAt            string                    `bson:"refusedAt,omitempty"`
 	RefusedPayloadHash   string                    `bson:"refusedPayloadHash,omitempty"`
-	RefusedTopic         string                    `bson:"refusedTopic,omitempty"` // V-6
+	RefusedTopic         string                    `bson:"refusedTopic,omitempty"`     // V-6
+	RefusedStateFree     bool                      `bson:"refusedStateFree,omitempty"` // persisted since S11, which never persists a Live refusal
 	EvictedAt            string                    `bson:"evictedAt,omitempty"`
 	Pending              bool                      `bson:"pending,omitempty"`
 	Restore              *RestoreSnapshot          `bson:"restore,omitempty"`
@@ -286,6 +287,20 @@ type AdmissionRecord struct {
 // topic entry.
 func (r *AdmissionRecord) Admitted() bool {
 	return r != nil && !r.Pending && r.EvictedAt == "" && r.RefusedCode == "" && len(r.Admissions) > 0
+}
+
+// liveCapableCodes are the codes a Live refusal (S11) can carry.
+var liveCapableCodes = []string{string(CodeConservation), string(CodeAuthority), string(CodeShape)}
+
+// ReplayableRefusal reports a persisted refusal for payloadHash that may answer from the record.
+// One persisted before S11 (no refusedStateFree) with a code a Live refusal can carry may be a
+// state-dependent verdict (a child submitted before its parent), so it is re-evaluated instead;
+// a fresh refusal replaces it, marked.
+func (r *AdmissionRecord) ReplayableRefusal(payloadHash string) bool {
+	if r == nil || r.RefusedCode == "" || r.RefusedPayloadHash != payloadHash {
+		return false
+	}
+	return r.RefusedStateFree || !slices.Contains(liveCapableCodes, r.RefusedCode)
 }
 
 // Refusal is one final refusal to persist (A1.3), scoped to the payload it was earned with.
@@ -493,6 +508,7 @@ func (s *Store) MarkRefused(ctx context.Context, r Refusal) error {
 		{Key: "refusedDescription", Value: r.Description},
 		{Key: "refusedPayloadHash", Value: r.PayloadHash},
 		{Key: "refusedAt", Value: IsoStamp(time.Now())},
+		{Key: "refusedStateFree", Value: true}, // S11: never a Live refusal (Persistable); see ReplayableRefusal
 	}
 	unset := bson.D{}
 	for _, f := range []struct{ key, value string }{{"refusedSpendTxid", r.SpendTxid}, {"refusedTopic", r.Topic}} {
