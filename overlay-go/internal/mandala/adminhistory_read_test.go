@@ -56,6 +56,33 @@ func TestSummarizeAdminHistoryAggregates(t *testing.T) {
 	}
 }
 
+// Review P2-4: a history row whose delta is not a Decimal128 (old-format data: a double, an int, a string, or no
+// delta) fails the summary, as the per-row decode did, instead of being summed or counted as 0.
+func TestSummarizeAdminHistoryFailsOnANonDecimalDelta(t *testing.T) {
+	ctx := context.Background()
+	s, db := newTestStore(t)
+	for i, bad := range []any{float64(5), int32(5), int64(5), "5", nil} {
+		tok := stHex(byte(0xa0+i)) + "_0"
+		if _, err := s.AppendAdminHistory(ctx, stHistory(tok, stHex(1), 0, "issue", 1, 0, 1)); err != nil {
+			t.Fatal(err)
+		}
+		e := stHistory(tok, stHex(2), 0, "issue", 1, 0, 2)
+		if _, err := s.AppendAdminHistory(ctx, e); err != nil {
+			t.Fatal(err)
+		}
+		update := bson.D{{Key: "$set", Value: bson.D{{Key: "delta", Value: bad}}}}
+		if bad == nil {
+			update = bson.D{{Key: "$unset", Value: bson.D{{Key: "delta", Value: ""}}}}
+		}
+		if _, err := db.Collection(AdminHistoryCollection).UpdateOne(ctx, bson.D{{Key: "tokenId", Value: tok}, {Key: "txid", Value: stHex(2)}}, update); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.SummarizeAdminHistory(ctx, tok); err == nil {
+			t.Errorf("delta %T(%v): summary = %+v, want an error", bad, bad, got)
+		}
+	}
+}
+
 // The full-history route streams the rows in fold order from a cursor; a callback error stops the walk.
 func TestEachAdminHistoryWalksInFoldOrder(t *testing.T) {
 	ctx := context.Background()

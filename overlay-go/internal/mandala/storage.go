@@ -738,6 +738,10 @@ func adminSummaryPipeline(tokenID string) mongo.Pipeline {
 			{Key: "redeemed", Value: bson.D{{Key: "$sum", Value: bson.D{{Key: "$cond", Value: bson.A{bson.D{{Key: "$lt", Value: bson.A{"$delta", zero}}},
 				bson.D{{Key: "$subtract", Value: bson.A{zero, "$delta"}}}, zero}}}}}},
 			{Key: "count", Value: bson.D{{Key: "$sum", Value: 1}}},
+			// $sum adds doubles and ints and skips strings: count the rows whose delta is not a Decimal128 (missing
+			// included) so the summary fails on them as the per-row decode did.
+			{Key: "nonDecimal", Value: bson.D{{Key: "$sum", Value: bson.D{{Key: "$cond", Value: bson.A{
+				bson.D{{Key: "$ne", Value: bson.A{bson.D{{Key: "$type", Value: "$delta"}}, "decimal"}}}, 1, 0}}}}}},
 		}}},
 	}
 }
@@ -746,13 +750,14 @@ func adminSummaryPipeline(tokenID string) mongo.Pipeline {
 // redeemed, one action per row. TS dedupes per (txid, outputIndex) because its re-admits append duplicates; here the
 // unique (tokenId, txid, outputIndex) index means a token's rows are already one per outpoint. Decimal128 sums of
 // integers are exact below 10^34; a total beyond the storage range comes back rounded, does not decode, and is an
-// error, never a clamp.
+// error, never a clamp. A row whose delta is not a Decimal128 (old-format data) is an error too.
 func (s *Store) SummarizeAdminHistory(ctx context.Context, tokenID string) (AdminHistorySummary, error) {
 	cur, err := s.history.Aggregate(ctx, adminSummaryPipeline(tokenID))
 	rows, err := storeAll[struct {
-		Issued   bson.RawValue `bson:"issued"`
-		Redeemed bson.RawValue `bson:"redeemed"`
-		Count    int64         `bson:"count"`
+		Issued     bson.RawValue `bson:"issued"`
+		Redeemed   bson.RawValue `bson:"redeemed"`
+		Count      int64         `bson:"count"`
+		NonDecimal int64         `bson:"nonDecimal"`
 	}](ctx, cur, err)
 	if err != nil {
 		return AdminHistorySummary{}, err
@@ -760,6 +765,9 @@ func (s *Store) SummarizeAdminHistory(ctx context.Context, tokenID string) (Admi
 	sum := AdminHistorySummary{TotalIssued: zeroAmount(), TotalRedeemed: zeroAmount()}
 	if len(rows) == 0 {
 		return sum, nil
+	}
+	if n := rows[0].NonDecimal; n > 0 {
+		return AdminHistorySummary{}, fmt.Errorf("admin summary: %d row(s) with a delta not stored as decimal128 (old-format data: use a fresh NODE_NAME)", n)
 	}
 	if err := sum.TotalIssued.UnmarshalBSONValue(byte(rows[0].Issued.Type), rows[0].Issued.Value); err != nil {
 		return AdminHistorySummary{}, fmt.Errorf("admin summary: total issued: %w", err)
