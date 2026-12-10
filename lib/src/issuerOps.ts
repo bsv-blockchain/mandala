@@ -20,6 +20,7 @@ import { withIntent } from './txJournal.js'
 import { tryWithLock } from './webLocks.js'
 import { BusyError } from './singleFlight.js'
 import { runAuthorityTx, runDeployTx } from './authority.js'
+import { listAllOutputs } from './walletPaging.js'
 
 // ---------------------------------------------------------------------------
 // Register: ONE tx, ONE output that both carries the public metadata blob and
@@ -165,7 +166,7 @@ export async function issueTokens (p: IssueParams): Promise<IssuerOpResult> {
     const counterparty = identityKey
     const issueDetails: MandalaActionDetails = withBankRef({ kind: 'issue' as const }, depositHash)
 
-    const listResult = await wallet.listOutputs({ basket: TREASURY_BASKET, include: 'entire transactions', limit: 1000 })
+    const listResult = await listAllOutputs(wallet, { basket: TREASURY_BASKET, include: 'entire transactions' })
     if (listResult.BEEF == null) throw new Error('listOutputs returned no BEEF')
     assertSpendablePrior(asset.authOutpoint, listResult.outputs.map(o => o.outpoint))
 

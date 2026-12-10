@@ -13,6 +13,7 @@ import { outpoint } from './tokens.js'
 import { withIntent } from './txJournal.js'
 import { runAuthorityTx, runDeployTx } from './authority.js'
 import { actionDescription } from './assets.js'
+import { listAllOutputs } from './walletPaging.js'
 
 export interface RegistryActionDetails {
   kind: 'admitIdentity' | 'revokeIdentity'
@@ -58,7 +59,7 @@ const tokenIdOf = (ci: RegistryCI, op: string): string =>
   ci.tokenId !== '' ? ci.tokenId : `${op.slice(0, op.lastIndexOf('.'))}_0`
 
 export async function listRegistryAuth (wallet: WalletInterface): Promise<RegistryAuth | null> {
-  const res = await wallet.listOutputs({ basket: TREASURY_BASKET, includeCustomInstructions: true, limit: 1000 })
+  const res = await listAllOutputs(wallet, { basket: TREASURY_BASKET, includeCustomInstructions: true })
   const found: RegistryAuth[] = []
   for (const o of res.outputs) {
     const ci = parseRegistryCI(o.customInstructions)

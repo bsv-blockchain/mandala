@@ -49,15 +49,15 @@ describe('robustness wiring (lib source)', () => {
     expect(assets).toContain('withAdminAuthGate(')
     expect(assets).toContain('assertSpendablePrior(')
     // redeemTokens fails fast on a stale prior via the candidates'
-    // requireSpendable, asserted against the first basket listing, before the
-    // heavier BEEF work.
+    // requireSpendable, asserted against the (single, P9) basket listing
+    // before the listActions and overlay work.
     const redeem = fn(issue, 'redeemTokens')
     expect(redeem).toContain('requireSpendable')
     expect(redeem).toContain('guardRedeemSubmit(')
-    const assertIdx = cand.indexOf('assertSpendablePrior(')
-    const beefIdx = cand.indexOf("include: 'entire transactions'")
+    const assertIdx = cand.indexOf('assertSpendablePrior(opts.requireSpendable')
+    const metaIdx = cand.indexOf('await loadTxMeta(wallet)')
     expect(assertIdx).toBeGreaterThan(-1)
-    expect(beefIdx).toBeGreaterThan(assertIdx)
+    expect(metaIdx).toBeGreaterThan(assertIdx)
   })
 
   it('(2) registry recovers its authority under the registry flight and the authority tx runner', () => {

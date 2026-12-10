@@ -222,6 +222,18 @@ describe('issueTokens on 1Color', () => {
     await expect(issueTokens({ wallet: wallet as any, identityKey: ISSUER, asset, amount: 5n })).rejects.toThrow(/overlay identity key/)
     expect(wallet.createAction).not.toHaveBeenCalled()
   })
+
+  it('S13: finds a live authority past the first 1000 treasury outputs', async () => {
+    const all = Array.from({ length: 1500 }, (_, i) => ({ outpoint: `${i.toString(16).padStart(64, '0')}.0` }))
+    all[1200] = { outpoint: PRIOR }
+    const wallet = mkAdminWallet(1, all)
+    const pageBeef = signableBeef()
+    wallet.listOutputs.mockImplementation(async (a: any) => ({ totalOutputs: all.length, outputs: all.slice(a.offset ?? 0, (a.offset ?? 0) + a.limit), BEEF: pageBeef }))
+    await issueTokens({ wallet: wallet as any, identityKey: ISSUER, asset, amount: 5n })
+    expect(wallet.createAction).toHaveBeenCalled()
+    await submitAdminAction({ wallet: wallet as any, asset: { ...asset, authOutpoint: PRIOR }, details: { kind: 'pause' }, messageBoxClient: { sendMessage: vi.fn() }, identityKey: ISSUER })
+    expect(wallet.createAction).toHaveBeenCalledTimes(2)
+  })
 })
 
 describe('redeemTokens on 1Color', () => {
@@ -322,13 +334,14 @@ describe('redeemTokens on 1Color', () => {
   it('lists the treasury before coin selection when the prior is still spendable', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503, json: async () => ({}) })))
     vi.spyOn(console, 'warn').mockImplementation(() => {})
-    const listOutputs = vi.fn().mockImplementation(async (args: { include?: string }) =>
-      args?.include === 'entire transactions' ? { outputs: [], BEEF: [] } : { outputs: [{ outpoint: bareAsset.authOutpoint }], BEEF: undefined })
+    const listOutputs = vi.fn().mockResolvedValue({ outputs: [{ outpoint: bareAsset.authOutpoint }], BEEF: [] })
     const listActions = vi.fn().mockResolvedValue({ actions: [] })
     const wallet = { listOutputs, listActions, createAction: vi.fn(), signAction: vi.fn() }
     await expect(redeemTokens({ wallet: wallet as any, identityKey: ISSUER, asset: bareAsset, amount: 10n }))
       .rejects.toThrow(/insufficient/)
-    expect(listOutputs.mock.calls[0][0]).not.toEqual(expect.objectContaining({ include: 'entire transactions' }))
+    // P9: one listing, with the BEEF, serves both the prior check and selection.
+    expect(listOutputs).toHaveBeenCalledTimes(1)
+    expect(listOutputs.mock.calls[0][0]).toEqual(expect.objectContaining({ include: 'entire transactions', includeCustomInstructions: true }))
     expect(listActions).toHaveBeenCalled()
     expect(wallet.createAction).not.toHaveBeenCalled()
   })
