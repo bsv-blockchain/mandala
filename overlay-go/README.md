@@ -25,7 +25,10 @@ policy allows, and publishes no SHIP/SLAP record (design §3; BRC-207 lines 775-
 
 A deploy is one submit naming exactly `["tm_mandala", "tm_color_<own txid>_0"]`; any other submit naming `tm_mandala`
 is refused (400 `ERR_SHAPE`). A token transaction names one `tm_color_<assetId>` per token it touches; a KYC action
-names `["tm_mandala_kyc"]`.
+names `["tm_mandala_kyc"]`. The first trusted registry deploy claims the registry atomically at admission, so a
+second, concurrent one is refused; a claim whose deploy the engine never admitted is taken over by a new deploy after
+10 minutes. Evicting a registry action reverts the identity rows it wrote (an evicted `admitIdentity` no longer
+admits), and evicting the registry deploy releases the claim.
 
 Admission signatures. Each `tm_color_<assetId>` STEAK entry with admitted outputs carries the BRC-207 attested
 admission signature: the statement `1color-admit:v1:tm_color_<assetId>:<txid>:<sorted outputs>`, hashed once with

@@ -34,6 +34,7 @@ type memStore struct {
 	states      map[string]AssetAdminState
 	balances    map[string]Amount
 	claim       *string
+	claimAt     time.Time
 	failures    map[string]error
 }
 
@@ -77,10 +78,12 @@ func (m *memStore) putState(st AssetAdminState) {
 	m.states[st.TokenID] = st
 }
 
-func (m *memStore) setClaim(tokenID string) {
+func (m *memStore) setClaim(tokenID string) { m.setClaimAt(tokenID, time.Now()) }
+
+func (m *memStore) setClaimAt(tokenID string, at time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.claim = &tokenID
+	m.claim, m.claimAt = &tokenID, at
 }
 
 // failNext makes the next call of the named method (a StateStore or KYCClaims method name, e.g.
@@ -383,6 +386,31 @@ func (m *memStore) KYCRegistryTokenID(context.Context) (string, bool, error) {
 		return "", false, nil
 	}
 	return *m.claim, true, nil
+}
+
+func (m *memStore) ClaimKYCRegistry(_ context.Context, tokenID string) (string, time.Time, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.fail("ClaimKYCRegistry"); err != nil {
+		return "", time.Time{}, err
+	}
+	if m.claim == nil {
+		m.claim, m.claimAt = &tokenID, time.Now()
+	}
+	return *m.claim, m.claimAt, nil
+}
+
+func (m *memStore) TakeOverKYCRegistryClaim(_ context.Context, from, to string, cutoff time.Time) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.fail("TakeOverKYCRegistryClaim"); err != nil {
+		return false, err
+	}
+	if m.claim == nil || *m.claim != from || !m.claimAt.Before(cutoff) {
+		return false, nil
+	}
+	m.claim, m.claimAt = &to, time.Now()
+	return true, nil
 }
 
 // memEngine answers FindAdmittedOutput for a fixed set of coins on one topic (satoshis 1).

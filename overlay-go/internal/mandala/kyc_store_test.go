@@ -195,3 +195,114 @@ func TestKYCMembershipReadsTheStore(t *testing.T) {
 		}
 	}
 }
+
+// S18: evicting a registry action reverts what it did to the identity's row: the row returns to the
+// state the action replaced (or goes, when the action created it); an evicted action deeper in the
+// row's past is dropped, so a later revert never restores it.
+func TestKYCRevertByTxidRestoresWhatTheActionReplaced(t *testing.T) {
+	st, db, ctx := kycStore(t)
+	holder, receiver := mandalatest.Holder.Identity, mandalatest.Receiver.Identity
+	tx3, tx4 := strings.Repeat("e5", 32), strings.Repeat("f6", 32)
+	apply := func(key, status, txid string) {
+		t.Helper()
+		if err := st.ApplyKYC(ctx, key, status, txid, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	revert := func(txid string) {
+		t.Helper()
+		if err := st.RevertKYCByTxid(ctx, txid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	row := func(key string) *KYCRow {
+		t.Helper()
+		rows, err := st.ListKYC(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range rows {
+			if rows[i].IdentityKey == key {
+				return &rows[i]
+			}
+		}
+		return nil
+	}
+
+	apply(holder, "admitted", kycTx1) // seq 1
+	revert(kycTx1)
+	if r := row(holder); r != nil {
+		t.Fatalf("an evicted first admit left %+v", r)
+	}
+	if active, _ := st.KYCActive(ctx); active {
+		t.Fatal("membership stayed active after its only admit was evicted")
+	}
+
+	apply(holder, "admitted", kycTx1) // seq 2
+	apply(holder, "revoked", kycTx2)  // seq 3
+	revert(kycTx2)
+	if r := row(holder); r == nil || *r != (KYCRow{IdentityKey: holder, Status: "admitted", Txid: kycTx1, AdmitSeq: 2}) {
+		t.Fatalf("after reverting the revoke: %+v", r)
+	}
+
+	apply(holder, "revoked", tx3)  // seq 4
+	apply(holder, "admitted", tx4) // seq 5
+	revert(tx3)                    // deeper in the past: the current row stands
+	if r := row(holder); r == nil || r.Txid != tx4 || r.Status != "admitted" {
+		t.Fatalf("a deep revert moved the row: %+v", r)
+	}
+	revert(tx4) // back past tx3, which is gone, to kycTx1
+	if r := row(holder); r == nil || *r != (KYCRow{IdentityKey: holder, Status: "admitted", Txid: kycTx1, AdmitSeq: 2}) {
+		t.Fatalf("after reverting tx4: %+v", r)
+	}
+
+	apply(receiver, "admitted", kycTx2)
+	revert(kycTx2) // only the rows that action wrote move
+	if r := row(receiver); r != nil {
+		t.Fatalf("receiver row = %+v, want gone", r)
+	}
+	if ok, _ := st.KYCAdmitted(ctx, holder); !ok {
+		t.Fatal("an unrelated revert moved the holder")
+	}
+	if n, _ := db.Collection(KYCRegistryCollection).CountDocuments(ctx, bson.D{{Key: "_id", Value: kycMetaID}}); n != 0 {
+		t.Fatalf("a revert created the meta doc")
+	}
+}
+
+// S18: the registry claim is taken at admission; it moves only from a claimant whose claim is older
+// than the cutoff, to one caller, and is released only by its own token.
+func TestKYCClaimTakeOverAndRelease(t *testing.T) {
+	st, _, ctx := kycStore(t)
+	claimant, at, err := st.ClaimKYCRegistry(ctx, kycTokenA)
+	if err != nil || claimant != kycTokenA || at.IsZero() {
+		t.Fatalf("first claim = %q %v %v", claimant, at, err)
+	}
+	if claimant, at2, err := st.ClaimKYCRegistry(ctx, kycTokenB); err != nil || claimant != kycTokenA || !at2.Equal(at) {
+		t.Fatalf("second claim = %q %v %v; want A's claim unchanged", claimant, at2, err)
+	}
+	if moved, err := st.TakeOverKYCRegistryClaim(ctx, kycTokenA, kycTokenB, at); err != nil || moved {
+		t.Fatalf("takeover of a claim not older than the cutoff = %v, %v", moved, err)
+	}
+	cutoff := at.Add(time.Millisecond)
+	if moved, err := st.TakeOverKYCRegistryClaim(ctx, kycTokenA, kycTokenB, cutoff); err != nil || !moved {
+		t.Fatalf("takeover = %v, %v", moved, err)
+	}
+	if moved, _ := st.TakeOverKYCRegistryClaim(ctx, kycTokenA, kycTx1+"_0", cutoff); moved {
+		t.Fatal("a second takeover from the old claimant moved the claim again")
+	}
+	if id, _, _ := st.KYCRegistryTokenID(ctx); id != kycTokenB {
+		t.Fatalf("claimed = %s, want B", id)
+	}
+	if err := st.ReleaseKYCRegistryClaim(ctx, kycTokenA); err != nil {
+		t.Fatal(err)
+	}
+	if id, _, _ := st.KYCRegistryTokenID(ctx); id != kycTokenB {
+		t.Fatal("a release by another token dropped the claim")
+	}
+	if err := st.ReleaseKYCRegistryClaim(ctx, kycTokenB); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := st.KYCRegistryTokenID(ctx); ok {
+		t.Fatal("the claimant's release kept the claim")
+	}
+}

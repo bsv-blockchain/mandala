@@ -69,9 +69,13 @@ func RestoreInputRow(ctx context.Context, store *Store, journal OwnerRecord) (bo
 }
 
 // RetireOutputs (D-10) takes the value or authority row of every indexed vout of txid plus vout 0;
-// at vout 0 it also drops the deploy metadata and the registry record of <txid>_0. KYC rows are
-// kept (nothing records what they replaced). Idempotent; returns how many vouts had a row.
+// at vout 0 it also drops the deploy metadata, the registry record and the KYC registry claim of
+// <txid>_0. The KYC identity rows txid's registry action wrote go back to what it replaced
+// (S18: an evicted admitIdentity no longer admits). Idempotent; returns how many vouts had a row.
 func RetireOutputs(ctx context.Context, store *Store, txid string) (int, error) {
+	if err := store.RevertKYCByTxid(ctx, txid); err != nil {
+		return 0, err
+	}
 	vouts, err := store.IndexedVoutsByTxid(ctx, txid)
 	if err != nil {
 		return 0, err
@@ -94,6 +98,9 @@ func RetireOutputs(ctx context.Context, store *Store, txid string) (int, error) 
 				return retired, err
 			}
 			if err := store.DeleteRegistryRecord(ctx, tokenID); err != nil {
+				return retired, err
+			}
+			if err := store.ReleaseKYCRegistryClaim(ctx, tokenID); err != nil {
 				return retired, err
 			}
 		}

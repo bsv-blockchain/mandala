@@ -103,7 +103,8 @@ func (l *KYCLookupService) OutputSpent(ctx context.Context, p *engine.OutputSpen
 	return err
 }
 
-// OutputEvicted takes the authority row; the registry row is kept (nothing records what it replaced).
+// OutputEvicted takes the authority row; the identity rows are reverted by RetireOutputs, which the
+// eviction runs per txid.
 func (l *KYCLookupService) OutputEvicted(ctx context.Context, op *transaction.Outpoint) error {
 	if op == nil {
 		return nil

@@ -6,6 +6,7 @@ package wiring
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"reflect"
@@ -449,5 +450,39 @@ func TestEvictWithoutARecordStillUnmarksAndStamps(t *testing.T) {
 	}
 	if evictedAt(t, app, t1.Txid) == "" {
 		t.Fatal("MarkEvicted must create the record and stamp it")
+	}
+}
+
+// S18: evicting an admitIdentity transaction reverts the admission, and evicting the registry deploy
+// releases the registry claim so a new registry can be deployed.
+func TestEvictKYCAdmitRevertsTheIdentityAndTheDeployReleasesTheClaim(t *testing.T) {
+	app := evictionApp(t, "mandala3_test_eviction_kyc_admit")
+	ctx := context.Background()
+	reg := mandalatest.Deploy(t, mandalatest.Issuer, "KYC")
+	regID := reg.Txid + "_0"
+	admitAsHost(t, app, reg, mandala.KYCTopic)
+	details, err := mandala.EncodeAdminDetails(mandala.AdminDetails{Kind: "admitIdentity", IdentityKey: mandalatest.Holder.Identity})
+	if err != nil {
+		t.Fatal(err)
+	}
+	admit := mandalatest.Build(t, []mandalatest.In{{Src: reg, Vout: 0}}, []mandalatest.Out{{Owner: mandalatest.Issuer,
+		Prover: mandalatest.Issuer, TokenID: regID, Payload: mandalatest.AdmPayload(sha256.Sum256(details)), HasPayload: true,
+		Details: details}}, nil)
+	admitAsHost(t, app, admit, mandala.KYCTopic)
+	if ok, err := app.Store.KYCAdmitted(ctx, mandalatest.Holder.Identity); err != nil || !ok {
+		t.Fatalf("precondition: the holder is not admitted (%v)", err)
+	}
+
+	if _, err := app.EvictTx(ctx, admit.Txid); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := app.Store.KYCAdmitted(ctx, mandalatest.Holder.Identity); err != nil || ok {
+		t.Fatalf("the evicted admit still admits the holder (%v)", err)
+	}
+	if _, err := app.EvictTx(ctx, reg.Txid); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := app.Store.KYCRegistryTokenID(ctx); err != nil || ok {
+		t.Fatalf("the evicted registry deploy kept its claim (%v)", err)
 	}
 }

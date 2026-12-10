@@ -221,7 +221,9 @@ func TestRestoreInputRowCreditsOnce(t *testing.T) {
 	}
 }
 
-func TestRetireOutputsDebitsOnceAndKeepsKYCRows(t *testing.T) {
+// S18: retiring a txid also reverts the registry rows its action wrote and releases the registry
+// claim of <txid>_0.
+func TestRetireOutputsDebitsOnceRevertsKYCAndReleasesTheClaim(t *testing.T) {
 	st, db, ctx := refoldStore(t)
 	tx := refoldTx(0x81)
 	tok := tx + "_0"
@@ -250,6 +252,10 @@ func TestRetireOutputsDebitsOnceAndKeepsKYCRows(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if _, err := st.ClaimKYCRegistryTokenID(ctx, tok); err != nil {
+		t.Fatal(err)
+	}
+
 	n, err := RetireOutputs(ctx, st, tx)
 	if err != nil || n != 2 {
 		t.Fatalf("RetireOutputs = %d, %v; want 2 rows retired", n, err)
@@ -266,8 +272,11 @@ func TestRetireOutputsDebitsOnceAndKeepsKYCRows(t *testing.T) {
 	if r, _ := st.FindRegistryRecord(ctx, tok); r != nil {
 		t.Fatalf("registry record kept: %+v", r)
 	}
-	if n := refoldCount(t, ctx, db, KYCRegistryCollection, bson.D{{Key: "identityKey", Value: holder}}); n != 1 {
-		t.Fatalf("%d KYC rows, want the row kept", n)
+	if n := refoldCount(t, ctx, db, KYCRegistryCollection, bson.D{{Key: "identityKey", Value: holder}}); n != 0 {
+		t.Fatalf("%d KYC rows, want the admit reverted", n)
+	}
+	if _, ok, _ := st.KYCRegistryTokenID(ctx); ok {
+		t.Fatal("the registry claim of the retired deploy was kept")
 	}
 	for i := 0; i < 2; i++ {
 		if bal, _ := st.GetBalance(ctx, holder); bal.Cmp(amt(0)) != 0 {

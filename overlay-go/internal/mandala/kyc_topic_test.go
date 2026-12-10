@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-sdk/overlay"
 
@@ -78,7 +79,7 @@ func TestKYCManagerRefusesASecondRegistry(t *testing.T) {
 func TestKYCManagerClaimReadFaultIsUnavailable(t *testing.T) {
 	st := newMemStore()
 	boom := errors.New("boom")
-	st.failNext("KYCRegistryTokenID", boom)
+	st.failNext("ClaimKYCRegistry", boom)
 	_, err := kycRun(t, kycDeploy(t, "Mandala registry"), st, nil)
 	mgrRefusal(t, err, CodeUnavailable, "the registry could not be read; retry", KYCTopic)
 	if !errors.Is(err, boom) {
@@ -253,4 +254,54 @@ func TestKYCManagerRefusesALegacyTokenID(t *testing.T) {
 	if len(st.owners) != 0 {
 		t.Fatalf("journal = %+v", st.owners)
 	}
+}
+
+// S18: the first trusted deploy claims the registry inside the manager, atomically, so a second
+// deploy admitted before ls_mandala_kyc folds the first is refused; a replay of the claimant passes.
+func TestKYCManagerClaimsTheRegistryAtAdmission(t *testing.T) {
+	st := newMemStore()
+	first, second := kycDeploy(t, "Mandala registry"), kycDeploy(t, "Rival registry")
+	got, err := kycRun(t, first, st, nil)
+	mgrAdmit(t, got, err, []uint32{0}, []uint32{})
+	if id, ok, _ := st.KYCRegistryTokenID(context.Background()); !ok || id != brc162.DeployTokenID(first.Txid, 0) {
+		t.Fatalf("claim after the first deploy = %q %v", id, ok)
+	}
+	_, err = kycRun(t, second, st, nil)
+	mgrRefusal(t, err, CodeShape, "tm_mandala_registry: registration chain already exists; register is genesis-only", KYCTopic)
+	got, err = kycRun(t, first, st, nil)
+	mgrAdmit(t, got, err, []uint32{0}, []uint32{})
+}
+
+// A claim whose deploy never reached the engine (a broadcast failure after the manager claimed) is
+// taken over by a new deploy once it is older than the grace window; a recent claim, or one whose
+// deploy the engine holds, is not.
+func TestKYCManagerTakesOverOnlyAStaleUnadmittedClaim(t *testing.T) {
+	ctx := context.Background()
+	stale := strings.Repeat("9e", 32)
+	d := kycDeploy(t, "Mandala registry")
+	own := brc162.DeployTokenID(d.Txid, 0)
+	run := func(at time.Time, admitted bool) (*memStore, error) {
+		st := newMemStore()
+		st.setClaimAt(stale+"_0", at)
+		_, err := kycRunWith(t, d, st, nil, func(k *KYCTopicDeps) {
+			e := engineFor(KYCTopic, d.Tx, nil)
+			if admitted {
+				e.coins[stale+".0"] = []byte{0x51}
+			}
+			k.Engine = e
+		})
+		return st, err
+	}
+	old := time.Now().Add(-2 * kycClaimGrace)
+	st, err := run(old, false)
+	if err != nil {
+		t.Fatalf("stale unadmitted claim: %v", err)
+	}
+	if id, _, _ := st.KYCRegistryTokenID(ctx); id != own {
+		t.Fatalf("claim = %s, want taken over by %s", id, own)
+	}
+	_, err = run(time.Now(), false)
+	mgrRefusal(t, err, CodeShape, "tm_mandala_registry: registration chain already exists; register is genesis-only", KYCTopic)
+	_, err = run(old, true)
+	mgrRefusal(t, err, CodeShape, "tm_mandala_registry: registration chain already exists; register is genesis-only", KYCTopic)
 }
