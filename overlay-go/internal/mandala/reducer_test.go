@@ -116,3 +116,17 @@ func TestFoldEntryStampsTheFoldPosition(t *testing.T) {
 		t.Fatalf("foldEntry = %+v", s)
 	}
 }
+
+// S17 follow-up: a freeze of an outpoint already evicted by a reissue folds to nothing, so a refold
+// of history admitted before the freeze refusal never re-freezes it.
+func TestFoldFreezeOfAnEvictedOutpointIsANoOp(t *testing.T) {
+	tok := strings.Repeat("ab", 32) + "_0"
+	op := strings.Repeat("cd", 32) + ".3"
+	prev := DefaultAssetState(tok, nil)
+	prev.EvictedOutpoints = []string{op}
+	amount, owner := amt(5), mandalatest.Holder.Identity
+	got := FoldAction(prev, AdminDetails{Kind: "freezeOutput", Outpoint: strings.ToUpper(op[:64]) + ".3"}, FoldContext{FrozenAmount: &amount, FrozenOwner: &owner})
+	if len(got.FrozenOutpoints) != 0 {
+		t.Fatalf("frozen = %+v, want none", got.FrozenOutpoints)
+	}
+}

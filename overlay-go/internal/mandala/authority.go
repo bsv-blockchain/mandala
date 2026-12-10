@@ -315,13 +315,18 @@ func authRequireStorageRange(ctx context.Context, ledgers []*brc162.TokenLedger,
 	return nil
 }
 
-// 10. a reissue: the target is frozen, Δ equals the frozen amount, no value inputs, and every value
+// 10. a reissue: the target was not reissued before and is frozen, Δ equals the frozen amount, no value inputs, and every value
 // output of the token goes to the recipient.
 func authRequireReissue(ctx context.Context, l *brc162.TokenLedger, a *CommittedAction, owners []VerifiedOwner, s StateStore) error {
 	target := strings.ToLower(a.Details.Outpoint)
 	st, err := ReadAssetState(ctx, s, l.TokenID)
 	if err != nil {
 		return err
+	}
+	for _, op := range st.EvictedOutpoints { // S17: a target reissued once is never minted again (Live: a refold can un-evict it)
+		if strings.ToLower(op) == target {
+			return asLive(rReissue(l.TokenID, "target was already reissued"))
+		}
 	}
 	var frozen *FrozenRef
 	for i := range st.FrozenOutpoints {

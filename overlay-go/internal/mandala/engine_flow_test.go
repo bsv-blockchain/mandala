@@ -640,7 +640,7 @@ func TestEngineReissuedOutpointCannotBeFrozenAndReissuedAgain(t *testing.T) {
 		{Owner: receiver, Prover: issuer, TokenID: id, Amount: 100},
 	}, nil)
 	_, err = f.submit(again, topic)
-	requireReject(t, err, CodeShape, "token "+id+": reissue target is not frozen")
+	requireReject(t, err, CodeShape, "token "+id+": reissue target was already reissued")
 
 	supply, err := f.store.CirculatingSupply(f.ctx, id)
 	if err != nil || supply.Cmp(big.NewInt(100)) != 0 {

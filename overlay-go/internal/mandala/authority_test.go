@@ -342,7 +342,7 @@ func TestIssueBeyondStorageRangeRefused(t *testing.T) {
 	authIn := acIn(0, acTokA, 0)
 	outs, env := acCommit(t, "issue")
 	_, err := acCase{outs: append(outs, acValue(1, acTokA, 2)), ins: []brc162.Input{authIn}, env: env, store: acNearMax(t, 1)}.run(t)
-	// ERR_SHAPE is a final verdict (HTTP 400, persisted and replayed by payload hash).
+	// ERR_SHAPE, Live (S11): answered 400 but not persisted, since it reads the supply.
 	requireReject(t, err, CodeShape, "token "+acTokA+": amount aggregate exceeds storage range")
 	if _, err := (acCase{outs: append(outs, acValue(1, acTokA, 1)), ins: []brc162.Input{authIn}, env: env, store: acNearMax(t, 1)}).run(t); err != nil {
 		t.Fatalf("an issue up to exactly 10^34-1: %v", err)
@@ -430,5 +430,25 @@ func TestCheckAuthorityResult(t *testing.T) {
 	}
 	if _, err := ReadAssetState(context.Background(), newMemStore(), acTokA); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// S17 follow-up: a target that is both frozen and evicted (a freeze of a reissued outpoint admitted
+// before that freeze was refused) cannot be reissued again. Live: a refold can un-evict it.
+func TestCheckAuthorityReissueOfAnEvictedTargetRefused(t *testing.T) {
+	target := strings.Repeat("ab", 32) + ".0"
+	reissue := acDetails(t, brc162.CborMap{"kind": "reissue", "outpoint": dtOutpoint36(0xab, 0), "recipient": dtKey(t, mt.Holder)})
+	env := acEnv(AdminEntry{Index: 0, Details: hex.EncodeToString(reissue)})
+	s := newMemStore()
+	st := DefaultAssetState(acTokA, nil)
+	st.FrozenOutpoints = []FrozenRef{{Outpoint: target, Amount: amt(30), Owner: mt.Rogue.Identity}}
+	st.EvictedOutpoints = []string{strings.ToUpper(target[:64]) + ".0"}
+	s.putState(st)
+	outs := []brc162.Output{acAuthority(0, acTokA, reissue), acValue(1, acTokA, 30)}
+	owners := acOwnedBy(outs, mt.Issuer.Identity, mt.Issuer.Identity)
+	owners[1].IdentityKey = mt.Holder.Identity
+	_, err := acCase{outs: outs, owners: owners, ins: []brc162.Input{acIn(0, acTokA, 0)}, env: env, store: s}.run(t)
+	if rej := requireReject(t, err, CodeShape, "token "+acTokA+": reissue target was already reissued"); !rej.Live {
+		t.Fatal("the refusal reads the asset state and must be Live")
 	}
 }
