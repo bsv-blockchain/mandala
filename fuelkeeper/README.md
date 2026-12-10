@@ -132,7 +132,7 @@ built. The keeper cannot close this on its own; it bounds it:
 | `FUEL_DAILY_PAIRS` | `20` |
 | `FUEL_PAIRS_PER_MIN` | `60` |
 | `FUEL_GLOBAL_DAILY_PAIRS` | `2000` (pairs per 24 h across all requesters; reached → `ERR_FUEL_UNAVAILABLE`) |
-| `FUEL_REQUESTER_ALLOWLIST` | `""` (comma-separated compressed public keys; empty lets any signed requester draft) |
+| `FUEL_REQUESTER_ALLOWLIST` | `""` (comma-separated compressed public keys; empty lets any signed requester draft; an unlisted requester gets `403 ERR_FUEL_DENIED`, not retryable) |
 | `FK_OVERLAY_URL` | `""` (unset disables sweeper rule 4 and makes `/settle` refuse every settle) |
 | `FK_OVERLAY_ADMIN_TOKEN` | `""` |
 | `FK_POOL_BASKET` | `fuel` |

@@ -189,7 +189,7 @@ func (d *Drafter) Draft(ctx context.Context, req Request) (*Response, *Refusal, 
 		return nil, ineligible("asset is not fuel-eligible"), nil
 	}
 	if !d.cfg.AllowsRequester(requester) {
-		return nil, ineligible("requester is not on the fuel allowlist"), nil
+		return nil, refuse(CodeDenied, 403, false, "requester is not on the fuel allowlist"), nil
 	}
 	if req.FeeRatePerKb < 1 {
 		return nil, ineligible("asset has no feeRatePerKb"), nil

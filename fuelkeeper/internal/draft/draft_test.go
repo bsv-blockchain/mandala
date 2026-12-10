@@ -745,14 +745,17 @@ func TestDraft_FailedDraftEndsInFlight(t *testing.T) {
 }
 
 // FUEL_REQUESTER_ALLOWLIST limits drafts to listed requesters: a fresh key,
-// however well signed, is ineligible.
+// however well signed, is refused like a denied one (403, not retryable:
+// only an operator config change alters the answer).
 func TestDraft_RequesterAllowlist(t *testing.T) {
 	listedPW, listed := newRequester(t)
 	h := newHarness(t, 4, "FUEL_REQUESTER_ALLOWLIST", listed)
 	_, ref, err := h.d.Draft(context.Background(), h.request(t, 1, 3, 0x70))
 	require.NoError(t, err)
 	require.NotNil(t, ref, "an unlisted requester is refused")
-	require.Equal(t, CodeIneligible, ref.Code)
+	require.Equal(t, CodeDenied, ref.Code)
+	require.Equal(t, 403, ref.HTTP)
+	require.False(t, ref.Retryable)
 	wire(t, ref)
 
 	h.reqPW, h.reqHex = listedPW, listed
