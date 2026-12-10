@@ -14,6 +14,8 @@ Previous (2026-09-15): TS overlay (`:8080`) rebuilt from `overlay/dist` and rest
 - v3 admin routes are keyed by tokenId `<txid>_0`: `/admin/authorities/:tokenId`, `/admin/authorities/beef/:txid`, `/admin/asset-state/:tokenId`, `/admin/admin-history[-page]/:tokenId`, `/admin/admin-summary/:tokenId`. An old `txid.vout` id answers 400. `/admin/asset-auth*` is gone.
 - The wallet and the lib can't produce BRC-162 transactions until P4 (lib) and P6 (wallet). P2 is proven by `overlay/src/brc162Flow.test.ts` on the real engine.
 
+**overlay-go engine storage upgrade (P5, per-txid BEEF):** stop the running overlay-go, then start the new build; never run an older and a newer build against one `<NODE_NAME>_lookup_services` at once. No new `NODE_NAME` is needed (old output documents keep their inline BEEF and still read). There is no rollback to an older build after the new one has written: take a Mongo backup before the upgrade and restore that instead. Optional retention: `ENGINE_RETENTION_DEPTH` (off by default, minimum 100, needs `ARCADE_URL`); see `overlay-go/README.md` "Engine storage".
+
 Do **not** print `SERVER_PRIVATE_KEY` (or any other hex private key) in chat.
 
 ---

@@ -79,21 +79,31 @@ silent 0 or a truncated value.
 
 `internal/enginestore` keeps engine outputs in `engineOutputs` and each transaction's BEEF once, in `engineBeefs`
 keyed by txid (P5; before, every admitted output document carried the full submitted BEEF inline). The BEEF document
-is reference-counted by its output documents and goes with the last one. When a proof lands
-(`UpdateTransactionBEEF`), every stored BEEF that carries the proven transaction switches it to the proof and is cut
-to its subject's atomic ancestry, the same cut `/lookup` already serves; an insert applies any proof already known for
-an ancestor its BEEF carries raw. Output documents written before this layout keep their BEEF inline and are read,
-re-proved and deleted as before, so an existing database needs no migration and no new `NODE_NAME`.
+is reference-counted by its output documents and goes with the last one. A transaction's merkle facts come only from
+the BUMP its own BEEF entry names (the one SPV checked), never from a loose BUMP that lists its txid. An insert stores
+the BEEF exactly as submitted. When `/arc-ingest` lands a proof (`UpdateTransactionBEEF`, checked against the chain
+tracker by the engine) that the txid's descendants were not yet compacted with, every stored BEEF carrying that
+transaction switches it to the proof and drops what only that transaction's raw ancestry needed; the subject's
+atomic ancestry (what `/lookup` serves) and every transaction outside it (ancillary transactions) are kept. Output
+documents written before this layout keep their BEEF inline and are read, re-proved and deleted as before, so an
+existing database needs no migration and no new `NODE_NAME`.
 
-Retention (`ENGINE_RETENTION_DEPTH`, opt-in) deletes only spent `engineOutputs` documents whose transaction and spender
-are both proven at least that many blocks below the tip, and keeps the pruned transaction's raw tx (`engineRawTxs`) so
-`/admin/activity` still resolves it. Afterwards `color-admission` reports such an outpoint absent instead of admitted
-and spent (it is not spendable either way), and `/admin/admission/:txid` only falls back to the outputs still stored
-when a txid has no `mandalaAdmissions` row. A spent output whose spender admitted nothing (no document to read its
-height from) is kept. Never pruned: `engineAppliedTransactions` (the dupe gate; without it a resubmitted old
-transaction would be admitted again), and every Mandala collection: the owner journal (token-registry restore reads
-deploy rows), linkage (`/admin/activity`), admissions (color lookups, `/submit` verdict replay) and admin history
-(asset-state refold). `enginestore/retention.go` lists every reader.
+**Upgrading.** Stop the old build, then start this one; do not run both against one database. There is no rollback:
+once this build has written, an older build cannot read the outputs it admitted (no inline BEEF) and a proof it lands
+never reaches `engineBeefs`. Restore a pre-upgrade database backup instead.
+
+Retention (`ENGINE_RETENTION_DEPTH`, opt-in) deletes only spent `engineOutputs` documents whose own transaction and
+spender are both proven at least that many blocks below the tip, with each stored root confirmed by the chain tracker
+at its height on every pass (a root the chain no longer has prunes nothing). Its index is built at boot only when
+retention is on. It keeps the pruned transaction's raw tx and the pruned (topic, vout) in `engineRawTxs`, so
+`/admin/activity` still resolves the transaction and the applied-admission proof that `/submit` and
+`/admin/admission/:txid` fall back to without a `mandalaAdmissions` row still lists every admitted vout. Afterwards
+`color-admission` reports such an outpoint absent instead of admitted and spent (it is not spendable either way). A
+spent output whose spender admitted nothing (no document to read its height from) is kept. Never pruned:
+`engineAppliedTransactions` (the dupe gate; without it a resubmitted old transaction would be admitted again), and
+every Mandala collection: the owner journal (token-registry restore reads deploy rows), linkage (`/admin/activity`),
+admissions (color lookups, `/submit` verdict replay) and admin history (asset-state refold).
+`enginestore/retention.go` lists every reader.
 
 ## Toolchain
 
