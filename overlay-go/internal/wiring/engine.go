@@ -48,6 +48,7 @@ type Config struct {
 	IssuerKeys          []string // parsed MANDALA_ISSUER_KEYS; Build fails on an empty set (manager constructor error)
 	TokenAllowlist      []string // deploy txids; meaningful only when TokenAllowlistSet
 	TokenAllowlistSet   bool
+	RetentionDepth      uint32 // ENGINE_RETENTION_DEPTH (ParseRetentionDepth); 0 = retention off
 }
 
 // App is the wired application: the engine, the Mandala stores, the registrar, the gates and the host seams httpapi
@@ -64,6 +65,8 @@ type App struct {
 	ReconcileLock *maintenance.Gate
 	// OwnerIndex runs the boot and interval refold + reconcile and answers the readiness check.
 	OwnerIndex *OwnerIndexMaintenance
+	// Retention prunes settled spent engine outputs on an interval; nil when ENGINE_RETENTION_DEPTH is off.
+	Retention *Retention
 
 	ArcadeEnabled       bool
 	ArcadeCallbackToken string
@@ -274,6 +277,9 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		AdminAPIToken:             cfg.AdminAPIToken,
 		AdminCORSOrigins:          cfg.AdminCORSOrigins,
 	}
+	if cfg.RetentionDepth > 0 {
+		app.Retention = NewRetention(cfg.RetentionDepth, tracker.CurrentHeight, es.PruneSettledOutputs, log.Printf)
+	}
 	return app, nil
 }
 
@@ -293,13 +299,19 @@ func (a *App) Start(ctx context.Context) error {
 	}
 	a.OwnerIndex.RunOnce(ctx)
 	a.OwnerIndex.Start(OwnerIndexInterval)
+	if a.Retention != nil {
+		a.Retention.Start(RetentionInterval)
+	}
 	return nil
 }
 
-// Close stops the owner-index interval. It never disconnects Mongo; the caller owns the client.
+// Close stops the owner-index and retention intervals. It never disconnects Mongo; the caller owns the client.
 func (a *App) Close() {
 	if a.OwnerIndex != nil {
 		a.OwnerIndex.Stop()
+	}
+	if a.Retention != nil {
+		a.Retention.Stop()
 	}
 }
 

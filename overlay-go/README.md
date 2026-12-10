@@ -73,6 +73,27 @@ silent 0 or a truncated value.
 | `MANDALA_TOKEN_ALLOWLIST` | no | JSON array of deploy txids to host; unset follows every token, `[]` hosts none. |
 | `PORT` | no | Listen port, default `8080`. |
 | `ARCADE_*`, `CHAINTRACKS_*`, `ADMIN_API_TOKEN`, `ADMIN_CORS_ORIGINS` | no | See `.env.example`. |
+| `ENGINE_RETENTION_DEPTH` | no | Off by default (blank or `0`). A block count of at least 100, and only with `ARCADE_URL` (the depth is counted from the Chaintracks tip): every 10 minutes the overlay deletes spent engine output documents whose own transaction and spender are both proven at least that deep. See "Engine storage". |
+
+## Engine storage
+
+`internal/enginestore` keeps engine outputs in `engineOutputs` and each transaction's BEEF once, in `engineBeefs`
+keyed by txid (P5; before, every admitted output document carried the full submitted BEEF inline). The BEEF document
+is reference-counted by its output documents and goes with the last one. When a proof lands
+(`UpdateTransactionBEEF`), every stored BEEF that carries the proven transaction switches it to the proof and is cut
+to its subject's atomic ancestry, the same cut `/lookup` already serves; an insert applies any proof already known for
+an ancestor its BEEF carries raw. Output documents written before this layout keep their BEEF inline and are read,
+re-proved and deleted as before, so an existing database needs no migration and no new `NODE_NAME`.
+
+Retention (`ENGINE_RETENTION_DEPTH`, opt-in) deletes only spent `engineOutputs` documents whose transaction and spender
+are both proven at least that many blocks below the tip, and keeps the pruned transaction's raw tx (`engineRawTxs`) so
+`/admin/activity` still resolves it. Afterwards `color-admission` reports such an outpoint absent instead of admitted
+and spent (it is not spendable either way), and `/admin/admission/:txid` only falls back to the outputs still stored
+when a txid has no `mandalaAdmissions` row. A spent output whose spender admitted nothing (no document to read its
+height from) is kept. Never pruned: `engineAppliedTransactions` (the dupe gate; without it a resubmitted old
+transaction would be admitted again), and every Mandala collection: the owner journal (token-registry restore reads
+deploy rows), linkage (`/admin/activity`), admissions (color lookups, `/submit` verdict replay) and admin history
+(asset-state refold). `enginestore/retention.go` lists every reader.
 
 ## Toolchain
 
@@ -403,7 +424,7 @@ overlay-go/
                                 §6.6 store, attested v1 / σI v3 admission record, fold/refold, reconciler, KYC registry
   internal/mandalatest/      — importable test kit: parties, BEEF/envelope builders, deploy/issue/transfer flows
   internal/maintenance/      — the shared/exclusive maintenance gate
-  internal/enginestore/      — in-repo engine.Storage Mongo implementation
+  internal/enginestore/      — in-repo engine.Storage Mongo implementation (BEEF once per txid, opt-in retention)
   internal/wiring/           — Build: engine, TokenTopics registrar, boot union, eviction, owner-index maintenance
   internal/httpapi/          — Fiber server: /submit (host rules, typed verdicts), /lookup, admin and token routes
   internal/activity/         — the /admin/activity feed

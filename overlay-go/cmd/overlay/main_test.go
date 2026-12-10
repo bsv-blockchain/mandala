@@ -230,3 +230,30 @@ func TestRunBootsBeforeItListensAndClosesAfterShutdown(t *testing.T) {
 		prev = i
 	}
 }
+
+// P5: ENGINE_RETENTION_DEPTH is opt-in (blank or 0 = off), at least wiring.MinRetentionDepth, and needs ARCADE_URL:
+// the depth is counted from Chaintracks' tip.
+func TestLoadConfigEngineRetentionDepth(t *testing.T) {
+	for _, c := range []struct {
+		depth, arcade string
+		want          uint32
+		wantErr       bool
+	}{
+		{"", "", 0, false},
+		{"0", "", 0, false},
+		{"1000", "https://arcade.example", 1000, false},
+		{"1000", "", 0, true},
+		{"99", "https://arcade.example", 0, true},
+		{"-5", "https://arcade.example", 0, true},
+		{"1e3", "https://arcade.example", 0, true},
+		{"01000", "https://arcade.example", 0, true},
+	} {
+		vars := requiredEnv()
+		vars["ENGINE_RETENTION_DEPTH"] = c.depth
+		vars["ARCADE_URL"] = c.arcade
+		cfg, err := loadConfig(envMap(vars))
+		if (err != nil) != c.wantErr || (err == nil && cfg.RetentionDepth != c.want) {
+			t.Fatalf("depth %q arcade %q: RetentionDepth=%d err=%v", c.depth, c.arcade, cfg.RetentionDepth, err)
+		}
+	}
+}

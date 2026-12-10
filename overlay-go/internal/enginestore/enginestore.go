@@ -43,6 +43,7 @@ type Store struct {
 	applied      *mongo.Collection
 	interactions *mongo.Collection
 	beefs        *mongo.Collection // engineBeefs: one BEEF per txid (beef.go)
+	rawTxs       *mongo.Collection // engineRawTxs: raw txs of pruned transactions (retention.go)
 }
 
 var _ engine.Storage = (*Store)(nil)
@@ -62,6 +63,7 @@ func New(db *mongo.Database) (*Store, error) {
 		applied:      db.Collection("engineAppliedTransactions"),
 		interactions: db.Collection("engineInteractions"),
 		beefs:        db.Collection("engineBeefs"),
+		rawTxs:       db.Collection("engineRawTxs"),
 	}
 	ctx := context.Background()
 	uniq := options.Index().SetUnique(true)
@@ -70,6 +72,8 @@ func New(db *mongo.Database) (*Store, error) {
 		{Keys: bson.D{{Key: "txid", Value: 1}}},
 		{Keys: bson.D{{Key: "topic", Value: 1}, {Key: "spent", Value: 1}, {Key: "score", Value: 1}}},
 		{Keys: bson.D{{Key: "topic", Value: 1}, {Key: "merkleState", Value: 1}}},
+		// retention scans spent outputs by height (PruneSettledOutputs); only spent documents are indexed
+		{Keys: bson.D{{Key: "blockHeight", Value: 1}}, Options: options.Index().SetPartialFilterExpression(bson.D{{Key: "spent", Value: true}})},
 	}); err != nil {
 		return nil, fmt.Errorf("engine store: index creation failed on %s: %w", "engineOutputs", err)
 	}
@@ -750,8 +754,9 @@ func (s *Store) DeleteOutputsByTxid(ctx context.Context, txid string) error {
 }
 
 // RawTxHexByTxid reconstructs the raw transaction hex for txid from the BEEF
-// stored for it (txBeefBytes) — the concrete method the /admin/activity route
-// (Task 17) is built over. enginestore has no dedicated raw-tx collection.
+// stored for it (txBeefBytes), or, once retention pruned every output of txid,
+// from the raw tx it kept — the concrete method the /admin/activity route
+// (Task 17) is built over.
 // Returns (_, false, nil) when no stored output carries this txid at all —
 // not an error, mirroring FindOutput's nil-on-missing contract.
 func (s *Store) RawTxHexByTxid(ctx context.Context, txid string) (string, bool, error) {
@@ -760,8 +765,11 @@ func (s *Store) RawTxHexByTxid(ctx context.Context, txid string) (string, bool, 
 		return "", false, fmt.Errorf("enginestore: bad txid %q: %w", txid, err)
 	}
 	raw, found, err := s.txBeefBytes(ctx, txid)
-	if err != nil || !found {
+	if err != nil {
 		return "", false, err
+	}
+	if !found {
+		return s.prunedRawTxHex(ctx, txid)
 	}
 	beef, err := transaction.NewBeefFromBytes(raw)
 	if err != nil {

@@ -141,7 +141,8 @@ func requireEnv(getenv envLookup, name string) (string, error) {
 // loadConfig builds a wiring.Config from the environment. Order: the required NODE_NAME, SERVER_PRIVATE_KEY,
 // HOSTING_URL, MONGO_URL, NETWORK (first missing wins), the NETWORK value, MANDALA_ISSUER_KEYS (required; TS
 // parseIssuerKeys errors byte for byte), MANDALA_TOKEN_ALLOWLIST (optional; unset or blank follows every token,
-// [] hosts none), then the optional Arcade, Chaintracks and admin variables (wiring.Build applies their defaults).
+// [] hosts none), then the optional Arcade, Chaintracks, ENGINE_RETENTION_DEPTH (wiring.ParseRetentionDepth) and admin
+// variables (wiring.Build applies their defaults).
 func loadConfig(getenv envLookup) (wiring.Config, error) {
 	var cfg wiring.Config
 
@@ -182,6 +183,9 @@ func loadConfig(getenv envLookup) (wiring.Config, error) {
 	cfg.ArcadeCallbackToken = getenv("ARCADE_CALLBACK_TOKEN")
 	cfg.ChaintracksURL = getenv("CHAINTRACKS_URL")
 	cfg.ChaintracksPrefix = getenv("CHAINTRACKS_API_PREFIX")
+	if cfg.RetentionDepth, err = wiring.ParseRetentionDepth(getenv("ENGINE_RETENTION_DEPTH"), cfg.ArcadeURL); err != nil {
+		return wiring.Config{}, err
+	}
 
 	// A13: ADMIN_API_TOKEN gates the identity-bearing admin routes; ADMIN_CORS_ORIGINS narrows their CORS
 	// (resolution lives in httpapi.ParseAdminCORSOrigins).
