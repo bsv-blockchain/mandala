@@ -9,6 +9,11 @@
 // the issuer directly. Moving the collected fees to the issuer is left for
 // the 1Color port.
 //
+// Nothing is credited for a transaction the overlay has not admitted: before
+// internalizing, the settler asks the overlay's admission record (the same
+// lookup sweeper rule 4 uses) and refuses anything but a 200 with
+// ErrNotAdmitted.
+//
 // Settle is idempotent. A repeat re-internalizes (the toolbox merges a known
 // tx) and leaves already-settled rows as they are; an unknown txid is a
 // no-op. Nothing is internalized unless every row of the txid matches the
@@ -27,6 +32,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"regexp"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -56,17 +62,32 @@ func invalid(format string, a ...any) error {
 	return fmt.Errorf("%w: %s", ErrInvalid, fmt.Sprintf(format, a...))
 }
 
+// ErrNotAdmitted wraps a refusal to settle a transaction the overlay has not
+// admitted (no admission on record, evicted, finally refused), or that it
+// could not be asked about because no overlay is configured. Nothing was
+// credited.
+var ErrNotAdmitted = errors.New("settle: transaction not admitted by the overlay")
+
+// AdmissionChecker is the overlay admission lookup /settle needs (the
+// sweeper's overlay client, GET /admin/admission/{txid}): the HTTP status,
+// and err when no usable answer arrived.
+type AdmissionChecker interface {
+	AdmissionStatus(ctx context.Context, txid string) (code int, finalReject bool, err error)
+}
+
 // Settler runs §4.6. Safe for concurrent use: two settles of one txid both
 // internalize (the toolbox merges) and the row CAS converges. settled_at is
 // stamped by the store's own clock.
 type Settler struct {
-	st  *store.Store
-	src fuel.Source
+	st        *store.Store
+	src       fuel.Source
+	admission AdmissionChecker
 }
 
-// New returns a Settler.
-func New(st *store.Store, src fuel.Source) *Settler {
-	return &Settler{st: st, src: src}
+// New returns a Settler. With a nil admission checker (no overlay
+// configured) every settle of a known txid is refused with ErrNotAdmitted.
+func New(st *store.Store, src fuel.Source, admission AdmissionChecker) *Settler {
+	return &Settler{st: st, src: src, admission: admission}
 }
 
 // customInstructions is the token output bookkeeping the fuel wallet needs
@@ -117,6 +138,12 @@ func (s *Settler) Settle(ctx context.Context, txid string, beefBytes []byte) (in
 		}
 		plans = append(plans, plan{row: r, vout: vout})
 	}
+	if len(plans) == 0 {
+		return 0, nil
+	}
+	if err := s.checkAdmitted(ctx, txid); err != nil {
+		return 0, err
+	}
 
 	n := 0
 	for _, p := range plans {
@@ -159,6 +186,25 @@ func (s *Settler) Settle(ctx context.Context, txid string, beefBytes []byte) (in
 		n++
 	}
 	return n, nil
+}
+
+// checkAdmitted asks the overlay whether it admitted txid. Only a 200 lets
+// the fee be credited: a fee output of a transaction the overlay never
+// admitted (or evicted) may never be mined, and the BEEF the caller sent is
+// otherwise taken on trust. Any other answer is ErrNotAdmitted; a failed
+// lookup is a transient error.
+func (s *Settler) checkAdmitted(ctx context.Context, txid string) error {
+	if s.admission == nil {
+		return fmt.Errorf("%w: no overlay configured to confirm %s (FK_OVERLAY_URL)", ErrNotAdmitted, txid)
+	}
+	code, _, err := s.admission.AdmissionStatus(ctx, txid)
+	if err != nil {
+		return fmt.Errorf("settle %s: admission lookup: %w", txid, err)
+	}
+	if code != http.StatusOK {
+		return fmt.Errorf("%w: overlay admission lookup for %s answered HTTP %d", ErrNotAdmitted, txid, code)
+	}
+	return nil
 }
 
 // atomicBeef returns AtomicBEEF bytes whose subject is txid, and the subject

@@ -35,6 +35,26 @@ type env struct {
 	src *fuel.Fake
 	c   *clock
 	s   *Settler
+	adm *fakeAdmission
+}
+
+// fakeAdmission answers the overlay admission lookup: 200 for every txid
+// unless a test sets another status or an error.
+type fakeAdmission struct {
+	code  map[string]int
+	err   error
+	calls int
+}
+
+func (f *fakeAdmission) AdmissionStatus(_ context.Context, txid string) (int, bool, error) {
+	f.calls++
+	if f.err != nil {
+		return 0, false, f.err
+	}
+	if c, ok := f.code[txid]; ok {
+		return c, false, nil
+	}
+	return 200, false, nil
 }
 
 func newEnv(t *testing.T) *env {
@@ -46,7 +66,8 @@ func newEnv(t *testing.T) *env {
 	priv, err := ec.NewPrivateKey()
 	require.NoError(t, err)
 	src := fuel.NewFake(priv)
-	return &env{ctx: context.Background(), st: st, src: src, c: c, s: New(st, src)}
+	adm := &fakeAdmission{code: map[string]int{}}
+	return &env{ctx: context.Background(), st: st, src: src, c: c, s: New(st, src, adm), adm: adm}
 }
 
 func newRequester(t *testing.T) string {
@@ -454,4 +475,67 @@ func TestSettle_StoreErrorIsNotInvalid(t *testing.T) {
 	require.NotErrorIs(t, err, ErrInvalid)
 	require.Zero(t, n)
 	require.Empty(t, e.src.Internalized)
+}
+
+// /settle credits fee outputs only for a tx the overlay admitted: a txid the
+// overlay has no record of, or evicted, is refused with ErrNotAdmitted and
+// nothing is internalized or marked settled.
+func TestSettle_RefusesATxTheOverlayDidNotAdmit(t *testing.T) {
+	for _, code := range []int{404, 410, 400} {
+		e := newEnv(t)
+		p := e.draft(t, "req1", newRequester(t), 0, 1)
+		tx := buildTx(t, p)
+		txid := tx.TxID().String()
+		e.consume(t, txid, store.ConsumeItem{Outpoint: p[0].fuel.Outpoint, RequestID: "req1"})
+		e.adm.code[txid] = code
+
+		n, err := e.s.Settle(e.ctx, txid, atomicOf(t, tx))
+		require.ErrorIs(t, err, ErrNotAdmitted, "status %d", code)
+		require.Zero(t, n)
+		require.Empty(t, e.src.Internalized, "status %d: nothing credited", code)
+		rows, _ := e.st.ByTxid(e.ctx, txid)
+		require.Nil(t, rows[0].SettledAt)
+	}
+}
+
+// A failed admission lookup is transient (retry), not a refusal, and credits
+// nothing.
+func TestSettle_AdmissionLookupErrorIsTransient(t *testing.T) {
+	e := newEnv(t)
+	p := e.draft(t, "req1", newRequester(t), 0, 1)
+	tx := buildTx(t, p)
+	txid := tx.TxID().String()
+	e.consume(t, txid, store.ConsumeItem{Outpoint: p[0].fuel.Outpoint, RequestID: "req1"})
+	e.adm.err = errors.New("overlay down")
+
+	_, err := e.s.Settle(e.ctx, txid, atomicOf(t, tx))
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrNotAdmitted)
+	require.NotErrorIs(t, err, ErrInvalid)
+	require.Empty(t, e.src.Internalized)
+}
+
+// Without an overlay to ask, /settle cannot confirm admission and refuses.
+func TestSettle_NoAdmissionCheckRefuses(t *testing.T) {
+	e := newEnv(t)
+	e.s = New(e.st, e.src, nil)
+	p := e.draft(t, "req1", newRequester(t), 0, 1)
+	tx := buildTx(t, p)
+	txid := tx.TxID().String()
+	e.consume(t, txid, store.ConsumeItem{Outpoint: p[0].fuel.Outpoint, RequestID: "req1"})
+
+	_, err := e.s.Settle(e.ctx, txid, atomicOf(t, tx))
+	require.ErrorIs(t, err, ErrNotAdmitted)
+	require.Empty(t, e.src.Internalized)
+}
+
+// An unknown txid is still a no-op that does not reach the overlay.
+func TestSettle_UnknownTxidDoesNotAskTheOverlay(t *testing.T) {
+	e := newEnv(t)
+	p := []pair{{fuel: e.src.AddFuel(t, 1000), fee: feeScript(t)}}
+	tx := buildTx(t, p)
+	n, err := e.s.Settle(e.ctx, tx.TxID().String(), atomicOf(t, tx))
+	require.NoError(t, err)
+	require.Zero(t, n)
+	require.Zero(t, e.adm.calls)
 }

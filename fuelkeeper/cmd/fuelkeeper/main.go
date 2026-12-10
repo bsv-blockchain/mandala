@@ -166,9 +166,17 @@ func run() int {
 		return fail("request verifier", err)
 	}
 	drafter := draft.New(cfg, st, src, verifier, time.Now).WithLogger(logger)
-	settler := settle.New(st, src)
 	overlay := sweeper.NewHTTPOverlayClient(cfg.OverlayURL, cfg.OverlayAdminToken,
 		&http.Client{Timeout: overlayTimeout}, sweeper.WithFuelKey(cfg.APIKey))
+	// /settle confirms the overlay admitted a tx before crediting its fees;
+	// without FK_OVERLAY_URL every settle is refused (ERR_SETTLE_NOT_ADMITTED).
+	var admission settle.AdmissionChecker
+	if overlay != nil {
+		admission = overlay
+	} else {
+		logger.Warn("FK_OVERLAY_URL is unset: /settle cannot confirm admission and refuses every settle; sweeper rule 4 is off")
+	}
+	settler := settle.New(st, src, admission)
 	sw := sweeper.New(st, src, checker, overlay, time.Now, logger,
 		sweeper.WithPoolWatch(cfg.PoolBasket, cfg.PoolTarget, cfg.LowWaterPercent, cfg.Denomination))
 

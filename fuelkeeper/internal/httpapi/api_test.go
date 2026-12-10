@@ -455,6 +455,20 @@ func TestSettle_InvalidMapsTo400Final(t *testing.T) {
 	require.Contains(t, logs.String(), `"level":"ERROR"`)
 }
 
+// A settle refused because the overlay has not admitted the tx is a typed
+// 409, not a 503 or a final 400: the overlay may admit it later, and sweeper
+// rule 4 owns the stuck case.
+func TestSettle_NotAdmittedMapsTo409(t *testing.T) {
+	h := newHarness(t)
+	h.settler.err = fmt.Errorf("%w: overlay admission lookup for %s answered HTTP 404", settle.ErrNotAdmitted, txid1)
+	rec := h.do("POST", "/settle", map[string]any{"txid": txid1, "atomicBeef": "aa"}, h.apiKey)
+	require.Equal(t, 409, rec.Code)
+	m := decodeMap(t, rec)
+	require.Equal(t, "error", m["status"])
+	require.Equal(t, "ERR_SETTLE_NOT_ADMITTED", m["code"])
+	require.Equal(t, true, m["retryable"])
+}
+
 // ---------------------------------------------------------------------------
 // GET /health
 

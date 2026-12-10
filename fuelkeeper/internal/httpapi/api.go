@@ -12,7 +12,8 @@
 // This package owns no business logic: /draft delegates to a Drafter
 // (internal/draft), /consume and /release to the reservation Store
 // (internal/store), /settle to a Settler the caller supplies (internal/settle
-// behind a small interface; only its ErrInvalid sentinel is imported), and
+// behind a small interface; only its ErrInvalid and ErrNotAdmitted sentinels
+// are imported), and
 // /health reads Store.Counts plus the fuel Source, cached for healthCacheTTL.
 // /livez does no I/O at all. Every handler's job is shape validation,
 // status-code mapping and JSON framing only.
@@ -441,6 +442,14 @@ func (s *server) handleSettle(w http.ResponseWriter, r *http.Request) {
 		// credited; an operator has to look at the tx and its rows.
 		s.log.Error("httpapi: settle refused as invalid", "alert", alertSettleInvalid, "err", err, "txid", req.Txid)
 		writeErr(w, http.StatusBadRequest, "ERR_SETTLE_INVALID", false, err.Error())
+		return
+	}
+	if errors.Is(err, settle.ErrNotAdmitted) {
+		// The overlay has no admission for the tx (yet), evicted it, or
+		// cannot be asked: nothing was credited. Retryable: an admission
+		// may still land, and sweeper rule 4 owns the tx that never does.
+		s.log.Warn("httpapi: settle refused: tx not admitted by the overlay", "err", err, "txid", req.Txid)
+		writeErr(w, http.StatusConflict, "ERR_SETTLE_NOT_ADMITTED", true, err.Error())
 		return
 	}
 	if err != nil {
