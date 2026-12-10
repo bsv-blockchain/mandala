@@ -133,7 +133,7 @@ func e2eSignedGet(t *testing.T, path string) *http.Request {
 			KeyID:        nonce,
 			Counterparty: wallet.Counterparty{Type: wallet.CounterpartyTypeOther, Counterparty: mandalatest.Overlay.Priv.PubKey()},
 		},
-		Data: httpapi.AdminRequestMessage(http.MethodGet, path, ts, nonce),
+		Data: httpapi.AdminRequestMessage("http://localhost:8081", http.MethodGet, path, ts, nonce), // e2eBoot's HOSTING_URL
 	}, "")
 	if err != nil {
 		t.Fatal(err)

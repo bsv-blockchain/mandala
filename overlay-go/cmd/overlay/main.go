@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"syscall"
 	"time"
+	"unicode"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 
@@ -166,6 +168,10 @@ func loadConfig(getenv envLookup) (wiring.Config, error) {
 	if cfg.Network != "main" && cfg.Network != "test" {
 		return wiring.Config{}, fmt.Errorf(`NETWORK must be "main" or "test", got %q`, cfg.Network)
 	}
+	// S4: signed admin requests are bound to HOSTING_URL's origin.
+	if _, err := httpapi.CanonicalOrigin(cfg.HostingURL); err != nil {
+		return wiring.Config{}, fmt.Errorf("HOSTING_URL must be an http(s) URL with a host: %w", err)
+	}
 
 	keys, err := wiring.ParseIssuerKeys(getenv("MANDALA_ISSUER_KEYS"))
 	if err != nil {
@@ -187,9 +193,33 @@ func loadConfig(getenv envLookup) (wiring.Config, error) {
 	// A13/S4: ADMIN_API_TOKEN is the optional service bearer on the identity-bearing admin routes (beside issuer-signed
 	// requests); ADMIN_CORS_ORIGINS narrows their CORS (resolution lives in httpapi.ParseAdminCORSOrigins).
 	cfg.AdminAPIToken = getenv("ADMIN_API_TOKEN")
+	if err := checkAdminAPIToken(cfg.AdminAPIToken); err != nil {
+		return wiring.Config{}, err
+	}
 	cfg.AdminCORSOrigins = httpapi.ParseAdminCORSOrigins(getenv("ADMIN_CORS_ORIGINS"), cfg.HostingURL)
 
 	return cfg, nil
+}
+
+// minAdminAPITokenBytes matches the TS overlay's shared-secret floor (overlay/src/secrets.ts).
+const minAdminAPITokenBytes = 32
+
+// checkAdminAPIToken refuses a set ADMIN_API_TOKEN that is short or holds whitespace or control characters: the
+// bearer bypasses the signed gate, so a guessable one opens it, and a mounted secret with a trailing newline never
+// matches the caller's copy. Unset is fine (no bearer is accepted).
+func checkAdminAPIToken(tok string) error {
+	if tok == "" {
+		return nil
+	}
+	if len(tok) < minAdminAPITokenBytes {
+		return fmt.Errorf("ADMIN_API_TOKEN must be at least %d bytes when set", minAdminAPITokenBytes)
+	}
+	for _, r := range tok {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return errors.New("ADMIN_API_TOKEN must not contain whitespace or control characters")
+		}
+	}
+	return nil
 }
 
 // portPattern admits a decimal port with no sign, spaces or leading zeros, so the accepted string is canonical.

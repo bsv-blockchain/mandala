@@ -44,7 +44,7 @@ func New(app *wiring.App) *fiber.App {
 	if app.AdminNonces != nil { // a nil *wiring.AdminNonceStore must stay a nil interface
 		nonces = app.AdminNonces
 	}
-	if v, err := NewAdminRequestVerifier(app.ServerPrivKeyHex, app.IssuerKeys, nonces, nil); err == nil {
+	if v, err := NewAdminRequestVerifier(app.ServerPrivKeyHex, app.HostingURL, app.IssuerKeys, nonces, nil); err == nil {
 		opts = append(opts, WithAdminRequestVerifier(v))
 	} else {
 		log.Printf("httpapi: signed admin requests unavailable, the identity-bearing admin routes accept only ADMIN_API_TOKEN: %v", err)
@@ -215,6 +215,10 @@ func newServer(submitter Submitter, lookuper Lookuper, store AdminStore, ping Pi
 const adminAllowHeaders = "Authorization, Content-Type, " + HeaderAdminIdentity + ", " + HeaderAdminTimestamp + ", " +
 	HeaderAdminNonce + ", " + HeaderAdminSignature
 
+// adminPreflightMaxAge lets a browser reuse a gated route's preflight for 10 minutes: the signed-request headers make
+// every admin read a non-simple request.
+const adminPreflightMaxAge = "600"
+
 // corsMiddleware sets wildcard CORS on every response and answers OPTIONS with 200, except on the identity-bearing
 // admin routes (adminGatedPath), which get narrowed CORS: only an allowed Origin is echoed (with Vary: Origin),
 // Authorization and the signed-request headers are listed, and Access-Control-Allow-Private-Network is omitted.
@@ -227,6 +231,7 @@ func corsMiddleware(adminOrigins []string) fiber.Handler {
 			}
 			c.Set("Access-Control-Allow-Headers", adminAllowHeaders)
 			c.Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+			c.Set("Access-Control-Max-Age", adminPreflightMaxAge)
 			if c.Method() == fiber.MethodOptions {
 				return c.SendStatus(fiber.StatusOK)
 			}

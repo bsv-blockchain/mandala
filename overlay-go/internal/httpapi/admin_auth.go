@@ -47,9 +47,10 @@ const (
 // adminRequestTag versions the signed message; a new layout gets a new tag.
 const adminRequestTag = "mandala-admin-v1"
 
-// AdminRequestProtocol is the BRC-43 protocol the console signs admin requests under (lib/src/adminRequest.ts ADMIN_REQUEST_PROTOCOL),
-// keyID = the request nonce, counterparty = this overlay's identity key. Security level 2 binds the derived key to the
-// overlay, so a signature made for one overlay does not verify at another.
+// AdminRequestProtocol is the BRC-43 protocol the console signs admin requests under (lib/src/adminRequest.ts
+// ADMIN_REQUEST_PROTOCOL), keyID = the request nonce, counterparty = this overlay's identity key. Security level 2 binds
+// the derived key to the overlay key; the origin line in AdminRequestMessage binds the request to one overlay even
+// where several share SERVER_PRIVATE_KEY (and so a key, but not a nonce store).
 var AdminRequestProtocol = wallet.Protocol{SecurityLevel: wallet.SecurityLevelEveryAppAndCounterparty, Protocol: "mandala admin request"}
 
 // AdminRequestWindow is how far a signed request's timestamp may sit from the overlay's clock, either way.
@@ -59,6 +60,18 @@ const AdminRequestWindow = 120 * time.Second
 // fault (503), so a Mongo outage is never reported as bad credentials.
 var ErrAdminUnauthorized = errors.New("unauthorized")
 
+// ErrAdminClockSkew is the one refusal the 401 names (CodeAdminClockSkew): an issuer's timestamp outside
+// AdminRequestWindow. It is the failure an honest console hits (a VM clock after host sleep) and cannot otherwise tell
+// from a revoked key or a replay. errors.Is(err, ErrAdminUnauthorized) holds for it.
+var ErrAdminClockSkew = fmt.Errorf("%w: timestamp outside the %v window", ErrAdminUnauthorized, AdminRequestWindow)
+
+// CodeAdminClockSkew is the 401 body's code for ErrAdminClockSkew.
+const CodeAdminClockSkew = "ERR_ADMIN_CLOCK_SKEW"
+
+// adminNonceTimeout bounds the nonce claim, so a stalled Mongo answers 503 instead of holding the request for the
+// driver's server-selection timeout.
+const adminNonceTimeout = 3 * time.Second
+
 var (
 	adminTimestampPattern = regexp.MustCompile(`^[0-9]{1,15}$`)
 	// The nonce is also the BRC-43 keyID: hex or base64url, 16..128 characters.
@@ -67,10 +80,37 @@ var (
 )
 
 // AdminRequestMessage is the byte string a console signs:
-// "mandala-admin-v1\n<METHOD>\n<request target>\n<timestamp ms>\n<nonce>", where the request target is the path and
-// query exactly as sent (Fiber's OriginalURL).
-func AdminRequestMessage(method, requestTarget, timestamp, nonce string) []byte {
-	return []byte(adminRequestTag + "\n" + method + "\n" + requestTarget + "\n" + timestamp + "\n" + nonce)
+// "mandala-admin-v1\n<origin>\n<METHOD>\n<request target>\n<timestamp ms>\n<nonce>", where origin is the overlay's
+// CanonicalOrigin (the console's configured overlay URL, the overlay's HOSTING_URL) and the request target is the path
+// and query exactly as sent (Fiber's OriginalURL).
+func AdminRequestMessage(origin, method, requestTarget, timestamp, nonce string) []byte {
+	return []byte(adminRequestTag + "\n" + origin + "\n" + method + "\n" + requestTarget + "\n" + timestamp + "\n" + nonce)
+}
+
+// CanonicalOrigin reduces an http(s) URL to scheme://host[:port]: lower case, no userinfo, no default port (80 for
+// http, 443 for https). lib/src/adminRequest.ts canonicalOrigin applies the same rules to the console's overlay URL.
+// A URL without an http(s) scheme and a host is an error.
+func CanonicalOrigin(rawURL string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return "", fmt.Errorf("not a URL: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	if (scheme != "http" && scheme != "https") || host == "" {
+		return "", fmt.Errorf("%q is not an http(s) URL with a host", rawURL)
+	}
+	port := u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port != "" {
+		host += ":" + port
+	}
+	return scheme + "://" + host, nil
 }
 
 // AdminNonceStore records each signed request's (identity, nonce) so it is accepted once. It must be shared by every
@@ -82,17 +122,24 @@ type AdminNonceStore interface {
 
 // AdminRequestVerifier checks a signed admin request against MANDALA_ISSUER_KEYS with this overlay's key.
 type AdminRequestVerifier struct {
-	pw      *wallet.ProtoWallet
-	issuers map[string]bool
-	nonces  AdminNonceStore
-	now     func() time.Time
+	pw           *wallet.ProtoWallet
+	origin       string
+	issuers      map[string]bool
+	nonces       AdminNonceStore
+	now          func() time.Time
+	nonceTimeout time.Duration
 }
 
-// NewAdminRequestVerifier builds the verifier from SERVER_PRIVATE_KEY, the parsed MANDALA_ISSUER_KEYS (canonical
-// lowercase) and the shared nonce store. A nil now is time.Now.
-func NewAdminRequestVerifier(serverPrivHex string, issuerKeys []string, nonces AdminNonceStore, now func() time.Time) (*AdminRequestVerifier, error) {
+// NewAdminRequestVerifier builds the verifier from SERVER_PRIVATE_KEY, HOSTING_URL (its CanonicalOrigin is the origin
+// line every signature must carry), the parsed MANDALA_ISSUER_KEYS (canonical lowercase) and the shared nonce store. A
+// nil now is time.Now.
+func NewAdminRequestVerifier(serverPrivHex, hostingURL string, issuerKeys []string, nonces AdminNonceStore, now func() time.Time) (*AdminRequestVerifier, error) {
 	if nonces == nil {
 		return nil, errors.New("admin request verifier: nonce store is required")
+	}
+	origin, err := CanonicalOrigin(hostingURL)
+	if err != nil {
+		return nil, fmt.Errorf("admin request verifier: HOSTING_URL: %w", err)
 	}
 	priv, err := ec.PrivateKeyFromHex(serverPrivHex)
 	if err != nil {
@@ -109,12 +156,14 @@ func NewAdminRequestVerifier(serverPrivHex string, issuerKeys []string, nonces A
 	if now == nil {
 		now = time.Now
 	}
-	return &AdminRequestVerifier{pw: pw, issuers: issuers, nonces: nonces, now: now}, nil
+	return &AdminRequestVerifier{pw: pw, origin: origin, issuers: issuers, nonces: nonces, now: now, nonceTimeout: adminNonceTimeout}, nil
 }
 
 // Verify checks, cheapest first: the four headers' shapes, the identity is a trusted issuer, the timestamp is within
-// AdminRequestWindow, the BRC-42 signature over AdminRequestMessage (counterparty = the claimed identity), and only
-// then claims the nonce, so an unauthenticated request never writes to the store.
+// AdminRequestWindow (ErrAdminClockSkew), then the BRC-42 signature over AdminRequestMessage (counterparty = the claimed
+// identity), and only then claims the nonce, so an unauthenticated request never writes to the store. No EC work
+// happens before the issuer and window checks pass; what remains (one derivation and one ECDSA verify for a request
+// naming a public issuer key with a current timestamp) is for the per-IP limiter in front of the routes to bound.
 func (v *AdminRequestVerifier) Verify(ctx context.Context, method, requestTarget string, header func(string) string) error {
 	identity, ts, nonce, sigHex := header(HeaderAdminIdentity), header(HeaderAdminTimestamp), header(HeaderAdminNonce), header(HeaderAdminSignature)
 	if !adminIdentityPattern.MatchString(identity) || !v.issuers[identity] {
@@ -129,7 +178,7 @@ func (v *AdminRequestVerifier) Verify(ctx context.Context, method, requestTarget
 	}
 	signedAt := time.UnixMilli(ms)
 	if skew := v.now().Sub(signedAt); skew > AdminRequestWindow || skew < -AdminRequestWindow {
-		return ErrAdminUnauthorized
+		return ErrAdminClockSkew
 	}
 	der, err := hex.DecodeString(sigHex)
 	if err != nil {
@@ -149,7 +198,7 @@ func (v *AdminRequestVerifier) Verify(ctx context.Context, method, requestTarget
 			KeyID:        nonce,
 			Counterparty: wallet.Counterparty{Type: wallet.CounterpartyTypeOther, Counterparty: signer},
 		},
-		Data:      AdminRequestMessage(method, requestTarget, ts, nonce),
+		Data:      AdminRequestMessage(v.origin, method, requestTarget, ts, nonce),
 		Signature: sig,
 	}, "")
 	if err != nil || res == nil || !res.Valid {
@@ -157,7 +206,9 @@ func (v *AdminRequestVerifier) Verify(ctx context.Context, method, requestTarget
 	}
 	// Held until the timestamp has left the window on every replica's clock, plus the same again for skew between
 	// replicas; the TTL monitor only ever deletes late.
-	fresh, err := v.nonces.ClaimAdminNonce(ctx, identity, nonce, signedAt.Add(2*AdminRequestWindow))
+	claimCtx, cancel := context.WithTimeout(ctx, v.nonceTimeout)
+	defer cancel()
+	fresh, err := v.nonces.ClaimAdminNonce(claimCtx, identity, nonce, signedAt.Add(2*AdminRequestWindow))
 	if err != nil {
 		return fmt.Errorf("admin nonce store: %w", err)
 	}
@@ -196,8 +247,8 @@ func IsAdminAuthorized(authorizationHeader, token string) bool {
 }
 
 // AdminAuthMiddleware gates a route: the ADMIN_API_TOKEN bearer (when token is set) or a request signed for signed
-// (when non-nil) passes; anything else is 401 {"error":"unauthorized"}. A nonce-store fault is 503
-// {"error":"unavailable"}. With an empty token and a nil verifier every request is refused.
+// (when non-nil) passes; anything else is 401 {"error":"unauthorized"}, with "code": CodeAdminClockSkew added only for
+// an issuer's out-of-window timestamp. A nonce-store fault or timeout is 503 {"error":"unavailable"}. With an empty token and a nil verifier every request is refused.
 func AdminAuthMiddleware(token string, signed *AdminRequestVerifier) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		if IsAdminAuthorized(c.Get(fiber.HeaderAuthorization), token) {
@@ -211,6 +262,9 @@ func AdminAuthMiddleware(token string, signed *AdminRequestVerifier) fiber.Handl
 			if !errors.Is(err, ErrAdminUnauthorized) {
 				log.Printf("httpapi: admin request refused, nonce store unavailable: %v", err)
 				return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "unavailable"})
+			}
+			if errors.Is(err, ErrAdminClockSkew) {
+				return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "unauthorized", "code": CodeAdminClockSkew})
 			}
 		}
 		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "unauthorized"})

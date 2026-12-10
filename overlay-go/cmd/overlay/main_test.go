@@ -53,12 +53,43 @@ func TestLoadConfigMissingRequiredVarFails(t *testing.T) {
 	}
 }
 
+const strongAdminToken = "0123456789abcdef0123456789abcdef" // 32 bytes
+
 func TestLoadConfigReadsAdminAPIToken(t *testing.T) {
 	vars := requiredEnv()
-	vars["ADMIN_API_TOKEN"] = "shh-console-token"
+	vars["ADMIN_API_TOKEN"] = strongAdminToken
 	cfg, err := loadConfig(envMap(vars))
-	if err != nil || cfg.AdminAPIToken != "shh-console-token" {
+	if err != nil || cfg.AdminAPIToken != strongAdminToken {
 		t.Fatalf("cfg.AdminAPIToken = %q, err %v", cfg.AdminAPIToken, err)
+	}
+}
+
+// The bearer bypasses the signed gate, so a guessable or mangled one is a boot error, not a silent weakness.
+func TestLoadConfigRejectsWeakAdminAPIToken(t *testing.T) {
+	for name, tok := range map[string]string{
+		"short":            "shh-console-token",
+		"trailing newline": strongAdminToken + "\n",
+		"inner space":      "0123456789abcdef 0123456789abcdef",
+		"leading tab":      "\t" + strongAdminToken,
+	} {
+		t.Run(name, func(t *testing.T) {
+			vars := requiredEnv()
+			vars["ADMIN_API_TOKEN"] = tok
+			if _, err := loadConfig(envMap(vars)); err == nil || !strings.Contains(err.Error(), "ADMIN_API_TOKEN") {
+				t.Fatalf("err = %v, want an ADMIN_API_TOKEN boot error", err)
+			}
+		})
+	}
+}
+
+// Signed admin requests are bound to HOSTING_URL's origin, so it must have one.
+func TestLoadConfigRejectsHostingURLWithoutOrigin(t *testing.T) {
+	for _, raw := range []string{"localhost:8081", "overlay.example", "ftp://overlay.example"} {
+		vars := requiredEnv()
+		vars["HOSTING_URL"] = raw
+		if _, err := loadConfig(envMap(vars)); err == nil || !strings.Contains(err.Error(), "HOSTING_URL") {
+			t.Fatalf("HOSTING_URL %q: err = %v, want a HOSTING_URL boot error", raw, err)
+		}
 	}
 }
 
