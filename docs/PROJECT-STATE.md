@@ -670,9 +670,11 @@ finding 3 above.
 
 **Accepted risk (TS parity, not a Go-specific gap).** The admin `GET`
 endpoints (`/admin/asset-state`, `/admin/admin-history(-page)`,
-`/admin/admin-summary`, `/admin/activity`) are unauthenticated on both
-servers — this mirrors the TS overlay's own posture, not a regression
-introduced by the port. `POST /arc-ingest` is likewise unauthenticated
+`/admin/admin-summary`) are unauthenticated on both servers — this mirrors
+the TS overlay's own posture, not a regression introduced by the port.
+(`/admin/activity`, `/admin/registry` and `/admin/admission/:txid` are not:
+overlay-go answers them only to an issuer-signed request or its
+`ADMIN_API_TOKEN` bearer, fail closed; see `overlay-go/README.md`.) `POST /arc-ingest` is likewise unauthenticated
 unless `ARCADE_CALLBACK_TOKEN` is set (see "Optional Arcade path" above);
 the demo's threat model accepts this for both.
 
