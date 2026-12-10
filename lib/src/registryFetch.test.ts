@@ -12,13 +12,13 @@ const rows = [
 describe('fetchRegistry', () => {
   beforeEach(() => {
     mockFetch.mockReset()
-    configureMandala({ overlayUrl: 'http://test-overlay', adminApiToken: '' })
+    configureMandala({ overlayUrl: 'https://test-overlay', adminApiToken: '' })
   })
 
   it('GETs /admin/registry anonymously and parses rows', async () => {
     mockFetch.mockResolvedValueOnce({ ok: true, json: async () => rows })
     const out = await fetchRegistry()
-    expect(mockFetch).toHaveBeenCalledWith('http://test-overlay/admin/registry', { headers: {} })
+    expect(mockFetch).toHaveBeenCalledWith('https://test-overlay/admin/registry', { headers: {} })
     expect(out).toHaveLength(1)
     expect(out[0].identityKey).toBe('02aa')
   })
@@ -28,7 +28,7 @@ describe('fetchRegistry', () => {
     mockFetch.mockResolvedValueOnce({ ok: true, json: async () => rows })
     await fetchRegistry()
     expect(mockFetch).toHaveBeenCalledWith(
-      'http://test-overlay/admin/registry',
+      'https://test-overlay/admin/registry',
       { headers: { Authorization: 'Bearer tok' } }
     )
   })

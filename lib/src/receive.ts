@@ -241,11 +241,18 @@ function describe (note: string | undefined): string {
   return n >= 5 && n <= 50 ? note : DEFAULT_DESCRIPTION
 }
 
-/** A transport failure: no typed overlay verdict (network fault, timeout, 5xx). Only this may fall back offline. */
+/**
+ * A transport failure: the overlay never answered (network fault, timeout) or
+ * something in front of it returned a 5xx without the contract's typed body.
+ * Only this may fall back offline. Any typed `{status:'error', code}` answer,
+ * even a 503 ERR_UNAVAILABLE, proves the overlay is reachable: the message
+ * waits for an online pass instead (S12).
+ */
 export function isTransportFailure (e: unknown): boolean {
-  const err = e as { name?: unknown, code?: unknown, httpStatus?: unknown } | null
+  const err = e as { name?: unknown, code?: unknown, httpStatus?: unknown, typed?: unknown } | null
   if (err == null || typeof err !== 'object') return false
   if (!(e instanceof OverlayRefusedError) && err.name !== 'OverlayRefusedError') return false
+  if (err.typed !== false) return false
   const status = typeof err.httpStatus === 'number' ? err.httpStatus : 0
   return err.code === 'ERR_UNAVAILABLE' && (status === 0 || status >= 500)
 }
@@ -367,21 +374,20 @@ export async function acceptHandover (h: ParsedHandover, o: AcceptOptions): Prom
     if (upgraded) record.marked = false
     record = await o.ledger.put(record)
   }
-  try {
-    await o.wallet.internalizeAction({
-      tx: h.tx,
-      description: describe(h.note),
-      labels: ['mandala', 'receive'],
-      outputs: [{
-        outputIndex: h.outputIndex,
-        protocol: 'basket insertion',
-        insertionRemittance: { basket: colorBasket(h.assetId), customInstructions: JSON.stringify(h.receipt) }
-      }]
-    })
-  } catch (e) {
-    // An earlier attempt internalized and crashed before acknowledging.
-    if (!/already|duplicate|exists/i.test(String((e as Error)?.message ?? e))) throw e
-  }
+  // A replay after a crash before acknowledge needs no special case: the
+  // wallet merges an already-known transaction's outputs without an error
+  // (wallet-toolbox internalizeAction). Every error here is a real refusal,
+  // including the toolbox's "already assigned to a different basket".
+  await o.wallet.internalizeAction({
+    tx: h.tx,
+    description: describe(h.note),
+    labels: ['mandala', 'receive'],
+    outputs: [{
+      outputIndex: h.outputIndex,
+      protocol: 'basket insertion',
+      insertionRemittance: { basket: colorBasket(h.assetId), customInstructions: JSON.stringify(h.receipt) }
+    }]
+  })
   // A coin first credited offline is now settled: clear color_offline.
   if (o.ledger != null && record.state === 'settled' && record.marked === false && o.markSettled != null) {
     try {

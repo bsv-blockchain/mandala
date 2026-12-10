@@ -22,20 +22,20 @@ const emptyPage = () => ({ ok: true, json: async () => ({ entries: [], nextCurso
 describe('fetchOverlayActivity', () => {
   beforeEach(() => {
     mockFetch.mockReset()
-    configureMandala({ overlayUrl: 'http://test-overlay', adminApiToken: '' })
+    configureMandala({ overlayUrl: 'https://test-overlay', adminApiToken: '' })
   })
 
   it('requests a bounded page and no assetId filter when none given', async () => {
     mockFetch.mockResolvedValueOnce(emptyPage())
     await fetchOverlayActivity()
-    expect(mockFetch).toHaveBeenCalledWith('http://test-overlay/admin/activity?limit=100', { headers: {} })
+    expect(mockFetch).toHaveBeenCalledWith('https://test-overlay/admin/activity?limit=100', { headers: {} })
   })
 
   it('encodes assetId, limit, and the cursor into the query string', async () => {
     mockFetch.mockResolvedValueOnce(emptyPage())
     await fetchOverlayActivity('tx id.0', { limit: 50, before: '2026-07-07T00:00:00.000Z' })
     expect(mockFetch).toHaveBeenCalledWith(
-      'http://test-overlay/admin/activity?assetId=tx+id.0&limit=50&before=2026-07-07T00%3A00%3A00.000Z',
+      'https://test-overlay/admin/activity?assetId=tx+id.0&limit=50&before=2026-07-07T00%3A00%3A00.000Z',
       { headers: {} }
     )
   })
@@ -45,7 +45,7 @@ describe('fetchOverlayActivity', () => {
     mockFetch.mockResolvedValueOnce(emptyPage())
     await fetchOverlayActivity('a.0')
     expect(mockFetch).toHaveBeenCalledWith(
-      'http://test-overlay/admin/activity?assetId=a.0&limit=100',
+      'https://test-overlay/admin/activity?assetId=a.0&limit=100',
       { headers: { Authorization: 'Bearer tok' } }
     )
   })

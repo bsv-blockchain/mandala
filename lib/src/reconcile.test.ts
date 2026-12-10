@@ -256,7 +256,7 @@ describe('reconcileWallet — stranded accepted entries (§9.11)', () => {
 
 describe('reconcileWallet — retryable entries (§9.11)', () => {
   const mockFetch = vi.fn()
-  const OVERLAY = 'http://test-overlay'
+  const OVERLAY = 'https://test-overlay'
 
   const retryableEntry = (over: Record<string, unknown> = {}): any => ({
     txid: 'held',
@@ -609,7 +609,7 @@ describe('reconcileWallet — bulk sweep guards', () => {
 
 describe('reconcileWallet — hand-over entries (signed / delivered, Task 15)', () => {
   const mockFetch = vi.fn()
-  const OVERLAY = 'http://test-overlay'
+  const OVERLAY = 'https://test-overlay'
   const RECIPIENT = '02' + '7b'.repeat(32)
 
   /** A well-formed HandoverJournalEntry over SUBJECT (its bytes hash to SUBJECT_TXID). */

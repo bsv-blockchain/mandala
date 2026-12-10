@@ -141,7 +141,7 @@ beforeEach(async () => {
   await journalClear()
   await notifyClear()
   await blindingClear()
-  configureMandala({ overlayUrl: 'http://o', overlayIdentityKey: OVERLAY_KEY })
+  configureMandala({ overlayUrl: 'https://o', overlayIdentityKey: OVERLAY_KEY })
   ledger = createHostLedger(memoryStorage())
   wallet = mkWallet()
   vi.mocked(submitToOverlay).mockReset()

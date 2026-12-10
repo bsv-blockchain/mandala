@@ -1,5 +1,6 @@
 import { WalletProtocol } from '@bsv/sdk'
 import { configureStorage, MandalaStorage } from './storage.js'
+import { assertSecureEndpoint } from './endpointUrl.js'
 
 export const TOPIC = 'tm_mandala'
 export const LOOKUP = 'ls_mandala'
@@ -55,9 +56,12 @@ export interface MandalaEndpoints {
  * Override endpoint configuration at runtime (ESM live bindings propagate).
  * The single entry point: endpoints AND the storage adapter. Omitted fields
  * are left untouched, so existing `configureMandala({ overlayUrl })` calls
- * behave exactly as before.
+ * behave exactly as before. An overlay or MessageBox URL that is not https
+ * (plain http only to a loopback host) throws before anything is applied.
  */
 export function configureMandala (endpoints: MandalaEndpoints): void {
+  assertSecureEndpoint('overlayUrl', endpoints.overlayUrl)
+  assertSecureEndpoint('messageBoxUrl', endpoints.messageBoxUrl)
   if (endpoints.overlayUrl != null) OVERLAY_URL = endpoints.overlayUrl
   if (endpoints.overlayIdentityKey != null) OVERLAY_IDENTITY_KEY = endpoints.overlayIdentityKey
   if (endpoints.messageBoxUrl != null) MESSAGEBOX_URL = endpoints.messageBoxUrl

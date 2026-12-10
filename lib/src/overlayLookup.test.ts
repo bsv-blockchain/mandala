@@ -42,7 +42,7 @@ async function lookupError (p: Promise<unknown>): Promise<LookupError> {
 
 beforeEach(() => {
   clearDeployTxCache()
-  configureMandala({ overlayUrl: 'http://o' })
+  configureMandala({ overlayUrl: 'https://o' })
 })
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -56,7 +56,7 @@ describe('postLookup', () => {
     const res = await postLookup('ls_color_x', { a: 1 }, { fetch: f as any })
     expect(f).toHaveBeenCalledTimes(1)
     const [url, init] = f.mock.calls[0] as unknown as [string, any]
-    expect(url).toBe('http://o/lookup')
+    expect(url).toBe('https://o/lookup')
     expect(init.method).toBe('POST')
     expect(init.headers['Content-Type']).toBe('application/json')
     expect(JSON.parse(init.body)).toEqual({ service: 'ls_color_x', query: { a: 1 } })
@@ -65,8 +65,8 @@ describe('postLookup', () => {
 
   it('uses an explicit url over the configured one', async () => {
     const f = vi.fn(async () => ok({ type: 'output-list', outputs: [] }))
-    await postLookup('s', {}, { url: 'http://other', fetch: f as any })
-    expect((f.mock.calls[0] as unknown as [string])[0]).toBe('http://other/lookup')
+    await postLookup('s', {}, { url: 'https://other', fetch: f as any })
+    expect((f.mock.calls[0] as unknown as [string])[0]).toBe('https://other/lookup')
   })
 
   it('an entry without txid is an invalid answer even when its AtomicBEEF names a subject (C§6: txid required)', async () => {

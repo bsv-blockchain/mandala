@@ -90,7 +90,7 @@ beforeEach(async () => {
   await journalClear()
   await notifyClear()
   vi.mocked(submitAndBroadcast).mockReset().mockResolvedValue({ outputsToAdmit: [0, 1] } as any)
-  configureMandala({ overlayUrl: 'http://o', overlayIdentityKey: OVERLAY_KEY })
+  configureMandala({ overlayUrl: 'https://o', overlayIdentityKey: OVERLAY_KEY })
 })
 afterEach(() => {
   configureMandala({ overlayIdentityKey: '' })
@@ -131,7 +131,7 @@ describe('registerAsset on 1Color', () => {
     ({ wallet: wallet as any, identityKey: ISSUER, label: 'Test Dollar', ticker: 'tusd', decimals: 2 })
 
   it('fails closed before any wallet call while the overlay identity key is unset (S5)', async () => {
-    configureMandala({ overlayUrl: 'http://o', overlayIdentityKey: '' })
+    configureMandala({ overlayUrl: 'https://o', overlayIdentityKey: '' })
     const wallet = mkRegWallet()
     await expect(registerAsset(params(wallet))).rejects.toThrow(/overlay identity key/)
     expect(wallet.createAction).not.toHaveBeenCalled()

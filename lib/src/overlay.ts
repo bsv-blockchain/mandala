@@ -160,8 +160,15 @@ export class OverlayRefusedError extends Error {
    * nothing happened.
    */
   readonly outcome: OverlayRefusalOutcome
+  /**
+   * True when the overlay answered with the contract's typed
+   * `{status:'error', code}` body: the overlay was reached and judged, so the
+   * receive path must never treat it as a transport failure (S12), whatever
+   * the code or status.
+   */
+  readonly typed: boolean
 
-  constructor (p: { code: string, description?: string, retryable?: boolean, spendTxid?: string, httpStatus?: number, outcome?: OverlayRefusalOutcome }) {
+  constructor (p: { code: string, description?: string, retryable?: boolean, spendTxid?: string, httpStatus?: number, outcome?: OverlayRefusalOutcome, typed?: boolean }) {
     super(p.description != null && p.description !== '' ? `overlay refused (${p.code}): ${p.description}` : `overlay refused (${p.code})`)
     this.name = 'OverlayRefusedError'
     this.code = p.code
@@ -171,6 +178,7 @@ export class OverlayRefusedError extends Error {
     // An explicit 'unknown' always wins; 'refused' must also satisfy the rule.
     const derived = refusalOutcome(p.code, this.httpStatus)
     this.outcome = p.outcome === 'unknown' ? 'unknown' : derived
+    this.typed = p.typed === true
   }
 }
 
@@ -211,7 +219,8 @@ export function overlayErrorFromResponse (httpStatus: number, body: string | nul
       description: typeof parsed.description === 'string' ? parsed.description : undefined,
       retryable: parsed.retryable === true,
       spendTxid: typeof parsed.spendTxid === 'string' ? parsed.spendTxid : undefined,
-      httpStatus
+      httpStatus,
+      typed: true
     })
   }
   return new OverlayRefusedError({

@@ -33,3 +33,21 @@ describe('readMandalaConfig (S5: fail closed)', () => {
     expect((r as any).reason).toContain(name)
   })
 })
+
+// S12: plain http lets a network attacker forge or drop overlay answers (and
+// force the offline receive path); only loopback hosts may skip TLS.
+describe('readMandalaConfig refuses plain http except to a loopback host', () => {
+  it.each(['http://127.0.0.1:8082', 'http://[::1]:8082', 'http://LOCALHOST:8082', 'https://overlay.example'])('accepts %s', (url) => {
+    const r = readMandalaConfig({ ...good, VITE_OVERLAY_URL: url, VITE_MESSAGEBOX_URL: url })
+    expect(r.ok).toBe(true)
+  })
+
+  it.each(['http://overlay.example', 'http://10.0.0.5:8082', 'http://localhost@evil.example', 'http://localhost.evil.example'])('refuses %s', (url) => {
+    const o = readMandalaConfig({ ...good, VITE_OVERLAY_URL: url })
+    expect(o.ok).toBe(false)
+    expect((o as any).reason).toContain('VITE_OVERLAY_URL')
+    const m = readMandalaConfig({ ...good, VITE_MESSAGEBOX_URL: url })
+    expect(m.ok).toBe(false)
+    expect((m as any).reason).toContain('VITE_MESSAGEBOX_URL')
+  })
+})

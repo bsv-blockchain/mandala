@@ -252,7 +252,7 @@ describe('fetchRegistryBeef / loadRegistryInputBeef', () => {
   beforeEach(() => {
     mockFetch.mockReset()
     vi.stubGlobal('fetch', mockFetch)
-    configureMandala({ overlayUrl: 'http://test-overlay' })
+    configureMandala({ overlayUrl: 'https://test-overlay' })
   })
   afterEach(() => { vi.unstubAllGlobals() })
 
@@ -260,7 +260,7 @@ describe('fetchRegistryBeef / loadRegistryInputBeef', () => {
     const beef = tx.toBEEF()
     mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ beef }) })
     expect(await fetchRegistryBeef(TXID, 3)).toEqual(beef)
-    expect(mockFetch).toHaveBeenCalledWith(`http://test-overlay/admin/registry/beef/${TXID}?vout=3`)
+    expect(mockFetch).toHaveBeenCalledWith(`https://test-overlay/admin/registry/beef/${TXID}?vout=3`)
   })
 
   it('accepts a hex-encoded beefHex body as readily as a byte array', async () => {
@@ -305,7 +305,7 @@ describe('recoverRegistryAuth hands the wallet AtomicBEEF', () => {
   beforeEach(() => {
     mockFetch.mockReset()
     vi.stubGlobal('fetch', mockFetch)
-    configureMandala({ overlayUrl: 'http://test-overlay' })
+    configureMandala({ overlayUrl: 'https://test-overlay' })
     mockFetch.mockImplementation(async (url: string) => {
       if (url.endsWith('/admin/registry')) return { ok: true, json: async () => [row] }
       if (url.includes('/admin/registry/beef/')) return { ok: true, json: async () => ({ beef: tx.toBEEF() }) }

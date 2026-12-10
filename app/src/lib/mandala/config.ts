@@ -23,6 +23,10 @@ export type MandalaConfigResult =
 
 const IDENTITY_KEY = /^0[23][0-9a-f]{64}$/
 
+// S12: plain http only to a loopback host (local development); anything
+// else must be https, or a network attacker can forge and drop answers.
+const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]'])
+
 function httpUrl(v: string | undefined): string | null {
   if (typeof v !== 'string' || v === '') return null
   let u: URL
@@ -31,8 +35,9 @@ function httpUrl(v: string | undefined): string | null {
   } catch {
     return null
   }
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null
-  return v
+  if (u.protocol === 'https:') return v
+  if (u.protocol === 'http:' && LOOPBACK.has(u.hostname)) return v
+  return null
 }
 
 export function readMandalaConfig(env: Record<string, string | undefined>): MandalaConfigResult {
@@ -45,11 +50,11 @@ export function readMandalaConfig(env: Record<string, string | undefined>): Mand
   }
   const overlayUrl = httpUrl(env.VITE_OVERLAY_URL)
   if (overlayUrl === null) {
-    return { ok: false, reason: 'VITE_OVERLAY_URL must be an http(s) URL of the Mandala overlay' }
+    return { ok: false, reason: 'VITE_OVERLAY_URL must be an https URL of the Mandala overlay (plain http only to localhost, 127.0.0.1 or [::1])' }
   }
   const messageBoxUrl = httpUrl(env.VITE_MESSAGEBOX_URL)
   if (messageBoxUrl === null) {
-    return { ok: false, reason: 'VITE_MESSAGEBOX_URL must be an http(s) URL of the MessageBox server' }
+    return { ok: false, reason: 'VITE_MESSAGEBOX_URL must be an https URL of the MessageBox server (plain http only to localhost, 127.0.0.1 or [::1])' }
   }
   return {
     ok: true,

@@ -53,7 +53,7 @@ describe('loadTreasuryCandidates', () => {
   // for 'locking scripts'; the loader must still find the coin via the BEEF
   // listing it fetches anyway.
   it('decodes the token output from the BEEF when the listing lacks lockingScript', async () => {
-    configureMandala({ overlayUrl: 'http://test-overlay', overlayIdentityKey: '02' + 'ab'.repeat(32) })
+    configureMandala({ overlayUrl: 'https://test-overlay', overlayIdentityKey: '02' + 'ab'.repeat(32) })
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503, json: async () => ({}) })))
     const assetId = 'cc'.repeat(32) + '_0'
     const { tx, beef } = fund([{ assetId, amount: 25n }])
@@ -71,7 +71,7 @@ describe('loadTreasuryCandidates', () => {
   })
 
   it('reads MAX_UINT64 value coins exactly and skips authority coins and other assets', async () => {
-    configureMandala({ overlayUrl: 'http://test-overlay', overlayIdentityKey: '02' + 'ab'.repeat(32) })
+    configureMandala({ overlayUrl: 'https://test-overlay', overlayIdentityKey: '02' + 'ab'.repeat(32) })
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503, json: async () => ({}) })))
     const assetId = 'cc'.repeat(32) + '_0'
     const other = 'dd'.repeat(32) + '_0'

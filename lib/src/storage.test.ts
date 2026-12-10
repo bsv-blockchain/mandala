@@ -121,7 +121,7 @@ describe('MandalaStorage default adapter', () => {
     const injected = memoryStorage()
     configureMandala({ storage: injected })
     expect(getStorage()).toBe(injected)
-    configureMandala({ overlayUrl: 'http://o' })
+    configureMandala({ overlayUrl: 'https://o' })
     expect(getStorage()).toBe(injected)
   })
 })
@@ -231,7 +231,7 @@ describe('the commit point is an awaited write (deferred adapter)', () => {
   beforeEach(async () => {
     configureStorage(null)
     await journalClear()
-    configureMandala({ overlayUrl: 'http://test-overlay', overlayIdentityKey: OVERLAY_KEY })
+    configureMandala({ overlayUrl: 'https://test-overlay', overlayIdentityKey: OVERLAY_KEY })
   })
 
   it("submitAndBroadcast does not call createAction({sendWith}) until the 'accepted' write resolves", async () => {
