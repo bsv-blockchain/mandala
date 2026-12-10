@@ -67,9 +67,10 @@ silent 0 or a truncated value.
 | Variable | Required | Meaning |
 |---|---|---|
 | `NODE_NAME` | yes | Database `<NODE_NAME>_lookup_services`. Use a fresh name (e.g. `mandala_1color`); never reuse `mandala`, `mandala162` or `mandala_q3`, and never drop an existing database. An old-format database fails closed on every amount read. |
-| `SERVER_PRIVATE_KEY` | yes | The overlay key: decrypts linkage, signs the attested (`tm_color_*`) and σI v3 (`tm_mandala`) admission signatures; its identity key is the K every deploy `req` must name. |
+| `SERVER_PRIVATE_KEY` | yes, or `SERVER_PRIVATE_KEY_FILE` | The overlay key: decrypts linkage, signs the attested (`tm_color_*`) and σI v3 (`tm_mandala`) admission signatures; its identity key is the K every deploy `req` must name. It must not be an issuer key: with `NETWORK=main` boot fails when its identity key is in `MANDALA_ISSUER_KEYS`; with `NETWORK=test` boot logs a warning and continues. |
+| `SERVER_PRIVATE_KEY_FILE` | instead of `SERVER_PRIVATE_KEY` | Path to a file holding the hex overlay key (a mounted secret, so the key stays out of the environment). Surrounding whitespace is stripped. Setting both is a boot error. |
 | `HOSTING_URL`, `MONGO_URL`, `NETWORK` | yes | `NETWORK` is `main` or `test`; the `MONGO_URL` path is ignored. |
-| `MANDALA_ISSUER_KEYS` | yes | JSON array of trusted issuer identity keys. |
+| `MANDALA_ISSUER_KEYS` | yes | JSON array of trusted issuer identity keys. The issuer keys belong to the issuer's wallets, never to this overlay. |
 | `MANDALA_TOKEN_ALLOWLIST` | no | JSON array of deploy txids to host; unset follows every token, `[]` hosts none. |
 | `PORT` | no | Listen port, default `8080`. |
 | `ARCADE_*`, `CHAINTRACKS_*`, `ADMIN_API_TOKEN`, `ADMIN_CORS_ORIGINS` | no | See `.env.example`. |

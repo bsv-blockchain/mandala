@@ -56,8 +56,14 @@ cp .env.example .env
 openssl rand -hex 32
 ```
 
-Paste the output into `.env` as `SERVER_PRIVATE_KEY`. Then start the overlay
-and MongoDB:
+Paste the output into `.env` as `SERVER_PRIVATE_KEY` (or put it in a file and
+set `SERVER_PRIVATE_KEY_FILE` to its path). Set `MANDALA_ISSUER_KEYS` to a JSON
+array holding the identity key of the issuer's MetaNet wallet. The overlay key
+and the issuer key must be different keys: the overlay key decrypts linkage
+and signs admissions, the issuer key holds the token authority. With
+`NETWORK=main` the overlay refuses to boot when its own identity key is in
+`MANDALA_ISSUER_KEYS`; with `NETWORK=test` it logs a warning. Then start the
+overlay and MongoDB:
 
 ```bash
 docker compose up --build
@@ -86,6 +92,7 @@ cp .env.example .env
 
 Edit `app/.env` and set:
 - `VITE_OVERLAY_IDENTITY_KEY`: the `identity=` public key from step 1
+- `VITE_ISSUER_IDENTITY_KEY`: the issuer wallet's identity key (the one in `MANDALA_ISSUER_KEYS`)
 - `VITE_OVERLAY_URL`: `http://localhost:8081`
 - `VITE_MESSAGEBOX_URL`: `https://messagebox.babbage.systems` (or your own MessageBox instance)
 
@@ -100,8 +107,10 @@ Open http://localhost:5173 in your browser.
 ### 3. Connect Your Wallet
 
 The app requires a **BRC-100 (MetaNet) wallet** running locally. When the
-wallet's identity key matches `VITE_OVERLAY_IDENTITY_KEY`, the app renders the
-**issuer console**; any other wallet gets the **holder wallet** UI.
+wallet's identity key matches `VITE_ISSUER_IDENTITY_KEY`, the app renders the
+**issuer console**; any other wallet gets the **holder wallet** UI. The app
+refuses to start when `VITE_ISSUER_IDENTITY_KEY` or `VITE_OVERLAY_IDENTITY_KEY`
+is missing or malformed.
 
 ---
 
@@ -201,12 +210,12 @@ Mongo indexes backing the hot paths (`linkage.createdAt`,
 ### Setup
 
 - [ ] Overlay running on localhost:8081; `curl http://localhost:8081/health/ready` returns 200.
-- [ ] App running on localhost:5173 with `VITE_OVERLAY_IDENTITY_KEY` set to overlay's identity pubkey.
-- [ ] Issuer wallet connected (identity key matches the overlay's).
+- [ ] App running on localhost:5173 with `VITE_OVERLAY_IDENTITY_KEY` set to overlay's identity pubkey and `VITE_ISSUER_IDENTITY_KEY` set to the issuer wallet's identity key.
+- [ ] Issuer wallet connected (identity key matches `VITE_ISSUER_IDENTITY_KEY`, listed in `MANDALA_ISSUER_KEYS`).
 
 ### Registration & Issuance
 
-- [ ] Issuer console renders (only when wallet identity === overlay identity).
+- [ ] Issuer console renders (only when wallet identity === `VITE_ISSUER_IDENTITY_KEY`).
 - [ ] Overview → Register "Gold" (ticker GLD) → asset appears in the top-bar switcher; assetId is `<genesis_txid>.0`.
 - [ ] Operations → Issue 100 → Overview "In circulation" shows 100; Treasury balance shows 100.
 - [ ] Activity page shows the issuance (`Issued +100`, minted → issuer identity).
@@ -256,10 +265,11 @@ See `overlay-go/.env.example` for every option. Required:
 
 ```env
 NODE_NAME=mandala
-SERVER_PRIVATE_KEY=<openssl rand -hex 32>
+SERVER_PRIVATE_KEY=<openssl rand -hex 32>   # or SERVER_PRIVATE_KEY_FILE=<path to a file holding it>
 HOSTING_URL=http://localhost:8081
 MONGO_URL=mongodb://mongodb:27017/mandala
 NETWORK=test                # or main
+MANDALA_ISSUER_KEYS='["<issuer wallet identity key>"]'   # must not contain the overlay's own key on main
 # Optional — makes the overlay a full network participant (broadcast + SPV):
 # ARCADE_URL=<arcade host>
 # ARCADE_API_KEY=<key>
@@ -275,6 +285,7 @@ sole broadcaster (local development mode).
 ```env
 VITE_OVERLAY_URL=http://localhost:8081
 VITE_OVERLAY_IDENTITY_KEY=<identity= key from the overlay-go boot log>
+VITE_ISSUER_IDENTITY_KEY=<issuer wallet identity key; gates the issuer console>
 VITE_MESSAGEBOX_URL=https://messagebox.babbage.systems
 ```
 
@@ -310,8 +321,8 @@ VITE_MESSAGEBOX_URL=https://messagebox.babbage.systems
 
 ### Issuer console not appearing
 
-- Ensure wallet identity key matches the overlay's `identity=` key (overlay-go boot log).
-- Check `app/.env` has correct `VITE_OVERLAY_IDENTITY_KEY`.
+- Ensure the wallet's identity key matches `VITE_ISSUER_IDENTITY_KEY` in `app/.env`.
+- That key must also be in the overlay's `MANDALA_ISSUER_KEYS`, or the overlay refuses the issuer's deploys.
 
 ### `overlay rejected the transaction` after a dependency bump
 
