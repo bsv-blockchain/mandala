@@ -236,6 +236,15 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("store: migrate: %w", err)
 		}
 	}
+	// A database from before the rule-2 watch holds released rows already
+	// cleared (needs_recheck=0) whose draft was signed: the signature stays
+	// spendable while the fuel is, so put them back on the watch, due now.
+	// Idempotent: today a signed released row is always on the watch until
+	// it is found spent (SetRechecked), so only such old rows match.
+	if _, err := tx.ExecContext(ctx, s.q(`UPDATE fuel_reservations SET recheck_at=?
+  WHERE status='released' AND needs_recheck=0 AND recheck_at=0 AND fee_script IS NOT NULL AND fee_script<>''`), s.unix()); err != nil {
+		return fmt.Errorf("store: migrate: watch cleared rows: %w", err)
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store: migrate commit: %w", err)
 	}

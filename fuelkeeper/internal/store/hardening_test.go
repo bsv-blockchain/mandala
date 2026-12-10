@@ -259,3 +259,35 @@ func TestBeginRequest_RefusesANonceStillOnReservations(t *testing.T) {
 		})
 	}
 }
+
+// A database from before the rule-2 watch holds released rows already cleared
+// (needs_recheck=0) whose draft was signed: Open puts them back on the watch,
+// due at once. Released rows that were never signed stay off it.
+func TestOpen_WatchesClearedSignedRowsOfOldDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.sqlite")
+	db, err := sql.Open("sqlite3", "file:"+path)
+	require.NoError(t, err)
+	_, err = db.Exec(`CREATE TABLE fuel_reservations (
+  outpoint TEXT PRIMARY KEY, satoshis INTEGER NOT NULL, fuel_script TEXT NOT NULL, fuel_beef TEXT NOT NULL DEFAULT '',
+  derivation_prefix TEXT NOT NULL DEFAULT '', derivation_suffix TEXT NOT NULL DEFAULT '',
+  request_id TEXT, requester TEXT, asset_id TEXT, pair_index INTEGER NOT NULL DEFAULT 0,
+  fee_script TEXT, key_id TEXT, fee_amount TEXT,
+  status TEXT NOT NULL, needs_recheck INTEGER NOT NULL DEFAULT 0, txid TEXT,
+  expires_at INTEGER NOT NULL, settled_at INTEGER,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+INSERT INTO fuel_reservations (outpoint, satoshis, fuel_script, request_id, requester, fee_script, status, expires_at, created_at, updated_at)
+  VALUES ('signed.0', 100, 'aa', 'r1', '02aa', 'fee', 'released', 0, 1, 1),
+         ('unsigned.0', 100, 'aa', 'r2', '02aa', NULL, 'released', 0, 1, 1),
+         ('empty.0', 100, 'aa', 'r3', '02aa', '', 'released', 0, 1, 1),
+         ('consumed.0', 100, 'aa', 'r4', '02aa', 'fee', 'consumed', 0, 1, 1);`)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	s, err := Open("sqlite", path, func() time.Time { return time.Unix(100, 0) })
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	pend, err := s.RecheckPending(context.Background(), 10)
+	require.NoError(t, err)
+	require.Len(t, pend, 1)
+	require.Equal(t, "signed.0", pend[0].Outpoint)
+}
