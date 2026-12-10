@@ -15,7 +15,7 @@
  *   removeContact(wallet, identityKey)  → Promise<void>
  */
 
-import { PushDrop, Utils, Transaction, WalletProtocol, WalletInterface, LockingScript, type WalletOutput } from '@bsv/sdk'
+import { PushDrop, Utils, Transaction, WalletProtocol, WalletInterface, LockingScript, type ListOutputsResult, type WalletOutput } from '@bsv/sdk'
 import { listAllOutputs } from './walletPaging.js'
 
 // ---------------------------------------------------------------------------
@@ -65,39 +65,70 @@ export async function sealContact (wallet: Pick<WalletInterface, 'encrypt'>, con
 const isContact = (v: unknown): v is StoredContact =>
   typeof (v as Partial<StoredContact> | null)?.identityKey === 'string' && (v as StoredContact).identityKey !== ''
 
-/**
- * The contact in one output's customInstructions: a sealed (v2) record opened
- * with the wallet, or a legacy plaintext one. Undefined when absent,
- * malformed, or sealed by another wallet.
- */
-async function openContact (wallet: Pick<WalletInterface, 'decrypt'>, ci: unknown): Promise<StoredContact | undefined> {
-  if (typeof ci !== 'string' || ci === '') return undefined
+const parseJson = (text: string): unknown => {
   try {
-    const parsed = JSON.parse(ci) as unknown
-    const sealed = (parsed as { v?: unknown, sealed?: unknown } | null)
-    if (sealed?.v === 2 && typeof sealed.sealed === 'string') {
-      const { plaintext } = await wallet.decrypt({
-        ciphertext: Utils.toArray(sealed.sealed, 'base64'),
-        protocolID: CONTACT_RECORD_PROTOCOL,
-        keyID: CONTACT_RECORD_KEY_ID,
-        counterparty: 'self'
-      })
-      const contact = JSON.parse(Utils.toUTF8(plaintext)) as unknown
-      return isContact(contact) ? contact : undefined
-    }
-    return isContact(parsed) ? parsed : undefined
+    return JSON.parse(text) as unknown
   } catch {
     return undefined
   }
 }
 
+/** The SDK's AES-GCM failure: these bytes do not open under this key (corrupt, or sealed elsewhere). */
+const isUndecryptable = (e: unknown): boolean => /^Decryption failed/.test(String((e as Error)?.message ?? ''))
+
+/**
+ * The contact in one output's customInstructions: a sealed (v2) record opened
+ * with the wallet, or a legacy plaintext one. Undefined only when the record
+ * is absent, malformed, or its ciphertext does not open under this key. A
+ * wallet error (permission denied, locked, timeout) is rethrown: reading it as
+ * "no contact" would make save add a duplicate and remove do nothing.
+ */
+async function openContact (wallet: Pick<WalletInterface, 'decrypt'>, ci: unknown): Promise<StoredContact | undefined> {
+  if (typeof ci !== 'string' || ci === '') return undefined
+  const parsed = parseJson(ci)
+  const sealed = parsed as { v?: unknown, sealed?: unknown } | null | undefined
+  if (sealed?.v !== 2 || typeof sealed.sealed !== 'string') return isContact(parsed) ? parsed : undefined
+  let ciphertext: number[]
+  try {
+    ciphertext = Utils.toArray(sealed.sealed, 'base64')
+  } catch {
+    return undefined
+  }
+  let plaintext: number[]
+  try {
+    plaintext = (await wallet.decrypt({
+      ciphertext,
+      protocolID: CONTACT_RECORD_PROTOCOL,
+      keyID: CONTACT_RECORD_KEY_ID,
+      counterparty: 'self'
+    })).plaintext
+  } catch (e) {
+    if (isUndecryptable(e)) return undefined
+    throw e
+  }
+  const contact = parseJson(Utils.toUTF8(plaintext))
+  return isContact(contact) ? contact : undefined
+}
+
+/** Decrypts in flight at once: a wallet round trip each, without flooding the wallet. */
+const OPEN_CONCURRENCY = 8
+
 /** Every readable contact record in `outputs`, in order, with its output. */
 async function openAll (wallet: Pick<WalletInterface, 'decrypt'>, outputs: WalletOutput[]): Promise<Array<{ output: WalletOutput, contact: StoredContact }>> {
-  const found: Array<{ output: WalletOutput, contact: StoredContact }> = []
-  for (const output of outputs) {
-    const contact = await openContact(wallet, output.customInstructions)
-    if (contact != null) found.push({ output, contact })
+  const contacts: Array<StoredContact | undefined> = new Array(outputs.length)
+  let next = 0
+  const worker = async (): Promise<void> => {
+    while (next < outputs.length) {
+      const i = next++
+      contacts[i] = await openContact(wallet, outputs[i].customInstructions)
+    }
   }
+  await Promise.all(Array.from({ length: Math.min(OPEN_CONCURRENCY, outputs.length) }, worker))
+  const found: Array<{ output: WalletOutput, contact: StoredContact }> = []
+  outputs.forEach((output, i) => {
+    const contact = contacts[i]
+    if (contact != null) found.push({ output, contact })
+  })
   return found
 }
 
@@ -249,6 +280,7 @@ export async function saveContact (
   // Look for an existing output to replace.
   let existing: { outpoint: string, beef: number[] } | undefined
 
+  let listed: { scriptRes: ListOutputsResult, beefRes: ListOutputsResult } | undefined
   try {
     const scriptRes = await listAllOutputs(wallet, {
       basket: CONTACTS_BASKET,
@@ -259,13 +291,17 @@ export async function saveContact (
       basket: CONTACTS_BASKET,
       include: 'entire transactions'
     })
-
-    const match = (await openAll(wallet, scriptRes.outputs)).find(r => r.contact.identityKey === contact.identityKey)
-    if (match != null && beefRes.BEEF != null) {
-      existing = { outpoint: match.output.outpoint, beef: beefRes.BEEF as number[] }
-    }
+    listed = { scriptRes, beefRes }
   } catch {
-    // If we can't look up existing outputs, proceed with create-only.
+    // If we can't list existing outputs, proceed with create-only.
+  }
+  if (listed != null) {
+    // Outside the catch: a wallet that cannot decrypt must stop the save, not
+    // turn it into a duplicate.
+    const match = (await openAll(wallet, listed.scriptRes.outputs)).find(r => r.contact.identityKey === contact.identityKey)
+    if (match != null && listed.beefRes.BEEF != null) {
+      existing = { outpoint: match.output.outpoint, beef: listed.beefRes.BEEF as number[] }
+    }
   }
 
   const actionArgs = buildSaveContactArgs(sealed, lockingScriptHex, existing)

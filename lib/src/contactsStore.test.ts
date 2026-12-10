@@ -388,6 +388,38 @@ describe('S15: contact records are encrypted to self', () => {
     expect(w.createAction.mock.calls[0][0].inputs.map((i: any) => i.outpoint)).toEqual(['t0.0'])
   })
 
+  // Review P1-5: a wallet that cannot decrypt right now (denied, locked,
+  // timed out) must not read as "no contacts": list would show nothing, save
+  // would add a duplicate, remove would silently do nothing.
+  it('a wallet error on decrypt is rethrown by list, save and remove; nothing is created or spent', async () => {
+    const { w, stored } = sealingWallet()
+    await saveContact(w, CONTACT_A)
+    w.createAction.mockClear()
+    w.decrypt = vi.fn(async () => { throw new Error('Permission denied: protocol mandala contact records') })
+    await expect(listContacts(w)).rejects.toThrow(/Permission denied/)
+    await expect(saveContact(w, { ...CONTACT_A, name: 'Alice v2' })).rejects.toThrow(/Permission denied/)
+    await expect(removeContact(w, CONTACT_A.identityKey)).rejects.toThrow(/Permission denied/)
+    expect(w.createAction).not.toHaveBeenCalled()
+    expect(stored).toHaveLength(1)
+  })
+
+  it('opens records concurrently, at most 8 decrypts in flight, keeping basket order', async () => {
+    const { w, stored } = sealingWallet()
+    const contacts = Array.from({ length: 20 }, (_, i) => ({ identityKey: `02${String(i).padStart(64, '0')}`, name: `C${i}` }))
+    for (const c of contacts) stored.push({ outpoint: `${c.name}.0`, customInstructions: JSON.stringify({ v: 2, sealed: Utils.toBase64(await sealContact(w, c)) }) })
+    const real = w.decrypt
+    let inFlight = 0
+    let peak = 0
+    w.decrypt = async (a: any) => {
+      peak = Math.max(peak, ++inFlight)
+      await new Promise(resolve => setTimeout(resolve, 2))
+      try { return await real(a) } finally { inFlight-- }
+    }
+    expect((await listContacts(w)).map(c => c.name)).toEqual(contacts.map(c => c.name))
+    expect(peak).toBeGreaterThan(1)
+    expect(peak).toBeLessThanOrEqual(8)
+  })
+
   it('a sealed record this wallet cannot open is skipped, not thrown', async () => {
     const { w, stored } = sealingWallet()
     const other = new ProtoWallet(new PrivateKey(43))
