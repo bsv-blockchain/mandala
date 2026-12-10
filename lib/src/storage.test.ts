@@ -28,6 +28,8 @@ import { notifyPut, notifyList, notifyClear } from './notifyJournal.js'
 import { blindingPut, blindingGet, blindingList, blindingClear } from './blindingJournal.js'
 import { configureMandala } from './constants.js'
 import { mayHaveCommitted, submitAndBroadcast } from './overlay.js'
+import { journalGet } from './txJournal.js'
+import { reconcileWallet, SPEC_OP_NOSEND_ACTIONS, SWEEP_MIN_AGE_MS } from './reconcile.js'
 
 const ASSET = `${'c7'.repeat(32)}_0`
 const OP_B1 = `${'b1'.repeat(32)}.0`
@@ -312,6 +314,39 @@ describe('the commit point is an awaited write (deferred adapter)', () => {
     const wallet = { createAction: vi.fn().mockRejectedValue(new Error('txn-already-known')), abortAction: vi.fn() }
     await expect(submitAndBroadcast(wallet as any, signed, undefined, 'ref-1', admitting() as any, ['tm_mandala']))
       .resolves.toMatchObject({ outputsToAdmit: [0] })
+  })
+
+  // Review P2-2: a smaller entry may still fit where the full one did not.
+  it("a full 'accepted' write that does not fit retries a minimal entry; when that lands, the normal path runs", async () => {
+    const base = memoryStorage()
+    configureStorage({ ...base, setItem: async (k, v) => { if (v.length > 1500) throw new Error('quota'); await base.setItem(k, v) } })
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const wallet = { createAction: vi.fn().mockResolvedValue({}), abortAction: vi.fn() }
+    const bigEnvelope = Array.from({ length: 2000 }, () => 7)
+    await expect(submitAndBroadcast(wallet as any, signed, bigEnvelope, 'ref-1', admitting() as any, ['tm_mandala']))
+      .resolves.toMatchObject({ outputsToAdmit: [0] })
+    const entry = await journalGet(TXID)
+    expect(entry).toMatchObject({ txid: TXID, stage: 'accepted', reference: 'ref-1' })
+    expect(entry?.offChainHex).toBeUndefined()
+    await vi.waitFor(() => expect(wallet.createAction).toHaveBeenCalled())
+  })
+
+  it("no entry fits and the broadcast fails: the reconcile sweep never aborts that action in this process", async () => {
+    configureStorage(quotaStorage())
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const wallet = {
+      createAction: vi.fn().mockRejectedValue(new Error('net down')),
+      abortAction: vi.fn().mockResolvedValue({ aborted: true }),
+      listActions: vi.fn().mockResolvedValue({
+        actions: [{ txid: TXID, reference: 'ref-1', status: 'nosend', createdAt: Date.now() - SWEEP_MIN_AGE_MS - 60_000 }]
+      })
+    }
+    await expect(submitAndBroadcast(wallet as any, signed, undefined, 'ref-1', admitting() as any, ['tm_mandala'])).rejects.toThrow(TXID)
+    const r = await reconcileWallet(wallet as any)
+    expect(r.swept).toBe(0)
+    expect(wallet.abortAction).not.toHaveBeenCalled()
+    for (const [a] of wallet.listActions.mock.calls) expect(a.labels).not.toContain('abort')
+    expect(wallet.listActions.mock.calls[0][0].labels).toContain(SPEC_OP_NOSEND_ACTIONS)
   })
 
   it('an intent write is awaited too, so the marker exists before the caller proceeds', async () => {

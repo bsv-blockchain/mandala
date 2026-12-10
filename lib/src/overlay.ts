@@ -538,6 +538,32 @@ export class AcceptedNotDurableError extends Error {
   }
 }
 
+/**
+ * Admitted transactions whose 'accepted' entry could not be stored at all
+ * (submitAndBroadcast, a full store). In memory on purpose: it is the store
+ * that failed. The reconcile sweep (and the registry recovery abort) skip
+ * these txids and references, so this process never aborts an action the
+ * overlay already counts. Another tab or a restart cannot see it; the
+ * AcceptedNotDurableError the caller got names the txid for that case.
+ */
+// Not a journal mirror: a marker for what the journal could NOT hold.
+const unjournaledAdmitted = new Set<string>()
+
+export function markUnjournaledAdmitted (txid: string, reference?: string): void {
+  unjournaledAdmitted.add(txid)
+  if (reference != null && reference !== '') unjournaledAdmitted.add(`ref:${reference}`)
+}
+
+export function clearUnjournaledAdmitted (txid: string, reference?: string): void {
+  unjournaledAdmitted.delete(txid)
+  if (reference != null) unjournaledAdmitted.delete(`ref:${reference}`)
+}
+
+/** Whether `txid` or `reference` belongs to an admitted action with no journal entry (see markUnjournaledAdmitted). */
+export function isUnjournaledAdmitted (txid?: string, reference?: string): boolean {
+  return (txid != null && unjournaledAdmitted.has(txid)) || (reference != null && unjournaledAdmitted.has(`ref:${reference}`))
+}
+
 /** Whether the journal entry for `txid` reads back at `stage` (a read failure counts as no). */
 async function journalLanded (txid: string, stage: string): Promise<boolean> {
   try {
@@ -548,16 +574,22 @@ async function journalLanded (txid: string, stage: string): Promise<boolean> {
 }
 
 /** The foreground broadcast of an admitted tx that has no journal entry; throws AcceptedNotDurableError unless it is posted. */
-async function broadcastUnjournaled (wallet: WalletInterface, txid: string): Promise<void> {
+async function broadcastUnjournaled (wallet: WalletInterface, txid: string, reference?: string): Promise<void> {
   console.warn(`[mandala] the 'accepted' journal entry for ${txid} was not stored; broadcasting before resolving`)
+  // Until it is posted, this process's reconcile sweep must not abort it.
+  markUnjournaledAdmitted(txid, reference)
   let posted: boolean
   try {
     posted = await broadcastAcceptedTx(wallet, txid)
   } catch (e) {
-    if (isAlreadyBroadcast(e)) return
+    if (isAlreadyBroadcast(e)) {
+      clearUnjournaledAdmitted(txid, reference)
+      return
+    }
     throw new AcceptedNotDurableError(txid, e)
   }
   if (!posted) throw new AcceptedNotDurableError(txid)
+  clearUnjournaledAdmitted(txid, reference)
 }
 
 export interface SubmitAndBroadcastOptions {
@@ -730,8 +762,19 @@ export async function submitAndBroadcast (
   // a proven post leaves nothing to recover; anything else is reported as
   // committed (never re-run the operation) with the txid to broadcast.
   if (!await journalLanded(signed.txid, 'accepted')) {
-    await broadcastUnjournaled(wallet, signed.txid)
-    return admitted
+    // A minimal entry (no linkage bytes) may still fit; reconcile only needs
+    // the txid to rebroadcast, and σ is kept.
+    await journalPut({
+      txid: signed.txid,
+      stage: 'accepted',
+      at: Date.now(),
+      ...(reference != null ? { reference } : {}),
+      ...admissionReceipt(admitted)
+    })
+    if (!await journalLanded(signed.txid, 'accepted')) {
+      await broadcastUnjournaled(wallet, signed.txid, reference)
+      return admitted
+    }
   }
   void broadcastAcceptedTx(wallet, signed.txid)
     .then(async posted => {

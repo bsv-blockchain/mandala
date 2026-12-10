@@ -61,7 +61,7 @@
  */
 import { Utils, WalletInterface } from '@bsv/sdk'
 import {
-  admissionReceipt, broadcastAcceptedTx, isAlreadyBroadcast, isOutcomeUnknown, OverlayRefusedError, submitToOverlay
+  admissionReceipt, broadcastAcceptedTx, isAlreadyBroadcast, isOutcomeUnknown, isUnjournaledAdmitted, OverlayRefusedError, submitToOverlay
 } from './overlay.js'
 import {
   isHandoverEntry, JournalEntry, journalGet, journalList, journalPut, journalRemove, INTENT_TTL_MS
@@ -534,6 +534,8 @@ async function sweepStuckNoSendActions (
     const reference = typeof rawRef === 'string' && rawRef !== '' ? rawRef : undefined
     if (txid != null && seenTxids.has(txid)) continue
     if (reference != null && seenRefs.has(reference)) continue
+    // Admitted, but its 'accepted' entry never landed (full store): never ours to abort.
+    if (isUnjournaledAdmitted(txid, reference)) continue
     const createdAt = actionCreatedAt(a)
     if (createdAt == null) continue
     const age = now - createdAt

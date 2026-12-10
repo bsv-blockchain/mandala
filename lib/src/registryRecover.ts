@@ -13,6 +13,7 @@ import {
   RegistryAuth
 } from './registry.js'
 import { INTENT_TTL_MS, journalList } from './txJournal.js'
+import { isUnjournaledAdmitted } from './overlay.js'
 
 function asBytes (v: unknown): number[] | null {
   if (Array.isArray(v) && v.every(n => typeof n === 'number')) return v as number[]
@@ -224,6 +225,7 @@ export async function abortStuckRegistryActions (
       if (ref == null || ref === '') continue
       if (protectedRefs.has(ref)) continue
       if (typeof a.txid === 'string' && protectedTxids.has(a.txid)) continue
+      if (isUnjournaledAdmitted(a.txid, ref)) continue
       const createdAt = actionCreatedAt(a)
       if (createdAt != null && now - createdAt < INTENT_TTL_MS) continue
       try {
