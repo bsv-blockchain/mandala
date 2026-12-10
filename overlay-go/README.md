@@ -52,6 +52,15 @@ amount is a canonical decimal string (`"18446744073709551615"`); `delta` may sta
 database (BSON double/int amounts) fails closed: every such read is an error (`ERR_UNAVAILABLE` on submit), never a
 silent 0 or a truncated value.
 
+Derived state. The storage-range check reads a per-token supply counter (`mandalaSupply`, 16 shards per token, kept
+by every value-row insert and delete) minus the rows of the token's reissued outpoints, never every holder's row.
+Boot builds the counter from the rows once for a store that predates it, before the listener
+(`Store.EnsureSupplyCounters`); `Store.RebuildSupply` recomputes it and must run under the exclusive maintenance gate.
+The asset state's four lists (blocked, allowed, frozen, evicted) are stored one entry per document in
+`mandalaAssetStateEntries`, not as arrays in `mandalaAssetStates`, so no list is bounded by the 16 MB document limit and
+a submit reads only the entries it tests; `NewStore` moves the arrays of an older store into entries once.
+`/admin/asset-state` assembles the same wire shape as before.
+
 | Route | Access | Notes |
 |---|---|---|
 | `POST /submit` | public | Holds a maintenance-gate slot; pairing rule and deploy hook; typed verdicts; an unhosted topic answers 400 `unknown-topic: <name>`. |
