@@ -158,6 +158,22 @@ describe('abortStuckRegistryActions — intent TTL', () => {
     expect(wallet.abortAction).not.toHaveBeenCalled()
   })
 
+  // Review P2-7: the per-action listing pages like every other one.
+  it('sees stuck actions past the first page of the listing', async () => {
+    const all = Array.from({ length: 1500 }, (_, i) => action({ txid: `tx-${i}`, status: 'completed', reference: `ref-${i}` }))
+    all[1200] = action({ txid: 'tx-late', reference: 'ref-late' })
+    const wallet = {
+      abortAction: vi.fn().mockResolvedValue({ aborted: true }),
+      listActions: vi.fn().mockImplementation(async (args: any) => {
+        if (args.labels?.includes('abort') === true) return { actions: [] }
+        const offset = args.offset ?? 0
+        return { actions: all.slice(offset, offset + args.limit), totalActions: all.length }
+      })
+    }
+    await abortStuckRegistryActions(wallet as any)
+    expect(wallet.abortAction).toHaveBeenCalledWith({ reference: 'ref-late' })
+  })
+
   it('survives a wallet with no listActions support without throwing', async () => {
     const wallet = {
       abortAction: vi.fn(),
@@ -325,5 +341,16 @@ describe('recoverRegistryAuth hands the wallet AtomicBEEF', () => {
     const sent = wallet.internalizeAction.mock.calls[0][0].tx as number[]
     expect(sent.slice(0, 4)).toEqual([1, 1, 1, 1])
     expect(Transaction.fromAtomicBEEF(sent).id('hex')).toBe(TXID)
+  })
+
+  // Review P2-7: /already|duplicate|exists/ swallowed unrelated wallet errors
+  // ("connection is already closed"). An error now stands unless the re-list shows the
+  // authority attached after all.
+  it('a wallet error at re-attach is thrown when the authority is still not in the basket', async () => {
+    const wallet = {
+      listOutputs: vi.fn().mockResolvedValue({ outputs: [], totalOutputs: 0 }),
+      internalizeAction: vi.fn().mockRejectedValue(new Error('IDBDatabase: the database connection is already closed'))
+    }
+    await expect(recoverRegistryAuth({ wallet: wallet as any, issuerIdentityKey: ISSUER })).rejects.toThrow(/already closed/)
   })
 })
