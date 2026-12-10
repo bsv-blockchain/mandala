@@ -177,12 +177,9 @@ func run() int {
 		logger.Warn("FK_OVERLAY_URL is unset: /settle cannot confirm admission and refuses every settle; sweeper rule 4 is off")
 	}
 	settler := settle.New(st, src, admission)
-	// Nonce rows outlive both the replay window and the quota gate's
-	// in-flight TTL, with margin; past that the sweeper deletes them.
-	requestKeep := max(2*auth.Window, 2*time.Duration(cfg.ReservingTTLSeconds)*time.Second)
 	sw := sweeper.New(st, src, checker, overlay, time.Now, logger,
 		sweeper.WithPoolWatch(cfg.PoolBasket, cfg.PoolTarget, cfg.LowWaterPercent, cfg.Denomination),
-		sweeper.WithRequestPrune(requestKeep))
+		sweeper.WithRequestPrune(requestKeep(cfg)))
 
 	// (4) Mandala API.
 	api := &http.Server{

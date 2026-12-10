@@ -237,3 +237,25 @@ func TestQuotas_GlobalDailyCap(t *testing.T) {
 		})
 	}
 }
+
+// A nonce whose fuel_requests row was pruned is still used while any
+// reservation row carries it as request_id: request ids must never repeat.
+func TestBeginRequest_RefusesANonceStillOnReservations(t *testing.T) {
+	for _, e := range openAll(t) {
+		t.Run(e.name, func(t *testing.T) {
+			ctx := context.Background()
+			s := e.s
+			q := Quotas{MaxOutstanding: 9, DailyPairs: 9, PairsPerMinute: 9, GlobalDailyPairs: 9, InFlightTTL: 60}
+			v, _ := s.BeginRequest(ctx, "r1", "02aa", e.c.t.Unix(), 1, q)
+			require.Equal(t, VerdictOK, v)
+			_, _ = s.Claim(ctx, cand("r1.0"), "r1", "02aa", "a.0", 0, 60)
+			e.c.t = e.c.t.Add(3600e9)
+			n, err := s.PruneRequests(ctx, 600*time.Second)
+			require.NoError(t, err)
+			require.EqualValues(t, 1, n)
+			v, err = s.BeginRequest(ctx, "r1", "02aa", e.c.t.Unix(), 1, q)
+			require.NoError(t, err)
+			require.Equal(t, VerdictNonceUsed, v)
+		})
+	}
+}

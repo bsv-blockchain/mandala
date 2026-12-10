@@ -440,6 +440,15 @@ func (s *Store) BeginRequest(ctx context.Context, nonce, requester string, ts in
 	} else if n == 0 {
 		return VerdictNonceUsed, nil
 	}
+	// The nonce is also the request id on every reservation row it claims,
+	// which outlive the pruned fuel_requests row: a request id never repeats.
+	var reused int
+	if err := tx.QueryRowContext(ctx, s.q(`SELECT COUNT(*) FROM fuel_reservations WHERE request_id=?`), nonce).Scan(&reused); err != nil {
+		return "", fmt.Errorf("store: request id lookup: %w", err)
+	}
+	if reused > 0 {
+		return VerdictNonceUsed, nil
+	}
 	count := func(query string, args ...any) (int, error) {
 		var c int
 		if err := tx.QueryRowContext(ctx, s.q(query), args...).Scan(&c); err != nil {
@@ -507,7 +516,8 @@ func unclaimedInFlight(filter string) string {
 // picks keep at least the verifier's ts window (an older nonce is refused on
 // its ts, so its row no longer guards a replay) and at least the in-flight
 // TTL (an older row no longer counts for the quotas). A ts in the future
-// keeps its row.
+// keeps its row. A pruned nonce still cannot be reused while a reservation
+// row carries it as request_id (BeginRequest checks).
 func (s *Store) PruneRequests(ctx context.Context, keep time.Duration) (int64, error) {
 	if keep <= 0 {
 		return 0, errors.New("store: PruneRequests needs keep > 0")

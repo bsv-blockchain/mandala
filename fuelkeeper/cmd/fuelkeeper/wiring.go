@@ -18,6 +18,7 @@ import (
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wallet/fuelkeeper"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
 
+	"github.com/sirdeggen/mandala/fuelkeeper/internal/auth"
 	"github.com/sirdeggen/mandala/fuelkeeper/internal/config"
 	"github.com/sirdeggen/mandala/fuelkeeper/internal/fuel"
 )
@@ -48,6 +49,16 @@ func keeperConfig(c config.Config) fuelkeeper.Config {
 		ChunkFeeHeadroom:     headroom,
 		Originator:           originator,
 	}
+}
+
+// requestKeep is how long the sweeper keeps fuel_requests nonce rows: at
+// least twice the verifier's replay window (600 s) and twice the reserved and
+// in-flight TTLs of the drafts they admitted. BeginRequest also refuses a
+// nonce still on a reservation row, so a pruned nonce is never a reusable
+// request id.
+func requestKeep(c config.Config) time.Duration {
+	return max(2*auth.Window, 2*time.Duration(c.TTLSeconds)*time.Second,
+		2*time.Duration(c.ReservingTTLSeconds)*time.Second)
 }
 
 // retryWithBackoff calls fn until it succeeds, ctx is done, or window has
