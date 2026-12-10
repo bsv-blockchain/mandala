@@ -25,10 +25,13 @@ policy allows, and publishes no SHIP/SLAP record (design §3; BRC-207 lines 775-
 
 A deploy is one submit naming exactly `["tm_mandala", "tm_color_<own txid>_0"]`; any other submit naming `tm_mandala`
 is refused (400 `ERR_SHAPE`). A token transaction names one `tm_color_<assetId>` per token it touches; a KYC action
-names `["tm_mandala_kyc"]`. The first trusted registry deploy claims the registry atomically at admission, so a
-second, concurrent one is refused; a claim whose deploy the engine never admitted is taken over by a new deploy after
-10 minutes. Evicting a registry action reverts the identity rows it wrote (an evicted `admitIdentity` no longer
-admits), and evicting the registry deploy releases the claim.
+names `["tm_mandala_kyc"]`. The first trusted registry deploy claims the registry atomically at admission (an action
+never claims). Another deploy is refused `ERR_SHAPE` once the claimant's deploy is admitted; while it is not (a submit
+in flight) the answer is a retryable `503 ERR_UNAVAILABLE`, and a claim whose deploy the engine still does not hold
+after 10 minutes is taken over. A registry deploy whose broadcast fails releases its claim. Evicting a registry action
+reverts the identity rows it wrote (an evicted `admitIdentity` no longer admits; a row folded before this revert stack
+existed is left as is with a logged warning for manual repair), and evicting the registry deploy retires the registry:
+every identity row goes and the claim is released, so the membership gate is off until a new registry admits someone.
 
 Admission signatures. Each `tm_color_<assetId>` STEAK entry with admitted outputs carries the BRC-207 attested
 admission signature: the statement `1color-admit:v1:tm_color_<assetId>:<txid>:<sorted outputs>`, hashed once with
@@ -49,7 +52,11 @@ identity key; another key, an extra member (the attested profile included), or a
 refusal, persisted and replayed by payload hash. A refusal that reads live state (conservation and the delta
 rules, an authority output without an admitted authority input, the aggregate storage range, a reissue whose target is
 not frozen or whose amount does not match, a freeze of a reissued outpoint) is answered but never persisted: a child
-submitted before its parent is admitted is refused, and the same bytes are admitted once the parent is. A non-deploy output carrying `req`
+submitted before its parent is admitted is refused, and the same bytes are admitted once the parent is. The wire
+answer keeps its code and `retryable: false` (lib treats these codes as final), so the submitter must resubmit the
+child after the parent is admitted. A refusal persisted before this rule with a code a Live refusal can carry
+(`ERR_CONSERVATION`, `ERR_AUTHORITY`, `ERR_SHAPE`) is re-evaluated instead of replayed; refusals persisted since carry
+`refusedStateFree`. A non-deploy output carrying `req`
 or `ext` is refused. A deploy payload is at most 65536 bytes and an admin details or authority payload at most 4096
 bytes, each nested at most 64 deep (the codec itself is strict DAG-CBOR with templates-parity depth 1024).
 
