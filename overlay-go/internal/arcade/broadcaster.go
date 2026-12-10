@@ -21,9 +21,40 @@ import (
 
 // DefaultBroadcastTimeout bounds one POST /tx when NewBroadcaster builds its own client. The engine calls Broadcast
 // without a context (go-overlay-services v1.3.7 broadcastIfNeeded), so this is the only bound on a hung Arcade: without
-// it the submit pins its maintenance-gate slot and the next exclusive section fails with BusyError (S10). A timeout
-// is a *transaction.BroadcastFailure like any other, so /submit runs the broadcast-failure compensation.
-const DefaultBroadcastTimeout = 30 * time.Second
+// it the submit pins its maintenance-gate slot and the next exclusive section fails with BusyError (S10). Arcade
+// answers POST /tx once it has validated and queued the transaction, normally well under a second.
+const DefaultBroadcastTimeout = 20 * time.Second
+
+// CommitMargin is the part of a submit's engine budget left for its Mongo writes: the mark-spent before the broadcast
+// and the commit after it.
+const CommitMargin = 10 * time.Second
+
+// SubmitReserve is what must remain of a submit's engine budget when verification ends: the broadcast and the writes
+// around it. Chaintracks never lets a header lookup run into it (ErrSubmitBudget).
+const SubmitReserve = DefaultBroadcastTimeout + CommitMargin
+
+// EngineBudget is the deadline /submit gives Engine.Submit: verification (header lookups, at most
+// DefaultChaintracksTimeout in total under the reserve rule) plus SubmitReserve. A deadline shorter than the engine's
+// worst case would cut mark-spent, broadcast and commit in the middle.
+const EngineBudget = DefaultChaintracksTimeout + SubmitReserve
+
+// CodeOutcomeUnknown is the BroadcastFailure code of a broadcast whose outcome is unknown: the request was sent (or
+// may have been) and no answer from Arcade itself says what happened, so the transaction may be on its way to the
+// chain. Arcade's callback or a resubmit of the same bytes settles it; /submit does not unmark its inputs.
+const CodeOutcomeUnknown = "OUTCOME_UNKNOWN"
+
+// IsDefiniteBroadcastFailure reports a broadcast failure whose outcome is known: Arcade refused the transaction
+// (a 4xx, or a terminal txStatus) or the request never left. Only these may be compensated (inputs unmarked).
+func IsDefiniteBroadcastFailure(err error) bool {
+	var failure *transaction.BroadcastFailure
+	return errors.As(err, &failure) && failure.Code != CodeOutcomeUnknown
+}
+
+// outcomeUnknown is the failure for a sent request without an answer from Arcade (a timeout, a dropped connection, a
+// 5xx from Arcade or a gateway in front of it).
+func outcomeUnknown(description string) *transaction.BroadcastFailure {
+	return &transaction.BroadcastFailure{Code: CodeOutcomeUnknown, Description: description}
+}
 
 // terminalStatuses mirrors ArcadeProvider.ts's TERMINAL_STATUSES set: Arcade
 // txStatus values that will never resolve to a successful broadcast, so the
@@ -170,18 +201,21 @@ func (b *Broadcaster) BroadcastCtx(ctx context.Context, tx *transaction.Transact
 
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return nil, &transaction.BroadcastFailure{Code: "500", Description: err.Error()}
+		return nil, outcomeUnknown(err.Error())
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	rawBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, &transaction.BroadcastFailure{Code: "500", Description: err.Error()}
+		return nil, outcomeUnknown(err.Error())
 	}
 
 	var data arcTxResponse
 	_ = json.Unmarshal(rawBody, &data) // tolerate empty/non-JSON bodies; data stays zero-valued
 
+	if resp.StatusCode >= 500 {
+		return nil, outcomeUnknown(data.describe(resp.Status))
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		code := data.TxStatus
 		if code == "" {

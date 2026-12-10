@@ -8,8 +8,10 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
+	"github.com/bsv-blockchain/go-sdk/spv"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
+	"github.com/sirdeggen/mandala/overlay-go/internal/arcade"
 	"github.com/sirdeggen/mandala/overlay-go/internal/mandala"
 )
 
@@ -77,7 +79,17 @@ func TestVerdictForSubmitError(t *testing.T) {
 		{"engine unknown topic", engine.ErrUnknownTopic, 400, CodeShape, "unknown-topic", "", "", false},
 		{"wrapped unknown topic", fmt.Errorf("submit: %w", engine.ErrUnknownTopic), 400, CodeShape, "unknown-topic", "", "", false},
 		{"dependency fault", errors.New("mongo down"), 503, CodeUnavailable, "service unavailable; retry", "", "", false},
-		{"broadcast failure", &transaction.BroadcastFailure{Code: "REJECTED", Description: "arcade said no"}, 503, CodeUnavailable, "transaction broadcast failed; retry", "", "", false},
+		// P1-4: the non-driver classes keep a fixed, classified description; only store and driver text is hidden.
+		{"arcade rejection", &transaction.BroadcastFailure{Code: "REJECTED", Description: "arcade said no"}, 503, CodeUnavailable, "transaction broadcast rejected: REJECTED: arcade said no", "", "", false},
+		{"broadcast outcome unknown", &transaction.BroadcastFailure{Code: arcade.CodeOutcomeUnknown, Description: "dial tcp 10.0.0.5:443: i/o timeout"}, 503, CodeUnavailable, "transaction broadcast outcome unknown; retry the same transaction", "", "", false},
+		{"invalid beef", engine.ErrInvalidBeef, 503, CodeUnavailable, "invalid BEEF", "", "", false},
+		{"spv failed", engine.ErrInvalidTransaction, 503, CodeUnavailable, "transaction failed SPV verification", "", "", false},
+		{"script failed", fmt.Errorf("%w: %w", spv.ErrScriptVerificationFailed, errors.New("false stack entry at end of script execution")), 503, CodeUnavailable,
+			spv.ErrScriptVerificationFailed.Error() + ": false stack entry at end of script execution", "", "", false},
+		{"invalid merkle path", fmt.Errorf("%w for transaction abc", spv.ErrInvalidMerklePath), 503, CodeUnavailable, spv.ErrInvalidMerklePath.Error() + " for transaction abc", "", "", false},
+		{"missing source", fmt.Errorf("%w: input 0", spv.ErrMissingSourceTransaction), 503, CodeUnavailable, spv.ErrMissingSourceTransaction.Error() + ": input 0", "", "", false},
+		{"engine input spent", engine.ErrInputSpent, 503, CodeUnavailable, "input-spent", "", "", false},
+		{"engine missing input", fmt.Errorf("find: %w", engine.ErrMissingInput), 503, CodeUnavailable, "missing-input", "", "", false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

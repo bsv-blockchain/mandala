@@ -64,20 +64,20 @@ silent 0 or a truncated value.
 | `POST /arc-ingest` | Arcade callback token | Mounted only with Arcade and a non-empty token. |
 | `GET /health`, `/health/live`, `/health/ready` | public | Readiness includes the `mandala-owner-index` check. |
 
-A 5xx answer carries a fixed description (for example `admission record lookup failed`, `lookup unavailable: <service>`, `{"error":"internal error"}` on the admin routes); the underlying Mongo or engine error goes to the server log only. 4xx verdict descriptions are unchanged. A panic answers 500 `ERR_UNAVAILABLE` and logs its stack.
+A 5xx answer carries a fixed description (for example `admission record lookup failed`, `lookup unavailable: <service>`, `{"error":"internal error"}` on the admin routes); the underlying Mongo or driver error goes to the server log only. A `/submit` 503 still names its class: `transaction broadcast rejected: <Arcade code>: <Arcade text>`, `transaction broadcast outcome unknown; retry the same transaction` (inputs stay marked spent; the resubmit or Arcade's callback settles it), `invalid BEEF: …`, `transaction failed SPV verification`, or go-sdk's script/merkle-path text. 4xx verdict descriptions are unchanged. A panic answers 500 `ERR_UNAVAILABLE` and logs its stack.
 
 | Variable | Required | Meaning |
 |---|---|---|
 | `NODE_NAME` | yes | Database `<NODE_NAME>_lookup_services`. Use a fresh name (e.g. `mandala_1color`); never reuse `mandala`, `mandala162` or `mandala_q3`, and never drop an existing database. An old-format database fails closed on every amount read. |
 | `SERVER_PRIVATE_KEY` | yes | The overlay key: decrypts linkage, signs the attested (`tm_color_*`) and σI v3 (`tm_mandala`) admission signatures; its identity key is the K every deploy `req` must name. |
-| `HOSTING_URL`, `MONGO_URL`, `NETWORK` | yes | `NETWORK` is `main` or `test`; `main` refuses to boot without `ARCADE_URL`. The `MONGO_URL` path is ignored. |
+| `HOSTING_URL`, `MONGO_URL`, `NETWORK` | yes | `NETWORK` is `main` or `test`; `main` refuses to boot without `ARCADE_URL` and a 32-byte-or-longer `ARCADE_CALLBACK_TOKEN`. The `MONGO_URL` path is ignored. |
 | `MANDALA_ISSUER_KEYS` | yes | JSON array of trusted issuer identity keys. |
 | `MANDALA_TOKEN_ALLOWLIST` | no | JSON array of deploy txids to host; unset follows every token, `[]` hosts none. |
 | `PORT` | no | Listen port, default `8080`. |
 | `ARCADE_*`, `CHAINTRACKS_*`, `ADMIN_API_TOKEN`, `ADMIN_CORS_ORIGINS` | no | See `.env.example`. |
-| `HTTP_BODY_LIMIT_BYTES`, `HTTP_MAX_CONNECTIONS`, `HTTP_REQUEST_TIMEOUT` | no | Body cap (4 MiB), connection cap (512) and the `/submit`/`/lookup` deadline (30s). Read/write/idle timeouts are fixed at 30s/30s/60s. See `.env.example`. |
-| `RATE_LIMIT_SUBMIT_PER_MINUTE`, `RATE_LIMIT_LOOKUP_PER_MINUTE` | no | Per-client limits (120, 1200; `0` disables); over them 429 `ERR_UNAVAILABLE`. |
-| `TRUSTED_PROXY_HEADER`, `TRUSTED_PROXIES` | no | Off by default: the client is the TCP peer. Behind a proxy set both, or every client shares the proxy's rate-limit budget. |
+| `HTTP_BODY_LIMIT_BYTES`, `HTTP_MAX_CONNECTIONS`, `HTTP_MAX_CONNS_PER_IP`, `HTTP_REQUEST_TIMEOUT` | no | Body cap (4 MiB), connection cap (512, 64 per peer) and the deadline of `/lookup`, `/admin/*` and a submit's gate wait (30s). Read/write/idle timeouts are fixed at 30s/30s/60s. See `.env.example`. |
+| `RATE_LIMIT_SUBMIT_PER_MINUTE`, `RATE_LIMIT_LOOKUP_PER_MINUTE`, `RATE_LIMIT_ADMIN_PER_MINUTE` | no | Per-client limits (120, 1200, 600; `0` disables); over them 429 `ERR_UNAVAILABLE`. |
+| `TRUSTED_PROXY_HEADER`, `TRUSTED_PROXIES` | **behind a proxy** | Off by default: the client is the TCP peer. Behind an ingress or load balancer set both, or every client shares the proxy's rate-limit budget (boot and first-request WARNING). |
 
 ## Toolchain
 

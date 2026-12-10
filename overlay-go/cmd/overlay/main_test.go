@@ -243,7 +243,7 @@ func TestLoadConfigArcadeRules(t *testing.T) {
 		{"main without Arcade", "main", "", "", "NETWORK=main requires ARCADE_URL: without Arcade every merkle root is accepted and nothing is broadcast"},
 		{"main without Arcade, token set", "main", "", token32, "NETWORK=main requires ARCADE_URL: without Arcade every merkle root is accepted and nothing is broadcast"},
 		{"main with Arcade and a 32-byte token", "main", "https://arcade.example", token32, ""},
-		{"main with Arcade, token unset", "main", "https://arcade.example", "", ""},
+		{"main with Arcade, token unset", "main", "https://arcade.example", "", "NETWORK=main requires ARCADE_CALLBACK_TOKEN (at least 32 bytes): without it /arc-ingest is not mounted, so proofs are never ingested and terminal transactions never evicted"},
 		{"test without Arcade", "test", "", "", ""},
 		{"short token with Arcade", "test", "https://arcade.example", strings.Repeat("t", 31), "ARCADE_CALLBACK_TOKEN must be at least 32 bytes, got 31"},
 		{"short token on main", "main", "https://arcade.example", "short", "ARCADE_CALLBACK_TOKEN must be at least 32 bytes, got 5"},

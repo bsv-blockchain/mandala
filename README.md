@@ -259,7 +259,7 @@ NODE_NAME=mandala
 SERVER_PRIVATE_KEY=<openssl rand -hex 32>
 HOSTING_URL=http://localhost:8081
 MONGO_URL=mongodb://mongodb:27017/mandala
-NETWORK=test                # or main (main requires ARCADE_URL)
+NETWORK=test                # or main (main requires ARCADE_URL and ARCADE_CALLBACK_TOKEN)
 # Optional on test, required on main — makes the overlay a full network participant (broadcast + SPV):
 # ARCADE_URL=<arcade host>
 # ARCADE_API_KEY=<key>
@@ -269,7 +269,15 @@ NETWORK=test                # or main (main requires ARCADE_URL)
 
 Without `ARCADE_URL` the overlay validates scripts only and the wallet is the
 sole broadcaster (local development mode). `NETWORK=main` refuses to boot
-without it.
+without it or without a callback token.
+
+**Behind an ingress or load balancer**, also set `TRUSTED_PROXY_HEADER` (e.g.
+`X-Real-IP`) and `TRUSTED_PROXIES` (the proxy's addresses or CIDR). Without them
+the overlay's per-client rate limits key on the proxy's address, so every client
+shares one budget and one client can lock out the rest; it logs a `WARNING` at
+boot and on the first request from a private address. Raise or disable
+`HTTP_MAX_CONNS_PER_IP` (default 64) if the proxy keeps more upstream
+connections than that. See `overlay-go/.env.example`.
 
 ### App (`app/.env`)
 

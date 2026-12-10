@@ -310,7 +310,10 @@ git tag v0.1.0 && git push origin v0.1.0
 
 Then bump the tags in the flux manifests. `ADMIN_API_TOKEN` is deliberately unset (would have to be baked into the public bundle).
 
-The overlay sits behind the cluster ingress, so its per-client rate limits (`RATE_LIMIT_*_PER_MINUTE`) key on the ingress's address unless the manifest sets `TRUSTED_PROXY_HEADER` (e.g. `X-Real-IP`) and `TRUSTED_PROXIES` (the ingress pods' CIDR). Without them every client shares one budget; the boot log line `rate limits ... keyed on` says which applies.
+**Required manifest settings (overlay-go, since the HTTP hardening):** the overlay sits behind the cluster ingress, so the manifest must set
+- `TRUSTED_PROXY_HEADER=X-Real-IP` (ingress-nginx overwrites it with the client address) and `TRUSTED_PROXIES=<ingress pods' CIDR>`. Without them the per-client rate limits (`RATE_LIMIT_SUBMIT/LOOKUP/ADMIN_PER_MINUTE`) key on the ingress's address: every client shares one budget and one client can lock out the rest. The overlay logs `WARNING: rate limits key on the TCP peer` at boot and on the first request from a private address.
+- `HTTP_MAX_CONNS_PER_IP` above the ingress's upstream connection count, or `0`: the per-peer cap (default 64) counts TCP connections, so behind the ingress it caps the ingress itself, whatever the proxy header says.
+- On `NETWORK=main`: `ARCADE_URL` and an `ARCADE_CALLBACK_TOKEN` of at least 32 bytes, or the overlay refuses to boot.
 
 Go bump reaches flux only via a new `v*` tag (user-pushed): a dependency or toolchain bump in `overlay-go/` (go-overlay-services v1.3.7, go-sdk v1.7.1, `golang:1.26`) changes nothing deployed until the user pushes a new `v*` tag, the workflow publishes the image, and the flux manifest is bumped to that tag.
 

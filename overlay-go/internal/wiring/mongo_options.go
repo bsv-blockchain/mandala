@@ -9,7 +9,8 @@ import (
 // The Mongo client's bounds (P6). Connect and server selection are bounded so an unreachable primary fails the
 // request instead of hanging it; the pool size is explicit. There is deliberately no client-wide operation timeout:
 // it would also cut the boot and interval scans, which run over every output. Request-path operations are bounded by
-// the request's own deadline (httpapi). Options in MONGO_URL override these.
+// httpapi's deadlines: the request deadline on /lookup and /admin/*, the phase budgets on /submit. /arc-ingest and
+// /health carry none of their own. Options in MONGO_URL override these.
 const (
 	mongoConnectTimeout         = 10 * time.Second
 	mongoServerSelectionTimeout = 10 * time.Second

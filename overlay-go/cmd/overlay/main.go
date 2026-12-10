@@ -50,12 +50,15 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	clientKey := "the TCP peer address (behind a proxy, set TRUSTED_PROXY_HEADER and TRUSTED_PROXIES or every client shares one budget)"
+	clientKey := "the TCP peer address"
 	if limits.ProxyHeader != "" {
 		clientKey = fmt.Sprintf("%s from %v", limits.ProxyHeader, limits.TrustedProxies)
 	}
-	log.Printf("mandala overlay-go: http body limit %d bytes, %d connections, request timeout %s, rate limits submit %d/min lookup %d/min per client keyed on %s",
-		limits.BodyLimit, limits.MaxConnections, limits.RequestTimeout, limits.SubmitPerMinute, limits.LookupPerMinute, clientKey)
+	log.Printf("mandala overlay-go: http body limit %d bytes, %d connections (%d per IP), request timeout %s, rate limits submit %d/min lookup %d/min admin %d/min per client keyed on %s",
+		limits.BodyLimit, limits.MaxConnections, limits.MaxConnsPerIP, limits.RequestTimeout, limits.SubmitPerMinute, limits.LookupPerMinute, limits.AdminPerMinute, clientKey)
+	if w := limits.ProxyWarning(); w != "" {
+		log.Print("mandala overlay-go: " + w)
+	}
 
 	// A13: an unset ADMIN_API_TOKEN is a supported dev default (the identity-bearing admin routes stay open), but it
 	// must be loud: one startup warning, not a per-request log.
@@ -155,7 +158,7 @@ func requireEnv(getenv envLookup, name string) (string, error) {
 // HOSTING_URL, MONGO_URL, NETWORK (first missing wins), the NETWORK value, MANDALA_ISSUER_KEYS (required; TS
 // parseIssuerKeys errors byte for byte), MANDALA_TOKEN_ALLOWLIST (optional; unset or blank follows every token,
 // [] hosts none), then the optional Arcade, Chaintracks and admin variables (wiring.Build applies their defaults).
-// NETWORK=main requires ARCADE_URL, and a set ARCADE_CALLBACK_TOKEN must be at least 32 bytes when Arcade is on (S5).
+// NETWORK=main requires ARCADE_URL and ARCADE_CALLBACK_TOKEN; a set token must be at least 32 bytes when Arcade is on (S5).
 func loadConfig(getenv envLookup) (wiring.Config, error) {
 	var cfg wiring.Config
 
@@ -196,11 +199,15 @@ func loadConfig(getenv envLookup) (wiring.Config, error) {
 	cfg.ArcadeCallbackToken = getenv("ARCADE_CALLBACK_TOKEN")
 	cfg.ChaintracksURL = getenv("CHAINTRACKS_URL")
 	cfg.ChaintracksPrefix = getenv("CHAINTRACKS_API_PREFIX")
-	// S5: without Arcade the tracker is scripts-only (every merkle root accepted) and nothing is broadcast, so main
-	// refuses it. A set callback token gates eviction on /arc-ingest and must not be guessable; unset keeps the
-	// unmounted route and the boot log line.
+	// S5: without Arcade the tracker is scripts-only (every merkle root accepted) and nothing is broadcast, and
+	// without a callback token proofs and terminal statuses are never ingested, so main refuses both. A set token
+	// gates eviction on /arc-ingest and must not be guessable; on test an unset one keeps the unmounted route and the
+	// boot log line.
 	if cfg.Network == "main" && cfg.ArcadeURL == "" {
 		return wiring.Config{}, fmt.Errorf("NETWORK=main requires ARCADE_URL: without Arcade every merkle root is accepted and nothing is broadcast")
+	}
+	if cfg.Network == "main" && cfg.ArcadeCallbackToken == "" {
+		return wiring.Config{}, fmt.Errorf("NETWORK=main requires ARCADE_CALLBACK_TOKEN (at least %d bytes): without it /arc-ingest is not mounted, so proofs are never ingested and terminal transactions never evicted", minArcadeCallbackTokenBytes)
 	}
 	if cfg.ArcadeURL != "" && cfg.ArcadeCallbackToken != "" && len(cfg.ArcadeCallbackToken) < minArcadeCallbackTokenBytes {
 		return wiring.Config{}, fmt.Errorf("ARCADE_CALLBACK_TOKEN must be at least %d bytes, got %d", minArcadeCallbackTokenBytes, len(cfg.ArcadeCallbackToken))

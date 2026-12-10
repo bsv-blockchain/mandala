@@ -55,22 +55,29 @@ type submitDeps struct {
 	signer    mandala.AdmissionSigner
 	recorder  AdmissionRecorder
 	proof     AppliedAdmissionProof
-	// phaseTimeout is the fresh budget of the engine call and of the steps after it (Limits.RequestTimeout).
-	phaseTimeout time.Duration
 }
 
+// The phases of a submit that holds its gate slot, each on a fixed budget detached from the request deadline (which
+// bounds only the wait for the slot). Their sum stays under maintenance.DefaultDrainTimeout, so a refold or eviction
+// waiting for the slot never gives up with BusyError because of one slow submit (pinned by a test):
+//   - preEngineBudget: the known-verdict reads, the deploy precheck and registration, the snapshot, the provisional
+//     record. Reads and single writes only; nothing to unwind if it is cut.
+//   - arcade.EngineBudget: Engine.Submit, sized from the client timeouts it covers (header lookups, the broadcast,
+//     the commit margin), so no deadline cuts mark-spent, broadcast and commit in the middle.
+//   - postEngineBudget: the compensation or the refusal write, the proof re-read and the final record.
+const (
+	preEngineBudget  = 8 * time.Second
+	postEngineBudget = 8 * time.Second
+)
+
 // phaseContext is a context detached from the request's deadline (values kept: the off-chain values) with a fresh
-// budget of its own. Once Engine.Submit starts it may mark inputs spent, broadcast and commit; cutting that sequence
-// on the request's wall clock would leave it half done, and a broadcast-failure compensation run on an expired
-// context would fail every write and leave the inputs marked spent. A hung dependency is still bounded: by this
-// budget, and by the Arcade and Chaintracks client timeouts.
-func phaseContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
-	detached := context.WithoutCancel(ctx)
-	if timeout <= 0 {
-		return detached, func() {}
-	}
-	return context.WithTimeout(detached, timeout)
+// budget of its own.
+func phaseContext(ctx context.Context, budget time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), budget)
 }
+
+// checkScriptRules is step 5's rule check (a variable so a test can reach the non-rule error branch).
+var checkScriptRules = wiring.CheckChronicleSighashRule
 
 func registerSubmitRoutes(f *fiber.App, d submitDeps) {
 	f.Post("/submit", submitHandler(d))
@@ -112,7 +119,7 @@ func submitHandler(d submitDeps) fiber.Handler {
 		}
 
 		// 5. Script-rules parity with TS; never persisted.
-		if cerr := wiring.CheckChronicleSighashRule(beef); cerr != nil {
+		if cerr := checkScriptRules(beef); cerr != nil {
 			// The rule's own refusal text is fixed and says what to fix; anything else (a recovered interpreter
 			// panic) is logged, not echoed.
 			var chronicle *wiring.ChronicleSighashError
@@ -140,17 +147,21 @@ func submitHandler(d submitDeps) fiber.Handler {
 			}
 		}
 
-		// 8. The engine, on its own budget (phaseContext); steps 9 and 10 get a fresh one after it, so a slow engine
-		// call never leaves the compensation or the final record write an expired context.
-		ectx, cancelEngine := phaseContext(ctx, d.phaseTimeout)
+		// 8. The engine, on arcade.EngineBudget; steps 9 and 10 get postEngineBudget after it, so a slow engine call
+		// never leaves the compensation or the final record write an expired context.
+		ectx, cancelEngine := phaseContext(ctx, arcade.EngineBudget)
 		steak, err := d.submitter.Submit(ectx, overlay.TaggedBEEF{Beef: beef, Topics: topics, OffChainValues: offChain}, engine.SubmitModeCurrent, nil)
 		cancelEngine()
-		ctx, cancelAfter := phaseContext(ctx, d.phaseTimeout)
+		ctx, cancelAfter := phaseContext(ctx, postEngineBudget)
 		defer cancelAfter()
 
-		// 9. A refusal or a fault.
+		// 9. A refusal or a fault. Only a definite broadcast failure (Arcade refused it, or the request never left)
+		// is compensated. An outcome-unknown one (timeout, dropped connection, Arcade 5xx) may be on its way to the
+		// chain: its inputs stay marked spent by it and the provisional record stays pending, and a resubmit of the
+		// same bytes (the spend mark accepts its own spender) or Arcade's callback settles it. A re-check queue for
+		// such transactions belongs here.
 		if err != nil {
-			if compensate != nil && arcade.IsBroadcastFailureErr(err) {
+			if compensate != nil && arcade.IsDefiniteBroadcastFailure(err) {
 				if cerr := compensate(ctx); cerr != nil {
 					log.Printf("submit: broadcast-failure compensation failed (state may need manual repair): submit=%v compensation=%v", err, cerr)
 				}
@@ -158,6 +169,10 @@ func submitHandler(d submitDeps) fiber.Handler {
 			sv := VerdictForSubmitError(err)
 			if sv.Cause != nil {
 				log.Printf("submit: %s failed: %v", txid, sv.Cause)
+				if txidErr != nil && !arcade.IsBroadcastFailureErr(err) {
+					// The engine parses the same bytes first: the client's own BEEF, not a server fault.
+					sv.Description = "invalid BEEF: " + txidErr.Error()
+				}
 			}
 			if sv.Persistable() && d.recorder != nil && txidErr == nil {
 				if perr := d.recorder.MarkRefused(ctx, mandala.Refusal{
@@ -530,6 +545,10 @@ func submitGateMiddleware(g SubmitGate) fiber.Handler {
 			return verdictResponse(c, hostRuleVerdict(mandala.CodeUnavailable), logCause(c, "maintenance gate unavailable", err), "")
 		}
 		defer release()
+		// The slot is held: from here the request deadline no longer applies, the phase budgets do.
+		ctx, cancel := phaseContext(c.UserContext(), preEngineBudget)
+		defer cancel()
+		c.SetUserContext(ctx)
 		return c.Next()
 	}
 }

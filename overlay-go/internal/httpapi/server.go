@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log"
 	"runtime/debug"
+	"sync"
 	"time"
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
@@ -174,20 +175,27 @@ func newServer(submitter Submitter, lookuper Lookuper, store AdminStore, ping Pi
 		EnableIPValidation:      true,
 		ErrorHandler:            errorHandler,
 	})
+	// One peer may not take the whole connection cap (fasthttp counts it per TCP peer, before any header is read).
+	f.Server().MaxConnsPerIP = lim.MaxConnsPerIP
 	// First, so a panic anywhere below (hostile BEEF reaching an interpreter or decoder bug) answers 500 instead of
 	// killing the process; deferred releases (the gate slot) still run while it unwinds.
 	f.Use(recover.New(recover.Config{EnableStackTrace: true, StackTraceHandler: logPanic}))
 	f.Use(corsMiddleware(o.adminCORSOrigins))
+	if lim.ProxyHeader == "" {
+		f.Use(privatePeerWarning())
+	}
 	// Per-client rate limits, then the request deadline, both before the gate: a submit queued behind an exclusive
-	// section is shed at its deadline instead of waiting without bound (P6).
-	if lim.SubmitPerMinute > 0 {
-		f.Use("/submit", rateLimit(lim.SubmitPerMinute))
+	// section is shed at its deadline instead of waiting without bound (P6). The admin, token and activity reads get
+	// both too.
+	for _, r := range []struct {
+		prefix    string
+		perMinute int
+	}{{"/submit", lim.SubmitPerMinute}, {"/lookup", lim.LookupPerMinute}, {"/admin", lim.AdminPerMinute}} {
+		if r.perMinute > 0 {
+			f.Use(r.prefix, rateLimit(r.perMinute))
+		}
+		f.Use(r.prefix, requestDeadline(lim.RequestTimeout))
 	}
-	if lim.LookupPerMinute > 0 {
-		f.Use("/lookup", rateLimit(lim.LookupPerMinute))
-	}
-	f.Use("/submit", requestDeadline(lim.RequestTimeout))
-	f.Use("/lookup", requestDeadline(lim.RequestTimeout))
 	if o.submitGate != nil {
 		f.Use("/submit", submitGateMiddleware(o.submitGate))
 	}
@@ -206,8 +214,6 @@ func newServer(submitter Submitter, lookuper Lookuper, store AdminStore, ping Pi
 		signer:    o.admissionSigner,
 		recorder:  o.admissionRecorder,
 		proof:     o.appliedProof,
-
-		phaseTimeout: lim.RequestTimeout,
 	})
 	registerLookupRoutes(f, lookuper)
 	registerAdminRoutes(f, store, o.outputBeefWhere, o.adminAPIToken)
@@ -277,12 +283,14 @@ func requestDeadline(d time.Duration) fiber.Handler {
 	}
 }
 
-// rateLimit allows perMinute requests per client (c.IP()) in a sliding one-minute window. Over it the answer is a
-// typed, retryable 429 with Retry-After: the request was refused before anything ran, so it is not a verdict.
+// rateLimit allows perMinute requests per client (rateKey(c.IP()): an IPv6 client by its /64) in a sliding one-minute
+// window. Over it the answer is a typed, retryable 429 with Retry-After: the request was refused before anything ran,
+// so it is not a verdict.
 func rateLimit(perMinute int) fiber.Handler {
 	return limiter.New(limiter.Config{
 		Max:               perMinute,
 		Expiration:        time.Minute,
+		KeyGenerator:      func(c *fiber.Ctx) string { return rateKey(c.IP()) },
 		LimiterMiddleware: limiter.SlidingWindow{},
 		LimitReached: func(c *fiber.Ctx) error {
 			return verdictResponse(c, Verdict{Code: CodeUnavailable, HTTP: fiber.StatusTooManyRequests, Retryable: true},
@@ -306,4 +314,20 @@ func errorHandler(c *fiber.Ctx, err error) error {
 	}
 	log.Printf("httpapi: %s %s: %v", c.Method(), c.Path(), err)
 	return verdictResponse(c, Verdict{Code: CodeUnavailable, HTTP: fiber.StatusInternalServerError, Retryable: true}, "internal error", "")
+}
+
+// privatePeerWarning logs, once, the first request from a private or loopback peer while no proxy header is
+// configured: that peer is most likely an ingress, and every client behind it shares one rate-limit budget.
+func privatePeerWarning() fiber.Handler {
+	var once sync.Once
+	return func(c *fiber.Ctx) error {
+		if ip := c.Context().RemoteIP(); privatePeer(ip) {
+			once.Do(func() {
+				log.Printf("httpapi: WARNING: rate limits key on the TCP peer and this request came from %s, a private "+
+					"address (most likely a proxy): every client behind it shares one budget. Set TRUSTED_PROXY_HEADER "+
+					"and TRUSTED_PROXIES.", ip)
+			})
+		}
+		return c.Next()
+	}
 }

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
@@ -17,6 +18,7 @@ import (
 	"github.com/gofiber/fiber/v2"
 
 	"github.com/sirdeggen/mandala/overlay-go/internal/mandala"
+	"github.com/sirdeggen/mandala/overlay-go/internal/mandalatest"
 )
 
 // varintBytes encodes n as a Bitcoin VarInt, the inverse of readVarInt —
@@ -439,7 +441,7 @@ func TestSubmit_NonVerdictEngineErrorIs503Unavailable(t *testing.T) {
 	stub := &stubSubmitter{err: errors.New("mongo down")}
 	app := newServer(stub, nil, nil, nil)
 
-	req := httptest.NewRequest(http.MethodPost, "/submit", bytes.NewReader([]byte{0x01}))
+	req := httptest.NewRequest(http.MethodPost, "/submit", bytes.NewReader(mandalatest.Deploy(t, mandalatest.Issuer, "USD").Beef))
 	req.Header.Set("X-Topics", `["tm_mandala"]`)
 
 	resp := doRequest(t, app, req)
@@ -543,8 +545,8 @@ func TestSubmit_BroadcastFailureRunsCompensation(t *testing.T) {
 		t.Fatalf("status = %d, want 503 (a broadcast failure is retryable, not a verdict)", resp.StatusCode)
 	}
 	body := decodeJSON(t, resp)
-	if body["status"] != "error" || body["description"] != "transaction broadcast failed; retry" {
-		t.Fatalf("body = %v, want status:error with the generic broadcast description (S19)", body)
+	if body["status"] != "error" || body["description"] != "transaction broadcast rejected: REJECTED: terminal" {
+		t.Fatalf("body = %v, want status:error naming Arcade's rejection", body)
 	}
 	if comp.prepareCalls != 1 {
 		t.Fatalf("prepare calls = %d, want 1 (snapshot must be taken before Submit)", comp.prepareCalls)
@@ -642,5 +644,15 @@ func TestSubmit_NoCompensationConfiguredStillWorks(t *testing.T) {
 	resp := doRequest(t, app, submitReq([]byte{0x01}))
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503", resp.StatusCode)
+	}
+}
+
+// P1-4: an unparseable BEEF names the parse failure (client bytes, not server internals).
+func TestSubmit_InvalidBeefNamesTheParseFailure(t *testing.T) {
+	stub := &stubSubmitter{err: errors.New("unexpected EOF")}
+	resp := doRequest(t, newServer(stub, nil, nil, nil), submitReq([]byte{0x01}))
+	body := decodeJSON(t, resp)
+	if resp.StatusCode != http.StatusServiceUnavailable || !strings.HasPrefix(body["description"].(string), "invalid BEEF: ") {
+		t.Fatalf("%d %v", resp.StatusCode, body)
 	}
 }
