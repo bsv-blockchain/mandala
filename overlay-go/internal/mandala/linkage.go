@@ -233,12 +233,13 @@ type LinkageVerifier interface {
 	VerifyInputLinkage(ctx context.Context, l *SpecificLinkage) (prover string, pubKeyHash []byte, err error)    // base = prover; prover = CanonicalKey(prover)
 }
 
-// Verifier holds the verifier's identity key and wraps a go-sdk ProtoWallet,
-// which performs the BRC-2/42/43 decryption needed to unwrap a specific key
-// linkage revelation (BRC-72 §2.5).
+// Verifier holds the verifier's key and performs the BRC-2/42/43 decryption
+// needed to unwrap a specific key linkage revelation (BRC-72 §2.5), as go-sdk
+// ProtoWallet.Decrypt does (decryptLinkage).
 type Verifier struct {
-	pw       *wallet.ProtoWallet
+	priv     *ec.PrivateKey
 	identity string
+	secrets  *sharedSecretCache
 }
 
 var _ LinkageVerifier = (*Verifier)(nil)
@@ -249,14 +250,7 @@ func NewVerifier(privHex string) (*Verifier, error) {
 	if err != nil {
 		return nil, fmt.Errorf("verifier key: %w", err)
 	}
-	pw, err := wallet.NewProtoWallet(wallet.ProtoWalletArgs{
-		Type:       wallet.ProtoWalletArgsTypePrivateKey,
-		PrivateKey: priv,
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &Verifier{pw: pw, identity: priv.PubKey().ToDERHex()}, nil
+	return &Verifier{priv: priv, identity: priv.PubKey().ToDERHex(), secrets: newSharedSecretCache(sharedSecretCacheSize)}, nil
 }
 
 // IdentityKey returns the verifier's own identity public key, compressed lowercase hex.
@@ -311,17 +305,10 @@ func (v *Verifier) deriveLinkedKey(ctx context.Context, l *SpecificLinkage, base
 	if err != nil {
 		return nil, fmt.Errorf("prover key: %w", err)
 	}
-	dec, err := v.pw.Decrypt(ctx, wallet.DecryptArgs{
-		EncryptionArgs: wallet.EncryptionArgs{
-			ProtocolID: wallet.Protocol{
-				SecurityLevel: wallet.SecurityLevelEveryAppAndCounterparty,
-				Protocol:      fmt.Sprintf("specific linkage revelation %d %s", l.ProtocolID.SecurityLevel, l.ProtocolID.Name),
-			},
-			KeyID:        l.KeyID,
-			Counterparty: wallet.Counterparty{Type: wallet.CounterpartyTypeOther, Counterparty: proverPub},
-		},
-		Ciphertext: []byte(l.EncryptedLinkage),
-	}, "")
+	plaintext, err := v.decryptLinkage(proverPub, wallet.Protocol{
+		SecurityLevel: wallet.SecurityLevelEveryAppAndCounterparty,
+		Protocol:      fmt.Sprintf("specific linkage revelation %d %s", l.ProtocolID.SecurityLevel, l.ProtocolID.Name),
+	}, l.KeyID, []byte(l.EncryptedLinkage))
 	if err != nil {
 		return nil, fmt.Errorf("linkage decrypt: %w", err)
 	}
@@ -330,7 +317,7 @@ func (v *Verifier) deriveLinkedKey(ctx context.Context, l *SpecificLinkage, base
 		return nil, fmt.Errorf("base key: %w", err)
 	}
 	curve := ec.S256()
-	scalar := new(big.Int).SetBytes(dec.Plaintext)
+	scalar := new(big.Int).SetBytes(plaintext)
 	scalar.Mod(scalar, curve.Params().N)
 	lx, ly := curve.ScalarBaseMult(scalar.Bytes())
 	dx, dy := curve.Add(basePub.X, basePub.Y, lx, ly)
