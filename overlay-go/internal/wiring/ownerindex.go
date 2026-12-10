@@ -30,29 +30,34 @@ type OwnerIndexStatus struct {
 	Unrepairable []string
 }
 
-// OwnerIndexDeps are the run's collaborators.
+// OwnerIndexDeps are the run's collaborators. Each step gets the lock section it may write in (finding P1): a token's
+// exclusive section, a topic's shared section, or the overlay-wide quiesce, all built from Locks by the run.
 type OwnerIndexDeps struct {
-	Gate                *maintenance.Gate
-	ReconcileLock       *maintenance.Gate
+	Locks               *maintenance.Locks
 	TokenIDsWithHistory func(ctx context.Context) ([]string, error)
-	RebuildState        func(ctx context.Context, tokenID string) error
-	Reconcile           func(ctx context.Context, topic string) (mandala.ReconcileResult, error)
-	Topics              func() []string // registered tm_color_<id> (sorted) + mandala.KYCTopic; never tm_mandala
-	Logf                func(format string, args ...any)
-	// SweepOwnerIndex takes back the index rows of the registered tokens whose coin is not unspent admitted and
-	// returns how many it took (ruling V-13, mandala.SweepOwnerIndex). Required.
-	SweepOwnerIndex func(ctx context.Context) (int, error)
-	// RebuildBalances recomputes mandalaBalances from mandalaTokens (ruling V-11, (*mandala.Store).RebuildBalances).
-	// Required.
-	RebuildBalances func(ctx context.Context) (mandala.BalanceRebuild, error)
+	// RefoldToken refolds one token (mandala.RefoldToken) inside exclusive, the token's exclusive section; since is the
+	// stamp its last refold returned ("" = none), and an unchanged token is not refolded.
+	RefoldToken func(ctx context.Context, tokenID, since string, exclusive mandala.Section) (stamp string, err error)
+	// Reconcile reconciles one topic (mandala.ReconcileOwnerIndex), each page inside shared, the topic's shared section.
+	Reconcile func(ctx context.Context, topic string, shared mandala.Section) (mandala.ReconcileResult, error)
+	Topics    func() []string // registered tm_color_<id> (sorted) + mandala.KYCTopic; never tm_mandala
+	Logf      func(format string, args ...any)
+	// SweepOwnerIndex takes back the index rows of one registered token whose coin is not unspent admitted and returns
+	// how many it took (ruling V-13, mandala.SweepOwnerIndex), each batch of takes inside exclusive. Required.
+	SweepOwnerIndex func(ctx context.Context, tokenID string, exclusive mandala.Section) (int, error)
+	// RebuildBalances heals mandalaBalances from mandalaTokens (ruling V-11, (*mandala.Store).RebuildBalances),
+	// rewriting a drifted balance only inside quiesce. Required.
+	RebuildBalances func(ctx context.Context, quiesce mandala.Section) (mandala.BalanceRebuild, error)
 }
 
-// OwnerIndexMaintenance is D §4.2a rule 5 on the host: at boot and on the interval it (1) refolds every token with
-// admin history inside the exclusive submit gate (a refold must never run beside a live fold), then, in the same
-// exclusive section, sweeps the phantom index rows (V-13) and rebuilds the balances (V-11), then (2) reconciles each
-// topic under the reconcile lock only, beside live submits. The two steps never nest, so with eviction taking the lock
-// and then the gate there is no wait-for cycle. A run never fails the caller: faults are recorded, readiness degrades,
-// and the next run comes sooner (10 s, doubling, capped at the interval).
+// OwnerIndexMaintenance is D §4.2a rule 5 on the host: at boot and on the interval it (1) refolds every token
+// with admin history whose stamp moved since its last refold, (2) sweeps the phantom index rows of every registered
+// token (V-13), (3) heals the balances (V-11), then (4) reconciles each topic. No step stops the overlay (finding P1):
+// a refold, a sweep batch or a reconcile page holds only its own token's topic, and only for a bounded piece of work,
+// so submits on every other token run on; only a balance rewrite quiesces, and only for identities whose drift
+// survived two re-reads. A token whose topic cannot be taken in time (a hung submit on it) faults that token's step
+// alone. A run never fails the caller: faults are recorded, readiness degrades, and the next run comes sooner (10 s,
+// doubling, capped at the interval).
 type OwnerIndexMaintenance struct {
 	d          OwnerIndexDeps
 	mu         sync.Mutex
@@ -62,6 +67,7 @@ type OwnerIndexMaintenance struct {
 	generation int
 	interval   time.Duration
 	failures   int
+	stamps     map[string]string // token id -> the stamp of its last refold
 }
 
 // NewOwnerIndexMaintenance builds the maintenance; nothing runs until RunOnce or Start. A nil SweepOwnerIndex or
@@ -73,7 +79,7 @@ func NewOwnerIndexMaintenance(d OwnerIndexDeps) *OwnerIndexMaintenance {
 	if d.Logf == nil {
 		d.Logf = func(string, ...any) {}
 	}
-	return &OwnerIndexMaintenance{d: d, interval: OwnerIndexInterval}
+	return &OwnerIndexMaintenance{d: d, interval: OwnerIndexInterval, stamps: map[string]string{}}
 }
 
 // ownerIndexTopics is the production Topics: every registered token topic, then KYC. tm_mandala is never in it: the
@@ -130,13 +136,13 @@ type topicError struct {
 
 // summarizeOwnerIndex joins the run's faults in run order: the refold, the sweep (V-13), the balance rebuild (V-11),
 // then each topic's reconcile.
-func summarizeOwnerIndex(refold []error, sweep, rebuild error, reconcile []topicError) string {
+func summarizeOwnerIndex(refold, sweep []error, rebuild error, reconcile []topicError) string {
 	var parts []string
 	if len(refold) > 0 {
 		parts = append(parts, fmt.Sprintf("refold failed for %d token(s) (%s)", len(refold), errorClasses(refold)))
 	}
-	if sweep != nil {
-		parts = append(parts, fmt.Sprintf("sweep failed (%s)", errorClass(sweep)))
+	if len(sweep) > 0 {
+		parts = append(parts, fmt.Sprintf("sweep failed for %d token(s) (%s)", len(sweep), errorClasses(sweep)))
 	}
 	if rebuild != nil {
 		parts = append(parts, fmt.Sprintf("balance rebuild failed (%s)", errorClass(rebuild)))
@@ -147,8 +153,8 @@ func summarizeOwnerIndex(refold []error, sweep, rebuild error, reconcile []topic
 	return strings.Join(parts, "; ")
 }
 
-// RunOnce runs one refold + reconcile pass. It never fails the caller, and a call while a run is in flight returns at
-// once without starting another.
+// RunOnce runs one pass. It never fails the caller, and a call while a run is in flight returns at once without
+// starting another.
 func (m *OwnerIndexMaintenance) RunOnce(ctx context.Context) {
 	m.mu.Lock()
 	if m.running {
@@ -165,82 +171,112 @@ func (m *OwnerIndexMaintenance) RunOnce(ctx context.Context) {
 	m.run(ctx)
 }
 
+// exclusive is topic's exclusive section; shared its shared section.
+func (m *OwnerIndexMaintenance) exclusive(topic string) mandala.Section {
+	return func(ctx context.Context, fn func(context.Context) error) error {
+		return m.d.Locks.WithExclusive(ctx, []string{topic}, fn)
+	}
+}
+
+func (m *OwnerIndexMaintenance) shared(topic string) mandala.Section {
+	return func(ctx context.Context, fn func(context.Context) error) error {
+		return m.d.Locks.WithShared(ctx, []string{topic}, fn)
+	}
+}
+
 func (m *OwnerIndexMaintenance) run(ctx context.Context) {
+	ids, err := m.d.TokenIDsWithHistory(ctx)
+	if err != nil {
+		m.d.Logf("[mandala] owner index run failed: %v", err)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.status.LastError = fmt.Sprintf("owner index run failed (%s)", errorClass(err))
+		m.failures++
+		return
+	}
+
+	// 1. Refold, one token's exclusive section at a time.
 	var refoldErrs []error
-	var sweepErr, rebuildErr error
-	// Step 1, submit gate only.
-	err := m.d.Gate.Exclusive(ctx, func(ctx context.Context) error {
-		started := time.Now()
-		ids, err := m.d.TokenIDsWithHistory(ctx)
-		if err != nil {
-			return err
-		}
-		for _, id := range ids {
-			if err := m.d.RebuildState(ctx, id); err != nil {
-				refoldErrs = append(refoldErrs, err)
-				m.d.Logf("[mandala] owner index error: refold %s: %s: %v", id, errorClass(err), err)
+	started, refolded := time.Now(), 0
+	for _, id := range ids {
+		topic, err := mandala.TokenTopic(id)
+		if err == nil {
+			m.mu.Lock()
+			since := m.stamps[id]
+			m.mu.Unlock()
+			var stamp string
+			if stamp, err = m.d.RefoldToken(ctx, id, since, m.exclusive(topic)); err == nil {
+				if stamp != since {
+					refolded++
+				}
+				m.mu.Lock()
+				m.stamps[id] = stamp
+				m.mu.Unlock()
 			}
 		}
-		m.d.Logf("[mandala] owner index refold: %d token(s) in %dms", len(ids), time.Since(started).Milliseconds())
-		// Rulings V-13 then V-11. The sweep's debits come first, so the rebuild sums the rows that remain. A fault in
-		// either is recorded like a refold fault (readiness degrades, the next run comes sooner) and the reconcile still
-		// runs: the sweep takes rows of coins that are not unspent admitted, the reconcile repairs rows of coins that
-		// are, so one never undoes the other. A sweep fault skips the rebuild, which would sum a half-swept index.
-		swept, err := m.d.SweepOwnerIndex(ctx)
-		m.d.Logf("[mandala] owner index sweep: %d row(s) taken back", swept) // also on a fault: those takes stand
 		if err != nil {
-			sweepErr = err
-			m.d.Logf("[mandala] owner index error: sweep: %s: %v", errorClass(err), err)
-			return nil
+			refoldErrs = append(refoldErrs, err)
+			m.d.Logf("[mandala] owner index error: refold %s: %s: %v", id, errorClass(err), err)
 		}
-		rebuilt, err := m.d.RebuildBalances(ctx)
+	}
+	m.d.Logf("[mandala] owner index refold: %d token(s), %d refolded, in %dms", len(ids), refolded, time.Since(started).Milliseconds())
+
+	// 2. Sweep (V-13), then 3. balances (V-11). The sweep's debits come first, so the rebuild sums the rows that remain.
+	// A fault in either is recorded like a refold fault (readiness degrades, the next run comes sooner) and the
+	// reconcile still runs: the sweep takes rows of coins that are not unspent admitted, the reconcile repairs rows of
+	// coins that are, so one never undoes the other. A sweep fault skips the rebuild, which would sum a half-swept
+	// index.
+	topics := m.d.Topics()
+	var sweepErrs []error
+	swept := 0
+	for _, topic := range topics {
+		id, ok := mandala.TokenIDOfTopic(topic)
+		if !ok {
+			continue
+		}
+		n, err := m.d.SweepOwnerIndex(ctx, id, m.exclusive(topic))
+		swept += n // also on a fault: those takes stand
+		if err != nil {
+			sweepErrs = append(sweepErrs, err)
+			m.d.Logf("[mandala] owner index error: sweep %s: %s: %v", id, errorClass(err), err)
+		}
+	}
+	m.d.Logf("[mandala] owner index sweep: %d row(s) taken back", swept)
+	var rebuildErr error
+	if len(sweepErrs) == 0 {
+		rebuilt, err := m.d.RebuildBalances(ctx, func(ctx context.Context, fn func(context.Context) error) error {
+			return m.d.Locks.WithQuiesce(ctx, fn)
+		})
 		if err != nil {
 			rebuildErr = err
 			m.d.Logf("[mandala] owner index error: balance rebuild: %s: %v", errorClass(err), err)
-			return nil
-		}
-		m.d.Logf("[mandala] owner index balances: %d rebuilt", rebuilt.Changed)
-		for _, key := range rebuilt.Unsafe {
-			m.d.Logf("[mandala] owner index balance of %s exceeds the safe amount and was left as it is", key)
-		}
-		return nil
-	})
-	// Step 2, reconcile lock only.
-	if err == nil {
-		err = m.d.ReconcileLock.Exclusive(ctx, func(ctx context.Context) error {
-			var reconcileErrs []topicError
-			unrepairable := []string{}
-			for _, topic := range m.d.Topics() {
-				r, err := m.d.Reconcile(ctx, topic)
-				if err != nil {
-					reconcileErrs = append(reconcileErrs, topicError{topic: topic, err: err})
-					m.d.Logf("[mandala] owner index error: reconcile %s: %s: %v", topic, errorClass(err), err)
-					continue
-				}
-				unrepairable = append(unrepairable, r.Unrepairable...)
-				m.d.Logf("[mandala] owner index %s: scanned %d, repaired %d, unrepairable %d", topic, r.Scanned, r.Repaired, len(r.Unrepairable))
+		} else {
+			m.d.Logf("[mandala] owner index balances: %d rebuilt", rebuilt.Changed)
+			for _, key := range rebuilt.Unsafe {
+				m.d.Logf("[mandala] owner index balance of %s exceeds the safe amount and was left as it is", key)
 			}
-			for _, op := range unrepairable {
-				m.d.Logf("[mandala] owner index UNREPAIRABLE outpoint %s", op)
-			}
-			m.mu.Lock()
-			m.status = OwnerIndexStatus{Ran: true, LastRunAt: time.Now(), LastError: summarizeOwnerIndex(refoldErrs, sweepErr, rebuildErr, reconcileErrs), Unrepairable: unrepairable}
-			m.mu.Unlock()
-			return nil
-		})
+		}
 	}
-	if err != nil {
-		m.d.Logf("[mandala] owner index run failed: %v", err)
+
+	// 4. Reconcile, each page in its topic's shared section.
+	var reconcileErrs []topicError
+	unrepairable := []string{}
+	for _, topic := range topics {
+		r, err := m.d.Reconcile(ctx, topic, m.shared(topic))
+		if err != nil {
+			reconcileErrs = append(reconcileErrs, topicError{topic: topic, err: err})
+			m.d.Logf("[mandala] owner index error: reconcile %s: %s: %v", topic, errorClass(err), err)
+			continue
+		}
+		unrepairable = append(unrepairable, r.Unrepairable...)
+		m.d.Logf("[mandala] owner index %s: scanned %d, repaired %d, unrepairable %d", topic, r.Scanned, r.Repaired, len(r.Unrepairable))
+	}
+	for _, op := range unrepairable {
+		m.d.Logf("[mandala] owner index UNREPAIRABLE outpoint %s", op)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err != nil {
-		failed := fmt.Sprintf("owner index run failed (%s)", errorClass(err))
-		if faults := summarizeOwnerIndex(refoldErrs, sweepErr, rebuildErr, nil); faults != "" {
-			failed += "; " + faults
-		}
-		m.status.LastError = failed
-	}
+	m.status = OwnerIndexStatus{Ran: true, LastRunAt: time.Now(), LastError: summarizeOwnerIndex(refoldErrs, sweepErrs, rebuildErr, reconcileErrs), Unrepairable: unrepairable}
 	if m.status.LastError == "" {
 		m.failures = 0
 	} else {
@@ -270,18 +306,18 @@ func (m *OwnerIndexMaintenance) Start(interval time.Duration) {
 	defer m.mu.Unlock()
 	m.stopLocked()
 	m.interval = interval
-	m.armLocked(m.generation)
+	m.armLocked(m.generation, m.nextDelay())
 }
 
-func (m *OwnerIndexMaintenance) armLocked(generation int) {
+func (m *OwnerIndexMaintenance) armLocked(generation int, delay time.Duration) {
 	if generation != m.generation {
 		return
 	}
-	m.timer = time.AfterFunc(m.nextDelay(), func() {
+	m.timer = time.AfterFunc(delay, func() {
 		m.RunOnce(context.Background())
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		m.armLocked(generation)
+		m.armLocked(generation, m.nextDelay())
 	})
 }
 

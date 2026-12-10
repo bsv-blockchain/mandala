@@ -1,7 +1,7 @@
 // Package wiring assembles the Mandala overlay on BRC-162 with token topics on one overlay: Mongo, the v3 mandala
 // store and verifier, the static registry (tm_mandala / ls_mandala) and KYC (tm_mandala_kyc / ls_mandala_kyc) topics,
-// the TokenTopics registrar that alone creates tm_color_<id> / ls_color_<id>, the in-repo engine.Storage (enginestore), the two
-// maintenance gates and the host seams /submit and /arc-ingest use. The overlay neither syncs with peers nor
+// the TokenTopics registrar that alone creates tm_color_<id> / ls_color_<id>, the in-repo engine.Storage (enginestore), the
+// per-topic maintenance locks and the host seams /submit and /arc-ingest use. The overlay neither syncs with peers nor
 // advertises (token-topics design §14 A1.1).
 package wiring
 
@@ -54,19 +54,22 @@ type Config struct {
 	EvictionSettleDelay time.Duration
 }
 
-// App is the wired application: the engine, the Mandala stores, the registrar, the gates and the host seams httpapi
+// App is the wired application: the engine, the Mandala stores, the registrar, the locks and the host seams httpapi
 // serves from.
 type App struct {
-	Engine        *engine.Engine
-	Store         *mandala.Store
-	EngineStore   *enginestore.Store
-	Verifier      *mandala.Verifier
-	Mongo         *mongo.Database
-	Tokens        *TokenTopics
-	Registry      *mandala.TokenRegistryTopicManager
-	Gate          *maintenance.Gate
-	ReconcileLock *maintenance.Gate
-	// OwnerIndex runs the boot and interval refold + reconcile and answers the readiness check.
+	Engine      *engine.Engine
+	Store       *mandala.Store
+	EngineStore *enginestore.Store
+	Verifier    *mandala.Verifier
+	Mongo       *mongo.Database
+	Tokens      *TokenTopics
+	Registry    *mandala.TokenRegistryTopicManager
+	// Locks are the per-topic shared/exclusive locks: submits take their topics shared, evictions and the owner-index
+	// steps take one token's topic exclusively (finding P1).
+	Locks *maintenance.Locks
+	// SubmitGate is what /submit holds for the whole request: its topics' shared slots.
+	SubmitGate *SubmitGate
+	// OwnerIndex runs the boot and interval refold, sweep, balance rebuild and reconcile and answers the readiness check.
 	OwnerIndex *OwnerIndexMaintenance
 
 	ArcadeEnabled       bool
@@ -243,27 +246,27 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		HostingURL:   cfg.HostingURL,
 	})
 
-	gate := maintenance.NewGate(maintenance.DefaultDrainTimeout)
-	reconcileLock := maintenance.NewGate(maintenance.DefaultDrainTimeout)
+	locks := maintenance.NewLocks(maintenance.DefaultDrainTimeout)
 	tokens := NewTokenTopics(eng, cfg.TokenAllowlist, cfg.TokenAllowlistSet, tokenTopicFactory(deps, verifier, store, es))
 	ownerIndex := NewOwnerIndexMaintenance(OwnerIndexDeps{
-		Gate:                gate,
-		ReconcileLock:       reconcileLock,
+		Locks:               locks,
 		TokenIDsWithHistory: store.TokenIDsWithHistory,
-		RebuildState: func(ctx context.Context, tokenID string) error {
-			return mandala.RebuildState(ctx, store, tokenID, "")
+		RefoldToken: func(ctx context.Context, tokenID, since string, exclusive mandala.Section) (string, error) {
+			stamp, _, err := mandala.RefoldToken(ctx, store, tokenID, since, exclusive)
+			return stamp, err
 		},
-		Reconcile: func(ctx context.Context, topic string) (mandala.ReconcileResult, error) {
-			return mandala.ReconcileOwnerIndex(ctx, mandala.ReconcileDeps{Store: store, Engine: es, Topic: topic})
+		Reconcile: func(ctx context.Context, topic string, shared mandala.Section) (mandala.ReconcileResult, error) {
+			return mandala.ReconcileOwnerIndex(ctx, mandala.ReconcileDeps{Store: store, Engine: es, Topic: topic, Shared: shared})
 		},
 		Topics: ownerIndexTopics(tokens),
 		Logf:   log.Printf,
-		SweepOwnerIndex: func(ctx context.Context) (int, error) {
-			return mandala.SweepOwnerIndex(ctx, mandala.SweepDeps{Store: store, Engine: es, Spends: spends, Applied: es, TokenIDs: tokens.Registered()})
+		SweepOwnerIndex: func(ctx context.Context, tokenID string, exclusive mandala.Section) (int, error) {
+			return mandala.SweepOwnerIndex(ctx, mandala.SweepDeps{Store: store, Engine: es, Spends: spends, Applied: es, TokenIDs: []string{tokenID},
+				Exclusive: func(ctx context.Context, _ string, fn func(context.Context) error) error { return exclusive(ctx, fn) }})
 		},
 		RebuildBalances: store.RebuildBalances,
 	})
-	evictD := evictDeps{es: es, store: store, quiesce: maintenance.ReconcileThenSubmit(reconcileLock, gate), tracker: tracker}
+	evictD := evictDeps{es: es, store: store, locks: locks, tracker: tracker}
 	evict := evictTx(evictD)
 	var evictions *EvictionWorker
 	if txStatus != nil {
@@ -280,8 +283,8 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		Mongo:                     db,
 		Tokens:                    tokens,
 		Registry:                  registry,
-		Gate:                      gate,
-		ReconcileLock:             reconcileLock,
+		Locks:                     locks,
+		SubmitGate:                &SubmitGate{locks: locks},
 		OwnerIndex:                ownerIndex,
 		ArcadeEnabled:             cfg.ArcadeURL != "",
 		ArcadeCallbackToken:       cfg.ArcadeCallbackToken,
@@ -319,6 +322,16 @@ func (a *App) Start(ctx context.Context) error {
 		a.Evictions.Start(EvictionCheckInterval)
 	}
 	return nil
+}
+
+// SubmitGate is /submit's hold on its topics (httpapi.SubmitGate): a shared slot on every named topic.
+type SubmitGate struct {
+	locks *maintenance.Locks
+}
+
+// Enter takes topics shared (maintenance.Locks.Shared). release is idempotent.
+func (g *SubmitGate) Enter(ctx context.Context, topics []string) (release func(), err error) {
+	return g.locks.Shared(ctx, topics)
 }
 
 // Close stops the owner-index interval and the eviction worker. It never disconnects Mongo; the caller owns the client.

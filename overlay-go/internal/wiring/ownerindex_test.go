@@ -35,30 +35,57 @@ type genericBoom[T any] struct{}
 
 func (genericBoom[T]) Error() string { return "generic boom" }
 
-// ownerIndexFake records, in order, the calls OwnerIndexMaintenance makes.
+// The fake's tokens: A is registered (its topic is in Topics), B only has history.
+var (
+	fakeA      = strings.Repeat("a", 64) + "_0"
+	fakeB      = strings.Repeat("b", 64) + "_0"
+	fakeTopicA = mandala.TokenTopicOfTxid(strings.Repeat("a", 64))
+	fakeTopicB = mandala.TokenTopicOfTxid(strings.Repeat("b", 64))
+)
+
+// short names a fake token or topic in the call log: "a", "b", "tm_a", "kyc".
+func short(s string) string {
+	switch s {
+	case fakeA:
+		return "a"
+	case fakeB:
+		return "b"
+	case fakeTopicA:
+		return "tm_a"
+	case fakeTopicB:
+		return "tm_b"
+	case mandala.KYCTopic:
+		return "kyc"
+	}
+	return s
+}
+
+// ownerIndexFake records, in order, the calls OwnerIndexMaintenance makes. Each step enters the section it is given
+// first, as the real one does, and records itself inside it.
 type ownerIndexFake struct {
 	mu           sync.Mutex
 	calls        []string
 	ids          []string
 	idsErr       error
 	refoldErr    map[string]error
+	since        map[string]string // token id -> the since its last refold was given
 	results      map[string]mandala.ReconcileResult
 	reconcileErr map[string]error
 	topics       []string
-	onRefold     func()
-	onReconcile  func()
+	onRefold     func(id string)
+	onReconcile  func(topic string)
 	swept        int
 	sweepErr     error
 	rebuilt      mandala.BalanceRebuild
 	rebuildErr   error
-	onSweep      func()
+	onSweep      func(id string)
 	onRebuild    func()
 }
 
 func newOwnerIndexFake() *ownerIndexFake {
 	return &ownerIndexFake{
-		ids: []string{"a_0", "b_0"}, topics: []string{"tm_a", mandala.KYCTopic},
-		refoldErr: map[string]error{}, results: map[string]mandala.ReconcileResult{}, reconcileErr: map[string]error{},
+		ids: []string{fakeA, fakeB}, topics: []string{fakeTopicA, mandala.KYCTopic},
+		refoldErr: map[string]error{}, since: map[string]string{}, results: map[string]mandala.ReconcileResult{}, reconcileErr: map[string]error{},
 	}
 }
 
@@ -74,51 +101,65 @@ func (f *ownerIndexFake) seen() []string {
 	return append([]string(nil), f.calls...)
 }
 
-func (f *ownerIndexFake) deps(gate, lock *maintenance.Gate) OwnerIndexDeps {
+func (f *ownerIndexFake) deps(locks *maintenance.Locks) OwnerIndexDeps {
 	return OwnerIndexDeps{
-		Gate:          gate,
-		ReconcileLock: lock,
+		Locks: locks,
 		TokenIDsWithHistory: func(context.Context) ([]string, error) {
 			f.record("ids")
 			return f.ids, f.idsErr
 		},
-		RebuildState: func(_ context.Context, id string) error {
-			f.record("refold " + id)
-			if f.onRefold != nil {
-				f.onRefold()
-			}
-			return f.refoldErr[id]
+		RefoldToken: func(ctx context.Context, id, since string, exclusive mandala.Section) (string, error) {
+			f.mu.Lock()
+			f.since[id] = since
+			f.mu.Unlock()
+			err := exclusive(ctx, func(context.Context) error {
+				f.record("refold " + short(id))
+				if f.onRefold != nil {
+					f.onRefold(id)
+				}
+				return f.refoldErr[id]
+			})
+			return "stamp-" + short(id), err
 		},
-		Reconcile: func(_ context.Context, topic string) (mandala.ReconcileResult, error) {
-			f.record("reconcile " + topic)
-			if f.onReconcile != nil {
-				f.onReconcile()
-			}
-			if err := f.reconcileErr[topic]; err != nil {
+		Reconcile: func(ctx context.Context, topic string, shared mandala.Section) (mandala.ReconcileResult, error) {
+			err := shared(ctx, func(context.Context) error {
+				f.record("reconcile " + short(topic))
+				if f.onReconcile != nil {
+					f.onReconcile(topic)
+				}
+				return f.reconcileErr[topic]
+			})
+			if err != nil {
 				return mandala.ReconcileResult{}, err
 			}
 			return f.results[topic], nil
 		},
 		Topics: func() []string { return f.topics },
 		Logf:   func(string, ...any) {},
-		SweepOwnerIndex: func(context.Context) (int, error) {
-			if f.onSweep != nil {
-				f.onSweep()
-			}
-			return f.swept, f.sweepErr
+		SweepOwnerIndex: func(ctx context.Context, id string, exclusive mandala.Section) (int, error) {
+			err := exclusive(ctx, func(context.Context) error {
+				f.record("sweep " + short(id))
+				if f.onSweep != nil {
+					f.onSweep(id)
+				}
+				return f.sweepErr
+			})
+			return f.swept, err
 		},
-		RebuildBalances: func(context.Context) (mandala.BalanceRebuild, error) {
-			if f.onRebuild != nil {
-				f.onRebuild()
-			}
-			return f.rebuilt, f.rebuildErr
+		RebuildBalances: func(ctx context.Context, quiesce mandala.Section) (mandala.BalanceRebuild, error) {
+			err := quiesce(ctx, func(context.Context) error {
+				f.record("rebuild balances")
+				if f.onRebuild != nil {
+					f.onRebuild()
+				}
+				return f.rebuildErr
+			})
+			return f.rebuilt, err
 		},
 	}
 }
 
-func testGates() (*maintenance.Gate, *maintenance.Gate) {
-	return maintenance.NewGate(time.Second), maintenance.NewGate(time.Second)
-}
+func testLocks() *maintenance.Locks { return maintenance.NewLocks(time.Second) }
 
 func delayOf(m *OwnerIndexMaintenance) time.Duration {
 	m.mu.Lock()
@@ -126,17 +167,18 @@ func delayOf(m *OwnerIndexMaintenance) time.Duration {
 	return m.nextDelay()
 }
 
-func TestOwnerIndexRefoldsThenReconcilesEveryTopic(t *testing.T) {
+// fullRun is the call log of a clean run over the fake.
+var fullRun = []string{"ids", "refold a", "refold b", "sweep a", "rebuild balances", "reconcile tm_a", "reconcile kyc"}
+
+func TestOwnerIndexRefoldsSweepsRebuildsThenReconcilesEveryTopic(t *testing.T) {
 	f := newOwnerIndexFake()
-	gate, lock := testGates()
-	m := NewOwnerIndexMaintenance(f.deps(gate, lock))
+	m := NewOwnerIndexMaintenance(f.deps(testLocks()))
 	if s, msg := m.Readiness(); s != "degraded" || msg != "owner index not yet reconciled" {
 		t.Fatalf("before the first run: %q %q", s, msg)
 	}
 	m.RunOnce(context.Background())
-	want := []string{"ids", "refold a_0", "refold b_0", "reconcile tm_a", "reconcile " + mandala.KYCTopic}
-	if got := f.seen(); !reflect.DeepEqual(got, want) {
-		t.Fatalf("calls = %v, want %v", got, want)
+	if got := f.seen(); !reflect.DeepEqual(got, fullRun) {
+		t.Fatalf("calls = %v, want %v", got, fullRun)
 	}
 	if st := m.Status(); !st.Ran || st.LastError != "" || len(st.Unrepairable) != 0 || st.LastRunAt.IsZero() {
 		t.Fatalf("status = %+v", st)
@@ -146,24 +188,69 @@ func TestOwnerIndexRefoldsThenReconcilesEveryTopic(t *testing.T) {
 	}
 }
 
-// Lock order: the refold holds only the submit gate, the reconcile only the reconcile lock; they never nest.
-func TestOwnerIndexNeverNestsTheLocks(t *testing.T) {
+// Finding P1: each step holds only its own section. A refold or a sweep holds its token's topic exclusively and no
+// other; a reconcile holds its topic shared; only the balance rewrite quiesces.
+func TestOwnerIndexStepsHoldOnlyTheirOwnSection(t *testing.T) {
 	f := newOwnerIndexFake()
-	gate, lock := testGates()
-	var bad atomic.Int32
-	f.onRefold = func() {
-		if lock.Busy() || !gate.Busy() {
-			bad.Add(1)
+	locks := testLocks()
+	var bad []string
+	check := func(step string, ok bool) {
+		if !ok {
+			bad = append(bad, step)
 		}
 	}
-	f.onReconcile = func() {
-		if gate.Busy() || !lock.Busy() {
-			bad.Add(1)
+	f.onRefold = func(id string) {
+		mine, other := fakeTopicA, fakeTopicB
+		if id == fakeB {
+			mine, other = fakeTopicB, fakeTopicA
+		}
+		check("refold "+short(id), locks.Busy(mine) && !locks.Held(other) && !locks.Quiescing())
+	}
+	f.onSweep = func(string) { check("sweep", locks.Busy(fakeTopicA) && !locks.Held(fakeTopicB) && !locks.Quiescing()) }
+	f.onRebuild = func() { check("rebuild", locks.Quiescing() && !locks.Held(fakeTopicA)) }
+	f.onReconcile = func(topic string) {
+		check("reconcile "+short(topic), locks.Held(topic) && !locks.Busy(topic) && !locks.Quiescing())
+	}
+	NewOwnerIndexMaintenance(f.deps(locks)).RunOnce(context.Background())
+	if len(bad) != 0 {
+		t.Fatalf("step(s) ran under the wrong section: %v", bad)
+	}
+}
+
+// Finding P1, the point of it all: while maintenance holds token A's topic, a submit on token B gets in at once, and
+// only submits on A wait.
+func TestOwnerIndexMaintenanceOnOneTokenDoesNotBlockSubmitsOnAnother(t *testing.T) {
+	f := newOwnerIndexFake()
+	locks := maintenance.NewLocks(5 * time.Second)
+	inside, proceed := make(chan struct{}), make(chan struct{})
+	f.onRefold = func(id string) {
+		if id == fakeA {
+			close(inside)
+			<-proceed
 		}
 	}
-	NewOwnerIndexMaintenance(f.deps(gate, lock)).RunOnce(context.Background())
-	if bad.Load() != 0 {
-		t.Fatalf("%d step(s) ran under the wrong lock or with both held", bad.Load())
+	m := NewOwnerIndexMaintenance(f.deps(locks))
+	done := make(chan struct{})
+	go func() {
+		m.RunOnce(context.Background())
+		close(done)
+	}()
+	<-inside
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	release, err := locks.Shared(ctx, []string{fakeTopicB, mandala.KYCTopic})
+	if err != nil {
+		t.Fatalf("a submit on B waited for maintenance on A: %v", err)
+	}
+	release()
+	if release, err := locks.Shared(ctx, []string{fakeTopicA}); err == nil {
+		release()
+		t.Fatal("a submit on A ran beside A's refold")
+	}
+	close(proceed)
+	<-done
+	if got := f.seen(); !reflect.DeepEqual(got, fullRun) {
+		t.Fatalf("calls = %v, want %v", got, fullRun)
 	}
 }
 
@@ -179,17 +266,17 @@ func TestOwnerIndexReadinessSummaries(t *testing.T) {
 	}{
 		{"clean", func(*ownerIndexFake) {}, "ok", "", []string{}, true},
 		{"unrepairable rows", func(f *ownerIndexFake) {
-			f.results["tm_a"] = mandala.ReconcileResult{Scanned: 3, Unrepairable: []string{"x.0"}}
+			f.results[fakeTopicA] = mandala.ReconcileResult{Scanned: 3, Unrepairable: []string{"x.0"}}
 			f.results[kyc] = mandala.ReconcileResult{Scanned: 1, Unrepairable: []string{"y.1"}}
 		}, "degraded", "2 owner index rows unrepairable", []string{"x.0", "y.1"}, true},
-		{"a refold fault still reconciles", func(f *ownerIndexFake) { f.refoldErr["a_0"] = refoldBoom{} },
+		{"a refold fault still reconciles", func(f *ownerIndexFake) { f.refoldErr[fakeA] = refoldBoom{} },
 			"degraded", "refold failed for 1 token(s) (refoldBoom)", []string{}, true},
 		{"a reconcile fault names topic and class only", func(f *ownerIndexFake) { f.reconcileErr[kyc] = &reconcileBoom{} },
 			"degraded", "reconcile " + kyc + " failed (reconcileBoom)", []string{}, true},
 		{"both", func(f *ownerIndexFake) {
-			f.refoldErr["b_0"] = refoldBoom{}
-			f.reconcileErr["tm_a"] = &reconcileBoom{}
-		}, "degraded", "refold failed for 1 token(s) (refoldBoom); reconcile tm_a failed (reconcileBoom)", []string{}, true},
+			f.refoldErr[fakeB] = refoldBoom{}
+			f.reconcileErr[fakeTopicA] = &reconcileBoom{}
+		}, "degraded", "refold failed for 1 token(s) (refoldBoom); reconcile " + fakeTopicA + " failed (reconcileBoom)", []string{}, true},
 		{"the token listing fails the run", func(f *ownerIndexFake) { f.idsErr = errors.New("mongo down") },
 			"degraded", "owner index run failed (errorString)", nil, false},
 	}
@@ -197,8 +284,7 @@ func TestOwnerIndexReadinessSummaries(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			f := newOwnerIndexFake()
 			c.setup(f)
-			gate, lock := testGates()
-			m := NewOwnerIndexMaintenance(f.deps(gate, lock))
+			m := NewOwnerIndexMaintenance(f.deps(testLocks()))
 			m.RunOnce(context.Background())
 			s, msg := m.Readiness()
 			if s != c.status || msg != c.message {
@@ -210,30 +296,32 @@ func TestOwnerIndexReadinessSummaries(t *testing.T) {
 			if c.unrepairable != nil && !reflect.DeepEqual(m.Status().Unrepairable, c.unrepairable) {
 				t.Fatalf("unrepairable = %v, want %v", m.Status().Unrepairable, c.unrepairable)
 			}
-			if got := slices.Contains(f.seen(), "reconcile "+kyc); got != c.reconciled {
+			if got := slices.Contains(f.seen(), "reconcile kyc"); got != c.reconciled {
 				t.Fatalf("reconciled = %v, want %v (calls %v)", got, c.reconciled, f.seen())
 			}
 		})
 	}
 }
 
-// A gate that cannot drain fails the whole run (nothing refolds or reconciles) and the next run comes sooner.
-func TestOwnerIndexBusyGateFailsTheRunAndBacksOff(t *testing.T) {
+// A token whose topic cannot be taken in time (a hung submit on A) faults A's refold and sweep alone: B still
+// refolds, the rebuild is skipped as after any sweep fault, A's topic is still reconciled (a shared section beside the
+// submit), and the next run comes sooner.
+func TestOwnerIndexBusyTokenFaultsOnlyThatToken(t *testing.T) {
 	ctx := context.Background()
 	f := newOwnerIndexFake()
-	gate, lock := maintenance.NewGate(30*time.Millisecond), maintenance.NewGate(time.Second)
-	release, err := gate.Enter(ctx)
+	locks := maintenance.NewLocks(30 * time.Millisecond)
+	release, err := locks.Shared(ctx, []string{fakeTopicA})
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := NewOwnerIndexMaintenance(f.deps(gate, lock))
+	m := NewOwnerIndexMaintenance(f.deps(locks))
 	m.RunOnce(ctx)
 	release()
-	if st := m.Status(); st.Ran || st.LastError != "owner index run failed (BusyError)" {
+	if st := m.Status(); !st.Ran || st.LastError != "refold failed for 1 token(s) (BusyError); sweep failed for 1 token(s) (BusyError)" {
 		t.Fatalf("status = %+v", st)
 	}
-	if got := f.seen(); len(got) != 0 {
-		t.Fatalf("calls = %v, want none while the gate cannot drain", got)
+	if got, want := f.seen(), []string{"ids", "refold b", "reconcile tm_a", "reconcile kyc"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("calls = %v, want %v", got, want)
 	}
 	if d := delayOf(m); d != OwnerIndexRetryBase {
 		t.Fatalf("next delay = %v, want %v", d, OwnerIndexRetryBase)
@@ -244,12 +332,27 @@ func TestOwnerIndexBusyGateFailsTheRunAndBacksOff(t *testing.T) {
 	}
 }
 
+// The refold is incremental: each token's next refold gets the stamp its last one returned.
+func TestOwnerIndexRefoldIsIncremental(t *testing.T) {
+	ctx := context.Background()
+	f := newOwnerIndexFake()
+	f.refoldErr[fakeB] = refoldBoom{}
+	m := NewOwnerIndexMaintenance(f.deps(testLocks()))
+	m.RunOnce(ctx)
+	if f.since[fakeA] != "" || f.since[fakeB] != "" {
+		t.Fatalf("first run since = %v, want \"\" for every token", f.since)
+	}
+	m.RunOnce(ctx)
+	if f.since[fakeA] != "stamp-a" || f.since[fakeB] != "" {
+		t.Fatalf("second run since = %v, want A's last stamp and \"\" for B (its refold faulted)", f.since)
+	}
+}
+
 func TestOwnerIndexFailuresCountUntilARunSucceeds(t *testing.T) {
 	ctx := context.Background()
 	f := newOwnerIndexFake()
 	f.idsErr = errors.New("mongo down")
-	gate, lock := testGates()
-	m := NewOwnerIndexMaintenance(f.deps(gate, lock))
+	m := NewOwnerIndexMaintenance(f.deps(testLocks()))
 	m.RunOnce(ctx)
 	m.RunOnce(ctx)
 	if d := delayOf(m); d != 2*OwnerIndexRetryBase {
@@ -263,7 +366,7 @@ func TestOwnerIndexFailuresCountUntilARunSucceeds(t *testing.T) {
 }
 
 func TestOwnerIndexBackoffTable(t *testing.T) {
-	m := NewOwnerIndexMaintenance(newOwnerIndexFake().deps(testGates()))
+	m := NewOwnerIndexMaintenance(newOwnerIndexFake().deps(testLocks()))
 	for _, c := range []struct {
 		failures int
 		interval time.Duration
@@ -288,22 +391,22 @@ func TestOwnerIndexBackoffTable(t *testing.T) {
 	}
 }
 
-// The refold takes the gate exclusively, so it waits for a submit already holding a shared slot.
+// The refold takes its token's topic exclusively, so it waits for a submit already holding it.
 func TestOwnerIndexRefoldWaitsForAnInFlightSubmit(t *testing.T) {
 	f := newOwnerIndexFake()
-	gate, lock := maintenance.NewGate(5*time.Second), maintenance.NewGate(time.Second)
-	release, err := gate.Enter(context.Background())
+	locks := maintenance.NewLocks(5 * time.Second)
+	release, err := locks.Shared(context.Background(), []string{fakeTopicA})
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := NewOwnerIndexMaintenance(f.deps(gate, lock))
+	m := NewOwnerIndexMaintenance(f.deps(locks))
 	done := make(chan struct{})
 	go func() {
 		m.RunOnce(context.Background())
 		close(done)
 	}()
-	time.Sleep(100 * time.Millisecond)
-	if got := f.seen(); len(got) != 0 {
+	waitForCond(t, "the refold to queue on A", func() bool { return locks.Busy(fakeTopicA) })
+	if got := f.seen(); !reflect.DeepEqual(got, []string{"ids"}) {
 		t.Fatalf("the refold ran beside an in-flight submit: %v", got)
 	}
 	release()
@@ -312,8 +415,20 @@ func TestOwnerIndexRefoldWaitsForAnInFlightSubmit(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("the run never finished after the submit drained")
 	}
-	if got := f.seen(); len(got) == 0 || got[0] != "ids" {
-		t.Fatalf("calls = %v", got)
+	if got := f.seen(); !reflect.DeepEqual(got, fullRun) {
+		t.Fatalf("calls = %v, want %v", got, fullRun)
+	}
+}
+
+// waitForCond polls cond every millisecond for up to 5 s.
+func waitForCond(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
@@ -321,12 +436,11 @@ func TestOwnerIndexRunOnceDedupsAnInFlightRun(t *testing.T) {
 	f := newOwnerIndexFake()
 	entered, unblock := make(chan struct{}), make(chan struct{})
 	var once sync.Once
-	f.onRefold = func() {
+	f.onRefold = func(string) {
 		once.Do(func() { close(entered) })
 		<-unblock
 	}
-	gate, lock := testGates()
-	m := NewOwnerIndexMaintenance(f.deps(gate, lock))
+	m := NewOwnerIndexMaintenance(f.deps(testLocks()))
 	done := make(chan struct{})
 	go func() {
 		m.RunOnce(context.Background())
@@ -378,7 +492,7 @@ func TestOwnerIndexErrorClasses(t *testing.T) {
 func TestOwnerIndexStartRunsOnTheIntervalWithoutOverlapAndStopEndsIt(t *testing.T) {
 	f := newOwnerIndexFake()
 	var inflight, maxInflight, reconciles atomic.Int32
-	f.onReconcile = func() {
+	f.onReconcile = func(string) {
 		n := inflight.Add(1)
 		for {
 			cur := maxInflight.Load()
@@ -390,8 +504,7 @@ func TestOwnerIndexStartRunsOnTheIntervalWithoutOverlapAndStopEndsIt(t *testing.
 		inflight.Add(-1)
 		reconciles.Add(1)
 	}
-	gate, lock := testGates()
-	m := NewOwnerIndexMaintenance(f.deps(gate, lock))
+	m := NewOwnerIndexMaintenance(f.deps(testLocks()))
 	m.Start(20 * time.Millisecond)
 	if !m.armed() {
 		t.Fatal("Start must arm a timer")
@@ -505,41 +618,19 @@ type rebuildBoom struct{}
 
 func (rebuildBoom) Error() string { return "rebuild boom" }
 
-// Rulings V-13 and V-11: after the refold loop, inside the same exclusive section, the sweep runs and then the balance
-// rebuild; no submit can take a shared slot meanwhile and the reconcile lock is not held. Their counts and the unsafe
-// identity keys are logged; an unsafe key never fails the run.
-func TestOwnerIndexSweepsThenRebuildsBalancesInsideTheExclusiveSection(t *testing.T) {
+// Rulings V-13 and V-11: after the refold loop the sweep runs per registered token and then the balance rebuild. Their
+// counts and the unsafe identity keys are logged; an unsafe key never fails the run.
+func TestOwnerIndexLogsTheSweepAndTheBalanceRebuild(t *testing.T) {
 	f := newOwnerIndexFake()
 	f.swept = 2
 	f.rebuilt = mandala.BalanceRebuild{Changed: 3, Unsafe: []string{"02aa"}}
-	gate, lock := testGates()
-	var bad []string
-	exclusiveStep := func(step string) {
-		f.record(step)
-		if !gate.Busy() || lock.Busy() {
-			bad = append(bad, step+" ran outside the gate's exclusive section or under the reconcile lock")
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-		defer cancel()
-		if release, err := gate.Enter(ctx); err == nil {
-			release()
-			bad = append(bad, "a submit took a shared slot during "+step)
-		}
-	}
-	f.onSweep = func() { exclusiveStep("sweep") }
-	f.onRebuild = func() { exclusiveStep("rebuild balances") }
 	var logs []string
-	d := f.deps(gate, lock)
+	d := f.deps(testLocks())
 	d.Logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
 	m := NewOwnerIndexMaintenance(d)
 	m.RunOnce(context.Background())
-
-	want := []string{"ids", "refold a_0", "refold b_0", "sweep", "rebuild balances", "reconcile tm_a", "reconcile " + mandala.KYCTopic}
-	if got := f.seen(); !reflect.DeepEqual(got, want) {
-		t.Fatalf("calls = %v, want %v", got, want)
-	}
-	if len(bad) != 0 {
-		t.Fatal(strings.Join(bad, "; "))
+	if got := f.seen(); !reflect.DeepEqual(got, fullRun) {
+		t.Fatalf("calls = %v, want %v", got, fullRun)
 	}
 	for _, line := range []string{
 		"[mandala] owner index sweep: 2 row(s) taken back",
@@ -560,7 +651,6 @@ func TestOwnerIndexSweepsThenRebuildsBalancesInsideTheExclusiveSection(t *testin
 // reconciled, and the next run comes sooner. A sweep fault skips the rebuild; a rebuild fault follows the sweep.
 func TestOwnerIndexSweepAndRebuildFaultsStillReconcileAndBackOff(t *testing.T) {
 	ctx := context.Background()
-	kyc := mandala.KYCTopic
 	for _, c := range []struct {
 		name    string
 		setup   func(f *ownerIndexFake)
@@ -568,34 +658,31 @@ func TestOwnerIndexSweepAndRebuildFaultsStillReconcileAndBackOff(t *testing.T) {
 		calls   []string
 		logged  string
 	}{
-		{"sweep", func(f *ownerIndexFake) { f.sweepErr = sweepBoom{} }, "sweep failed (sweepBoom)",
-			[]string{"ids", "refold a_0", "refold b_0", "sweep", "reconcile tm_a", "reconcile " + kyc},
-			"[mandala] owner index error: sweep: sweepBoom: sweep boom"},
+		{"sweep", func(f *ownerIndexFake) { f.sweepErr = sweepBoom{} }, "sweep failed for 1 token(s) (sweepBoom)",
+			[]string{"ids", "refold a", "refold b", "sweep a", "reconcile tm_a", "reconcile kyc"},
+			"[mandala] owner index error: sweep " + fakeA + ": sweepBoom: sweep boom"},
 		{"rebuild", func(f *ownerIndexFake) { f.rebuildErr = rebuildBoom{} }, "balance rebuild failed (rebuildBoom)",
-			[]string{"ids", "refold a_0", "refold b_0", "sweep", "rebuild balances", "reconcile tm_a", "reconcile " + kyc},
+			fullRun,
 			"[mandala] owner index error: balance rebuild: rebuildBoom: rebuild boom"},
 		{"sweep after a refold fault", func(f *ownerIndexFake) {
-			f.refoldErr["a_0"] = refoldBoom{}
+			f.refoldErr[fakeA] = refoldBoom{}
 			f.sweepErr = sweepBoom{}
-		}, "refold failed for 1 token(s) (refoldBoom); sweep failed (sweepBoom)",
-			[]string{"ids", "refold a_0", "refold b_0", "sweep", "reconcile tm_a", "reconcile " + kyc},
-			"[mandala] owner index error: sweep: sweepBoom: sweep boom"},
+		}, "refold failed for 1 token(s) (refoldBoom); sweep failed for 1 token(s) (sweepBoom)",
+			[]string{"ids", "refold a", "refold b", "sweep a", "reconcile tm_a", "reconcile kyc"},
+			"[mandala] owner index error: sweep " + fakeA + ": sweepBoom: sweep boom"},
 		{"rebuild beside a reconcile fault", func(f *ownerIndexFake) {
 			f.rebuildErr = rebuildBoom{}
-			f.reconcileErr["tm_a"] = &reconcileBoom{}
-		}, "balance rebuild failed (rebuildBoom); reconcile tm_a failed (reconcileBoom)",
-			[]string{"ids", "refold a_0", "refold b_0", "sweep", "rebuild balances", "reconcile tm_a", "reconcile " + kyc},
+			f.reconcileErr[fakeTopicA] = &reconcileBoom{}
+		}, "balance rebuild failed (rebuildBoom); reconcile " + fakeTopicA + " failed (reconcileBoom)",
+			fullRun,
 			"[mandala] owner index error: balance rebuild: rebuildBoom: rebuild boom"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newOwnerIndexFake()
 			c.setup(f)
 			f.swept = 1
-			f.onSweep = func() { f.record("sweep") }
-			f.onRebuild = func() { f.record("rebuild balances") }
-			gate, lock := testGates()
 			var logs []string
-			deps := f.deps(gate, lock)
+			deps := f.deps(testLocks())
 			deps.Logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
 			m := NewOwnerIndexMaintenance(deps)
 			m.RunOnce(ctx)
@@ -629,30 +716,6 @@ func TestOwnerIndexSweepAndRebuildFaultsStillReconcileAndBackOff(t *testing.T) {
 	}
 }
 
-// A reconcile lock that cannot drain fails the run after a faulted sweep: the run-failure text keeps the sweep's part.
-func TestOwnerIndexRunFailureKeepsTheSweepFault(t *testing.T) {
-	ctx := context.Background()
-	f := newOwnerIndexFake()
-	f.sweepErr = sweepBoom{}
-	gate, lock := maintenance.NewGate(time.Second), maintenance.NewGate(30*time.Millisecond)
-	release, err := lock.Enter(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := NewOwnerIndexMaintenance(f.deps(gate, lock))
-	m.RunOnce(ctx)
-	release()
-	if st := m.Status(); st.Ran || st.LastError != "owner index run failed (BusyError); sweep failed (sweepBoom)" {
-		t.Fatalf("status = %+v", st)
-	}
-	if got := f.seen(); slices.Contains(got, "reconcile tm_a") {
-		t.Fatalf("calls = %v, want no reconcile while the lock cannot drain", got)
-	}
-	if d := delayOf(m); d != OwnerIndexRetryBase {
-		t.Fatalf("next delay = %v, want %v", d, OwnerIndexRetryBase)
-	}
-}
-
 // Both steps are required: a nil one is a wiring bug, refused at construction.
 func TestNewOwnerIndexMaintenanceRequiresTheSweepAndTheBalanceRebuild(t *testing.T) {
 	for _, c := range []struct {
@@ -662,7 +725,7 @@ func TestNewOwnerIndexMaintenanceRequiresTheSweepAndTheBalanceRebuild(t *testing
 		{"SweepOwnerIndex", func(d *OwnerIndexDeps) { d.SweepOwnerIndex = nil }},
 		{"RebuildBalances", func(d *OwnerIndexDeps) { d.RebuildBalances = nil }},
 	} {
-		d := newOwnerIndexFake().deps(testGates())
+		d := newOwnerIndexFake().deps(testLocks())
 		c.drop(&d)
 		func() {
 			defer func() {

@@ -17,7 +17,6 @@ import (
 	"github.com/gofiber/fiber/v2"
 
 	"github.com/sirdeggen/mandala/overlay-go/internal/arcade"
-	"github.com/sirdeggen/mandala/overlay-go/internal/maintenance"
 	"github.com/sirdeggen/mandala/overlay-go/internal/mandala"
 	"github.com/sirdeggen/mandala/overlay-go/internal/wiring"
 )
@@ -461,12 +460,12 @@ var _ TokenRegistrar = (*wiring.TokenTopics)(nil)
 // <txid>_0 as a dry run (no journal, no spend guard, no previous coins). ctx must carry the off-chain values.
 type DeployPrecheck func(ctx context.Context, beef *transaction.Beef, txid *chainhash.Hash) (overlay.AdmittanceInstructions, error)
 
-// SubmitGate is the shared side of the maintenance gate.
+// SubmitGate is the shared side of the per-topic maintenance locks: Enter holds every named topic shared.
 type SubmitGate interface {
-	Enter(ctx context.Context) (release func(), err error) // *maintenance.Gate
+	Enter(ctx context.Context, topics []string) (release func(), err error) // *wiring.SubmitGate
 }
 
-var _ SubmitGate = (*maintenance.Gate)(nil)
+var _ SubmitGate = (*wiring.SubmitGate)(nil)
 
 // registryPrecheck adapts the tm_mandala manager to DeployPrecheck. A deploy spends no token coin, so the dry run
 // gets no previous coins.
@@ -485,17 +484,22 @@ func hostRuleVerdict(code mandala.Code) Verdict {
 	return Verdict{Code: string(code), HTTP: fiber.StatusServiceUnavailable, Retryable: true}
 }
 
-// submitGateMiddleware is /submit step 0: one shared slot of the maintenance gate for the whole request (host
-// rules, known-verdict path, Submit and finalize). The owner-index refold and eviction take the exclusive side, so
-// they never run beside a submit, and a waiting exclusive section holds new submits back (writer preference).
-// Lock order (Global Constraints): this shared slot is taken BEFORE the registrar mutex (Ensure, in
-// submitHostRulesMiddleware) and released after it; Ensure never waits on the gate; the gate is not re-entrant.
+// submitGateMiddleware is /submit step 0: a shared slot on every topic X-Topics names, for the whole request (host
+// rules, known-verdict path, Submit and finalize). An eviction or an owner-index step takes its token's topic
+// exclusively, so it never runs beside a submit naming that topic, and a waiting one holds back new submits on that
+// topic only (finding P1). An X-Topics the core would refuse takes nothing: the core answers it without touching state.
+// Lock order (maintenance.Locks): these slots are taken BEFORE the registrar mutex (Ensure, in
+// submitHostRulesMiddleware) and released after it; Ensure never waits on a lock; the locks are not re-entrant.
 func submitGateMiddleware(g SubmitGate) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		if c.Method() != fiber.MethodPost {
 			return c.Next()
 		}
-		release, err := g.Enter(c.UserContext())
+		topics, ok := hostRuleTopics(c.Get("X-Topics"))
+		if !ok {
+			return c.Next()
+		}
+		release, err := g.Enter(c.UserContext(), dedupeTopics(topics))
 		if err != nil {
 			return verdictResponse(c, hostRuleVerdict(mandala.CodeUnavailable), "maintenance gate unavailable: "+err.Error(), "")
 		}

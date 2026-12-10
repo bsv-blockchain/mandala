@@ -790,6 +790,26 @@ func TestUnmarkSpentBySpendTxid(t *testing.T) {
 // SpendersOf names every transaction that spent one of txid's outputs, on any topic, once each, sorted: by its spend
 // mark, or by consumedBy once the mark is gone (an eviction of the spender that failed part-way). A live output names
 // nobody, and a spend no transaction is recorded for is an error (its spender is unknowable).
+// OutputTopics lists, sorted and once each, every topic holding an output of the txid (the eviction's lock keys).
+func TestOutputTopics(t *testing.T) {
+	ctx := context.Background()
+	st := mustNew(t, testDB(t))
+	tx := newTx(0x41, 2)
+	if got, err := st.OutputTopics(ctx, tx.TxID().String()); err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("no outputs: %#v %v, want []string{}", got, err)
+	}
+	for _, tp := range []string{"tm_other", topic} {
+		if err := st.InsertOutputs(ctx, tp, tx.TxID(), []uint32{0, 1}, nil, beefFor(t, tx), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{"tm_other", topic}
+	slices.Sort(want)
+	if got, err := st.OutputTopics(ctx, tx.TxID().String()); err != nil || !slices.Equal(got, want) {
+		t.Fatalf("OutputTopics = %v %v, want %v", got, err, want)
+	}
+}
+
 func TestSpendersOf(t *testing.T) {
 	ctx := context.Background()
 	st := mustNew(t, testDB(t))

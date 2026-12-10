@@ -278,3 +278,119 @@ func TestRetireOutputsDebitsOnceAndKeepsKYCRows(t *testing.T) {
 		}
 	}
 }
+
+// sectionProbe is a Section that runs before(n) (n = 1 for the first call) and then fn, counting its calls.
+type sectionProbe struct {
+	calls  int
+	before func(ctx context.Context, n int)
+}
+
+func (p *sectionProbe) run(ctx context.Context, fn func(context.Context) error) error {
+	p.calls++
+	if p.before != nil {
+		p.before(ctx, p.calls)
+	}
+	return fn(ctx)
+}
+
+// Finding P1: the refold reads and folds the history outside the token's exclusive section and enters it only to
+// check that nothing changed and write; an unchanged stamp is skipped without entering it at all.
+func TestRefoldTokenWritesOnlyInsideTheSectionAndSkipsAnUnchangedToken(t *testing.T) {
+	st, _, ctx := refoldStore(t)
+	tok := refoldTx(0x61) + "_0"
+	refoldAppend(t, ctx, st, refoldEntry(t, tok, refoldTx(0x62), 0, 1, AdminDetails{Kind: "pause"}))
+	probe := &sectionProbe{before: func(ctx context.Context, n int) {
+		if s, err := st.GetAssetState(ctx, tok); n == 1 && (err != nil || s.IsPaused) {
+			t.Errorf("state %+v (%v) already written before the section", s, err)
+		}
+	}}
+	stamp, refolded, err := RefoldToken(ctx, st, tok, "", probe.run)
+	if err != nil || !refolded || stamp == "" {
+		t.Fatalf("RefoldToken = %q %v %v", stamp, refolded, err)
+	}
+	if s, _ := st.GetAssetState(ctx, tok); !s.IsPaused || s.LastAdmitSeq != 1 || probe.calls != 1 {
+		t.Fatalf("state %+v after %d section(s); want paused at 1 after 1", s, probe.calls)
+	}
+	again, refolded, err := RefoldToken(ctx, st, tok, stamp, probe.run)
+	if err != nil || refolded || again != stamp || probe.calls != 1 {
+		t.Fatalf("unchanged token: %q %v %v after %d section(s); want skipped", again, refolded, err, probe.calls)
+	}
+	refoldAppend(t, ctx, st, refoldEntry(t, tok, refoldTx(0x63), 0, 2, AdminDetails{Kind: "unpause"}))
+	next, refolded, err := RefoldToken(ctx, st, tok, stamp, probe.run)
+	if err != nil || !refolded || next == stamp {
+		t.Fatalf("changed token: %q %v %v; want a new stamp", next, refolded, err)
+	}
+	fee := int64(5)
+	if err := st.StoreMetadata(ctx, MetadataRecord{TokenID: tok, Txid: refoldTx(0x61), Sym: "USD", Dec: 2, Label: "US Dollar", FeeRatePerKb: &fee}); err != nil {
+		t.Fatal(err)
+	}
+	if feeStamp, refolded, err := RefoldToken(ctx, st, tok, next, probe.run); err != nil || !refolded || feeStamp == next {
+		t.Fatalf("fee change: %q %v %v; the deploy fee rate is part of the stamp", feeStamp, refolded, err)
+	}
+}
+
+// A history row that lands between the unlocked fold and the section (a submit on the token) is never overwritten:
+// the section sees the stamp move, writes nothing and the refold folds again.
+func TestRefoldTokenRefoldsWhenTheHistoryMovesBeforeTheSection(t *testing.T) {
+	st, _, ctx := refoldStore(t)
+	tok := refoldTx(0x64) + "_0"
+	refoldAppend(t, ctx, st, refoldEntry(t, tok, refoldTx(0x65), 0, 1, AdminDetails{Kind: "pause"}))
+	probe := &sectionProbe{before: func(ctx context.Context, n int) {
+		if n == 1 {
+			refoldAppend(t, ctx, st, refoldEntry(t, tok, refoldTx(0x66), 0, 2, AdminDetails{Kind: "unpause"}))
+		}
+	}}
+	if _, refolded, err := RefoldToken(ctx, st, tok, "", probe.run); err != nil || !refolded {
+		t.Fatalf("RefoldToken = %v %v", refolded, err)
+	}
+	if s, _ := st.GetAssetState(ctx, tok); s.IsPaused || s.LastAdmitSeq != 2 || probe.calls != 2 {
+		t.Fatalf("state %+v after %d section(s); want unpaused at 2 after 2", s, probe.calls)
+	}
+}
+
+// When the history keeps moving, or a legacy freeze row reads its context from the live row, the replay runs inside
+// the section (the full-rebuild path), so it is exact.
+func TestRefoldTokenFallsBackToAReplayInsideTheSection(t *testing.T) {
+	st, _, ctx := refoldStore(t)
+	tok := refoldTx(0x67) + "_0"
+	seq := int64(1)
+	refoldAppend(t, ctx, st, refoldEntry(t, tok, refoldTx(0x68), 0, seq, AdminDetails{Kind: "pause"}))
+	busy := &sectionProbe{before: func(ctx context.Context, n int) {
+		if n <= refoldAttempts {
+			seq++
+			kind := "unpause"
+			if seq%2 == 1 {
+				kind = "pause"
+			}
+			refoldAppend(t, ctx, st, refoldEntry(t, tok, refoldTx(byte(0x68+seq)), 0, seq, AdminDetails{Kind: kind}))
+		}
+	}}
+	if _, refolded, err := RefoldToken(ctx, st, tok, "", busy.run); err != nil || !refolded {
+		t.Fatalf("RefoldToken = %v %v", refolded, err)
+	}
+	if s, _ := st.GetAssetState(ctx, tok); s.LastAdmitSeq != seq || busy.calls != refoldAttempts+1 {
+		t.Fatalf("state %+v after %d section(s); want admitSeq %d after %d", s, busy.calls, seq, refoldAttempts+1)
+	}
+
+	legacy := refoldTx(0x71) + "_0"
+	rowTx := refoldTx(0x72)
+	if _, err := st.StoreTokenIfAbsent(ctx, TokenRecord{Txid: rowTx, OutputIndex: 1, TokenID: legacy, Amount: amt(10), IdentityKey: mandalatest.Holder.Identity, CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	refoldAppend(t, ctx, st, refoldEntry(t, legacy, refoldTx(0x73), 0, 1, AdminDetails{Kind: "freezeOutput", Outpoint: rowTx + ".1"}))
+	moved := &sectionProbe{before: func(ctx context.Context, _ int) {
+		// The live row changes after any unlocked read could have happened.
+		if _, err := st.TakeToken(ctx, rowTx, 1); err != nil {
+			t.Error(err)
+		}
+		if _, err := st.StoreTokenIfAbsent(ctx, TokenRecord{Txid: rowTx, OutputIndex: 1, TokenID: legacy, Amount: amt(20), IdentityKey: mandalatest.Holder.Identity, CreatedAt: time.Now().UTC()}); err != nil {
+			t.Error(err)
+		}
+	}}
+	if _, refolded, err := RefoldToken(ctx, st, legacy, "", moved.run); err != nil || !refolded {
+		t.Fatalf("legacy RefoldToken = %v %v", refolded, err)
+	}
+	if s, _ := st.GetAssetState(ctx, legacy); !sameJSON(s.FrozenOutpoints, []FrozenRef{{Outpoint: rowTx + ".1", Amount: amt(20), Owner: mandalatest.Holder.Identity}}) {
+		t.Fatalf("frozen = %+v; the live context must be read inside the section", s.FrozenOutpoints)
+	}
+}

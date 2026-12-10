@@ -34,7 +34,7 @@ func New(app *wiring.App) *fiber.App {
 		WithAdmissionStore(app.Store, app.AppliedAdmissionProof),
 		WithBroadcastCompensation(app.PrepareSubmitCompensation),
 		WithDeployHook(app.Tokens, registryPrecheck(app.Registry)),
-		WithSubmitGate(app.Gate),
+		WithSubmitGate(app.SubmitGate),
 		WithActivity(app.Store, app.FindRawTxs),
 		WithTokenHosting(app.Tokens.Hosted),
 	}
@@ -140,7 +140,8 @@ func WithDeployHook(reg TokenRegistrar, precheck DeployPrecheck) ServerOption {
 	}
 }
 
-// WithSubmitGate holds one shared slot of g for every POST /submit (step 0). Unset, submits are not gated.
+// WithSubmitGate holds g's shared slots on the named topics for every POST /submit (step 0). Unset, submits are not
+// gated.
 func WithSubmitGate(g SubmitGate) ServerOption {
 	return func(o *serverOptions) { o.submitGate = g }
 }

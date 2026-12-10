@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -337,7 +338,8 @@ func TestEvictDoesNotRestoreACoinACompetitorHolds(t *testing.T) {
 	}
 }
 
-// A gate that cannot drain surfaces the TS busy text, and nothing is unmarked or stamped.
+// A token topic that cannot drain (an in-flight submit on it) surfaces the TS busy text, and nothing is unmarked or
+// stamped.
 func TestEvictBusyGateStampsNothing(t *testing.T) {
 	app := evictionApp(t, "mandala3_test_eviction_busy")
 	ctx := context.Background()
@@ -347,13 +349,13 @@ func TestEvictBusyGateStampsNothing(t *testing.T) {
 	t1 := mandalatest.Transfer(t, iss, 1, mandalatest.Receiver, 100)
 	admitAsHost(t, app, t1, topic)
 
-	gate, lock := maintenance.NewGate(50*time.Millisecond), maintenance.NewGate(50*time.Millisecond)
-	release, err := gate.Enter(ctx) // an in-flight submit that never drains in time
+	locks := maintenance.NewLocks(50 * time.Millisecond)
+	release, err := locks.Shared(ctx, []string{topic}) // an in-flight submit that never drains in time
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer release()
-	evict := directEvict(evictTx(evictDeps{es: app.EngineStore, store: app.Store, quiesce: maintenance.ReconcileThenSubmit(lock, gate)}))
+	evict := directEvict(evictTx(evictDeps{es: app.EngineStore, store: app.Store, locks: locks}))
 
 	_, err = evict(ctx, t1.Txid)
 	want := fmt.Sprintf("the overlay is busy with maintenance, so %s could not be evicted; retry", t1.Txid)
@@ -366,6 +368,94 @@ func TestEvictBusyGateStampsNothing(t *testing.T) {
 	}
 	if by, _ := app.EngineStore.SpendStateOf(ctx, topic, iss.Txid, 1); by != t1.Txid {
 		t.Fatalf("a busy gate unmarked a spend: spent by %q", by)
+	}
+}
+
+// Finding P1: an eviction locks exactly the topics its cascade can write, so a submit on another token neither holds
+// it up nor waits for it, while a submit on the evicted token's topic waits.
+func TestEvictLocksOnlyTheTopicsOfItsCascade(t *testing.T) {
+	app := evictionApp(t, "mandala3_test_eviction_keys")
+	ctx := context.Background()
+	depX, topicX := hostDeploy(t, app, "XXX")
+	_, topicY := hostDeploy(t, app, "YYY")
+	iss := mandalatest.Issue(t, depX, 0, mandalatest.Issuer, mandalatest.Holder, 100)
+	admitAsHost(t, app, iss, topicX)
+	t1 := mandalatest.Transfer(t, iss, 1, mandalatest.Receiver, 100)
+	admitAsHost(t, app, t1, topicX)
+
+	locks := maintenance.NewLocks(5 * time.Second)
+	submitY, err := locks.Shared(ctx, []string{topicY}) // in flight on Y for the whole eviction
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer submitY()
+	var held []string
+	evict := directEvict(evictTx(evictDeps{es: app.EngineStore, store: app.Store, locks: locks, locked: func(keys []string) {
+		held = keys
+		if !locks.Busy(topicX) {
+			t.Error("the evicted token's topic is not held exclusively")
+		}
+		release, err := locks.Shared(ctx, []string{topicY})
+		if err != nil {
+			t.Errorf("a submit on Y waited for an eviction on X: %v", err)
+		} else {
+			release()
+		}
+		short, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+		defer cancel()
+		if release, err := locks.Shared(short, []string{topicX}); err == nil {
+			release()
+			t.Error("a submit on X ran beside its eviction")
+		}
+	}}))
+	if _, err := evict(ctx, t1.Txid); err != nil {
+		t.Fatalf("evict: %v", err)
+	}
+	if !slices.Contains(held, topicX) || slices.Contains(held, topicY) {
+		t.Fatalf("locked %v, want %s and not %s", held, topicX, topicY)
+	}
+	if evictedAt(t, app, t1.Txid) == "" {
+		t.Fatal("not evicted")
+	}
+}
+
+// The cascade is computed before the locks and again under them: a descendant admitted in between on a topic the
+// first pass did not lock sends the eviction round again with that topic locked too, and it is evicted with the rest.
+func TestEvictRelocksWhenTheCascadeGrowsBeforeTheLock(t *testing.T) {
+	app := evictionApp(t, "mandala3_test_eviction_relock")
+	ctx := context.Background()
+	depA, topicA := hostDeploy(t, app, "AAA")
+	depB, topicB := hostDeploy(t, app, "BBB")
+	issA := mandalatest.Issue(t, depA, 0, mandalatest.Issuer, mandalatest.Holder, 100)
+	admitAsHost(t, app, issA, topicA)
+	issB := mandalatest.Issue(t, depB, 0, mandalatest.Issuer, mandalatest.Holder, 70)
+	admitAsHost(t, app, issB, topicB)
+	t1 := mandalatest.Transfer(t, issA, 1, mandalatest.Holder, 100)
+	admitAsHost(t, app, t1, topicA)
+	x := mandalatest.TwoTokenTransfer(t, t1, 0, issB, 1, mandalatest.Receiver)
+
+	var tried [][]string
+	confirmed := 0
+	evict := directEvict(evictTx(evictDeps{es: app.EngineStore, store: app.Store, locks: maintenance.NewLocks(5 * time.Second),
+		beforeLock: func(keys []string) {
+			tried = append(tried, keys)
+			if len(tried) == 1 {
+				admitAsHost(t, app, x, topicA, topicB) // lands after the first cascade was computed
+			}
+		},
+		locked: func([]string) { confirmed++ },
+	}))
+	if _, err := evict(ctx, t1.Txid); err != nil {
+		t.Fatalf("evict: %v", err)
+	}
+	if len(tried) != 2 || confirmed != 1 || slices.Contains(tried[0], topicB) || !slices.Contains(tried[1], topicB) {
+		t.Fatalf("tried %v, confirmed %d; want a second round that adds %s, confirmed once", tried, confirmed, topicB)
+	}
+	if evictedAt(t, app, x.Txid) == "" {
+		t.Fatal("the late descendant was not evicted with its parent")
+	}
+	if live, err := app.EngineStore.IsUnspent(ctx, topicB, issB.Txid, 1); err != nil || !live {
+		t.Fatalf("the descendant's input on %s is not live again (%v)", topicB, err)
 	}
 }
 

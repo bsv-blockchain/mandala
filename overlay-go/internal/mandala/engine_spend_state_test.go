@@ -85,7 +85,7 @@ func flowMaintenance(t *testing.T, f *engineFlow, tokenID, topic string) int {
 	if _, err := SweepOwnerIndex(f.ctx, SweepDeps{Store: f.store, Engine: f.es, Spends: flowSpends{es: f.es}, Applied: f.es, TokenIDs: []string{tokenID}}); err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
-	if _, err := f.store.RebuildBalances(f.ctx); err != nil {
+	if _, err := f.store.RebuildBalances(f.ctx, nil); err != nil {
 		t.Fatalf("rebuild balances: %v", err)
 	}
 	res, err := ReconcileOwnerIndex(f.ctx, ReconcileDeps{Store: f.store, Engine: f.es, Topic: topic, OnRepair: func(string, bool) {}})

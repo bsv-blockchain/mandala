@@ -54,7 +54,7 @@ silent 0 or a truncated value.
 
 | Route | Access | Notes |
 |---|---|---|
-| `POST /submit` | public | Holds a maintenance-gate slot; pairing rule and deploy hook; typed verdicts; an unhosted topic answers 400 `unknown-topic: <name>`. |
+| `POST /submit` | public | Holds a shared slot on each topic it names (see Maintenance below); pairing rule and deploy hook; typed verdicts; an unhosted topic answers 400 `unknown-topic: <name>`. A topic held by maintenance or an eviction past the wait bound answers 503 `ERR_UNAVAILABLE` (retryable). |
 | `POST /lookup` | public | Outputs only, each item with its `txid` (read from the AtomicBEEF header). `ls_color_<assetId>` takes the Mandala keys (`metadataTokenId`, `authoritiesTokenId`, `tokenId`, `txid` + `outputIndex`) and the `color-spendability` / `color-admission` queries (`version` 1, 1-1000 unique lowercase `<txid>.<vout>` outpoints). An invalid or unsupported query, or an unknown service (`unknown-topic`), answers 400 (final); any other lookup error, a store fault or an engine fault while hydrating the answer on any lookup service, answers 503 `ERR_UNAVAILABLE` (retryable). |
 | `GET /admin/tokens?limit&skip` | public | The registry list with a `hosted` flag (`limit` 1–100, `skip` 0–100000). |
 | `GET /admin/authorities/:tokenId`, `/admin/asset-state/:tokenId`, `/admin/admin-history/:tokenId`, `/admin/admin-history-page/:tokenId?limit&offset`, `/admin/admin-summary/:tokenId` | public | 400 `invalid tokenId`; 404 `token not hosted`. |
@@ -63,6 +63,24 @@ silent 0 or a truncated value.
 | `GET /admin/registry`, `/admin/activity?tokenId&limit&before`, `/admin/admission/:txid?payloadHash=` | `ADMIN_API_TOKEN` | Narrowed CORS. |
 | `POST /arc-ingest` | Arcade callback token | Mounted only with Arcade and a non-empty token. Never evicts directly: `REJECTED`/`INVALID`/`MALFORMED` is queued (200) and `DOUBLE_SPEND_ATTEMPTED`/`MINED_IN_STALE_BLOCK`/`*ORPHAN*` queued for a re-check (202; an orphan `extraInfo` makes a callback doubtful only when it carries no merkle path); a failed queue write answers 503. The eviction worker evicts only after two `REJECTED` reads of `GET $ARCADE_URL/tx/{txid}` at least `EVICTION_SETTLE_DELAY` apart, with the admitted descendants, and never a closure holding a stored merkle proof the chain tracker still accepts or a descendant Arcade reports mined; a descendant Arcade reports `SEEN` defers it. A terminal status for an already-evicted txid re-runs its eviction steps (the repair). See runbook, "Go eviction". A `MINED` report for an evicted txid logs an `ALERT`; nothing un-evicts automatically. |
 | `GET /health`, `/health/live`, `/health/ready` | public | Readiness includes the `mandala-owner-index` check. |
+
+### Maintenance and boot
+
+Locks are per topic (`internal/maintenance.Locks`), not one gate for the whole overlay. A submit holds a shared slot
+on every topic it names. An eviction holds exclusively the topics its cascade can write, computed before locking and
+checked again under the lock. The owner-index maintenance (at boot, then every 30 minutes) never stops the whole
+overlay:
+
+- the refold folds each token's history outside any lock and holds that token's topic only to check that the history
+  did not move and write the state. A token whose history has not changed since its last refold is skipped;
+- the sweep lists outside any lock and takes dead rows in batches, holding the token's topic per batch;
+- the reconcile holds its topic shared, one page at a time;
+- the balance rebuild scans without a lock and rewrites only identities whose drift survives two re-reads, inside a
+  brief overlay-wide quiesce. Any token's submit can credit any identity, so only a quiesce can make that rewrite
+  exact. A run with no real drift never quiesces.
+
+Every lock wait gives up after 60 s, and a held section is cut off after 5 minutes. A hung submit therefore delays
+maintenance of its own token only, and maintenance of one token never blocks submits on another.
 
 | Variable | Required | Meaning |
 |---|---|---|
@@ -402,7 +420,7 @@ overlay-go/
   internal/mandala/          — Mandala policy: topics, envelope, layers B–D, managers, lookups (incl. color-*),
                                 §6.6 store, attested v1 / σI v3 admission record, fold/refold, reconciler, KYC registry
   internal/mandalatest/      — importable test kit: parties, BEEF/envelope builders, deploy/issue/transfer flows
-  internal/maintenance/      — the shared/exclusive maintenance gate
+  internal/maintenance/      — per-topic shared/exclusive locks and the quiesce
   internal/enginestore/      — in-repo engine.Storage Mongo implementation
   internal/wiring/           — Build: engine, TokenTopics registrar, boot union, eviction, owner-index maintenance
   internal/httpapi/          — Fiber server: /submit (host rules, typed verdicts), /lookup, admin and token routes

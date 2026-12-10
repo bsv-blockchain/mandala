@@ -247,6 +247,12 @@ func (s *Store) OwnerJournalByOutpoint(ctx context.Context, txid string, vout ui
 	return storeAll[OwnerRecord](ctx, cur, err)
 }
 
+// OwnerJournalTopics lists, sorted, the topics of the outpoint's journal rows (reading the topic alone, so a row whose
+// amount no longer decodes still names its topic).
+func (s *Store) OwnerJournalTopics(ctx context.Context, txid string, vout uint32) ([]string, error) {
+	return storeDistinct(ctx, s.owners, "topic", storeOutpoint(txid, vout))
+}
+
 // DistinctOwnerTopics lists, sorted, every topic with a journal row (the boot union's second source).
 func (s *Store) DistinctOwnerTopics(ctx context.Context) ([]string, error) {
 	return storeDistinct(ctx, s.owners, "topic", bson.D{})
@@ -525,10 +531,27 @@ type BalanceRebuild struct {
 // never fails the run: its identity key is returned in Unsafe for the caller to log. A row whose
 // amount does not decode (old-format store) fails the run, as it fails CirculatingSupply.
 //
-// It reads every row and then writes, so the caller must hold the maintenance gate's exclusive
-// section: no balance writer may run beside it (Task 22 runs it in owner-index maintenance).
-func (s *Store) RebuildBalances(ctx context.Context) (BalanceRebuild, error) {
+// Exclusion (finding P1). Every writer of a row writes the row and then $incs the balance, so an
+// identity's balance only equals its rows' sum while none of its writers is between the two; and
+// any token's writer can credit any identity. So the scan of every row and document runs with no
+// lock and only nominates suspects; each suspect is re-read twice on its own (balance, its rows,
+// balance again), which a writer that was merely in flight has settled by then; and only the
+// identities still wrong are rewritten, from a fresh sum, inside quiesce (maintenance.Locks.Quiesce:
+// no submit, eviction or maintenance step anywhere), in batches of balanceRepairBatch. A run with
+// no real drift never quiesces. A nil quiesce runs the rewrite inline: the caller has quiesced.
+func (s *Store) RebuildBalances(ctx context.Context, quiesce Section) (BalanceRebuild, error) {
+	return s.rebuildBalances(ctx, quiesce, nil)
+}
+
+// balanceRepairBatch is how many identities one quiesce rewrites at most.
+const balanceRepairBatch = 100
+
+// rebuildBalances is RebuildBalances with a test hook run between the scan and the re-reads.
+func (s *Store) rebuildBalances(ctx context.Context, quiesce Section, afterScan func()) (BalanceRebuild, error) {
 	res := BalanceRebuild{Unsafe: []string{}}
+	if quiesce == nil {
+		quiesce = func(ctx context.Context, fn func(context.Context) error) error { return fn(ctx) }
+	}
 	sums := map[string]*big.Int{}
 	cur, err := s.tokens.Find(ctx, bson.D{}, options.Find().
 		SetProjection(bson.D{{Key: "_id", Value: 0}, {Key: "identityKey", Value: 1}, {Key: "amount", Value: 1}}))
@@ -555,10 +578,6 @@ func (s *Store) RebuildBalances(ctx context.Context) (BalanceRebuild, error) {
 		return res, err
 	}
 
-	type storedBalance struct {
-		IdentityKey string        `bson:"identityKey"`
-		Balance     bson.RawValue `bson:"balance"`
-	}
 	bcur, err := s.balances.Find(ctx, bson.D{}, options.Find().
 		SetProjection(bson.D{{Key: "_id", Value: 0}, {Key: "identityKey", Value: 1}, {Key: "balance", Value: 1}}))
 	docs, err := storeAll[storedBalance](ctx, bcur, err)
@@ -578,25 +597,150 @@ func (s *Store) RebuildBalances(ctx context.Context) (BalanceRebuild, error) {
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
+	var suspects []string
 	for _, key := range keys {
-		want, err := amount.FromBig(sums[key])
-		if err != nil { // beyond 10^34-1: not storable exactly
-			res.Unsafe = append(res.Unsafe, key)
+		raw, ok := stored[key]
+		if balanceAgrees(raw, ok, sums[key]) {
 			continue
 		}
-		if raw, ok := stored[key]; ok {
-			var have Amount
-			if have.UnmarshalBSONValue(byte(raw.Type), raw.Value) == nil && have.Cmp(want) == 0 {
-				continue // already right: not rewritten
+		suspects = append(suspects, key)
+	}
+	if afterScan != nil {
+		afterScan()
+	}
+
+	var drifted []string
+	for _, key := range suspects {
+		verdict := balanceOK
+		for range 2 {
+			if verdict, err = s.recheckBalance(ctx, key); err != nil {
+				return res, err
+			}
+			if verdict != balanceDrifted {
+				break
 			}
 		}
-		if err := storeUpsertSet(ctx, s.balances, bson.D{{Key: "identityKey", Value: key}},
-			bson.D{{Key: "balance", Value: want}}); err != nil {
+		switch verdict {
+		case balanceUnsafe:
+			res.Unsafe = append(res.Unsafe, key)
+		case balanceDrifted:
+			drifted = append(drifted, key)
+		}
+	}
+
+	for len(drifted) > 0 {
+		batch := drifted[:min(balanceRepairBatch, len(drifted))]
+		drifted = drifted[len(batch):]
+		err := quiesce(ctx, func(ctx context.Context) error {
+			for _, key := range batch {
+				sum, err := s.identitySum(ctx, key)
+				if err != nil {
+					return err
+				}
+				want, err := amount.FromBig(sum)
+				if err != nil { // beyond 10^34-1: not storable exactly
+					res.Unsafe = append(res.Unsafe, key)
+					continue
+				}
+				raw, ok, err := s.storedBalance(ctx, key)
+				if err != nil {
+					return err
+				}
+				if balanceAgrees(raw, ok, sum) {
+					continue
+				}
+				if err := storeUpsertSet(ctx, s.balances, bson.D{{Key: "identityKey", Value: key}},
+					bson.D{{Key: "balance", Value: want}}); err != nil {
+					return err
+				}
+				res.Changed++
+			}
+			return nil
+		})
+		if err != nil {
 			return res, err
 		}
-		res.Changed++
 	}
+	slices.Sort(res.Unsafe)
 	return res, nil
+}
+
+type storedBalance struct {
+	IdentityKey string        `bson:"identityKey"`
+	Balance     bson.RawValue `bson:"balance"`
+}
+
+// balanceAgrees reports a stored document (present) whose balance decodes as an Amount equal to sum.
+func balanceAgrees(raw bson.RawValue, present bool, sum *big.Int) bool {
+	if !present {
+		return false
+	}
+	want, err := amount.FromBig(sum)
+	if err != nil {
+		return false
+	}
+	var have Amount
+	return have.UnmarshalBSONValue(byte(raw.Type), raw.Value) == nil && have.Cmp(want) == 0
+}
+
+type balanceVerdict int
+
+const (
+	balanceOK balanceVerdict = iota
+	balanceDrifted
+	balanceUnsafe
+)
+
+// recheckBalance reads key's balance, the sum of its rows, then its balance again, with no lock: ok when both reads
+// agree with the sum, unsafe when the sum is not storable, else drifted (or a writer was in flight).
+func (s *Store) recheckBalance(ctx context.Context, key string) (balanceVerdict, error) {
+	before, hadBefore, err := s.storedBalance(ctx, key)
+	if err != nil {
+		return balanceOK, err
+	}
+	sum, err := s.identitySum(ctx, key)
+	if err != nil {
+		return balanceOK, err
+	}
+	if _, err := amount.FromBig(sum); err != nil {
+		return balanceUnsafe, nil
+	}
+	after, hadAfter, err := s.storedBalance(ctx, key)
+	if err != nil {
+		return balanceOK, err
+	}
+	if balanceAgrees(before, hadBefore, sum) && balanceAgrees(after, hadAfter, sum) {
+		return balanceOK, nil
+	}
+	return balanceDrifted, nil
+}
+
+// storedBalance is key's raw stored balance; present is false without a document.
+func (s *Store) storedBalance(ctx context.Context, key string) (bson.RawValue, bool, error) {
+	var doc storedBalance
+	found, err := storeFindOne(ctx, s.balances, bson.D{{Key: "identityKey", Value: key}}, &doc)
+	return doc.Balance, found, err
+}
+
+// identitySum sums the amounts of key's rows (the identityKey index serves it).
+func (s *Store) identitySum(ctx context.Context, key string) (*big.Int, error) {
+	cur, err := s.tokens.Find(ctx, bson.D{{Key: "identityKey", Value: key}}, options.Find().
+		SetProjection(bson.D{{Key: "_id", Value: 0}, {Key: "amount", Value: 1}}))
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(ctx)
+	sum := new(big.Int)
+	for cur.Next(ctx) {
+		var row struct {
+			Amount Amount `bson:"amount"`
+		}
+		if err := cur.Decode(&row); err != nil {
+			return nil, err
+		}
+		sum.Add(sum, row.Amount.Big())
+	}
+	return sum, cur.Err()
 }
 
 // ---- linkage records (last write wins; read by activity) ----
