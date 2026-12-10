@@ -513,7 +513,8 @@ export async function broadcastAcceptedTx (wallet: WalletInterface, txid: string
  * recovery purposes these ARE success (the journal entry can clear).
  */
 export function isAlreadyBroadcast (e: unknown): boolean {
-  return /already|known|duplicate|mempool|txn-already/i.test(String(e))
+  // Word-anchored: a bare 'known' matched inside "unknown" (WERR_UNKNOWN).
+  return /\balready\b|\bknown\b|\bduplicate\b|mempool|txn-already/i.test(String(e))
 }
 
 /**
