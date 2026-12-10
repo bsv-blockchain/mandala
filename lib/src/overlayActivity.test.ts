@@ -37,10 +37,10 @@ describe('fetchOverlayActivity', () => {
     expect(calledUrl()).toBe('http://test-overlay/admin/activity?limit=100')
   })
 
-  it('encodes assetId, limit, and the cursor into the query string', async () => {
+  it('encodes the asset id as the overlay tokenId filter, the limit and the cursor into the query string', async () => {
     mockFetch.mockResolvedValueOnce(emptyPage())
     await fetchOverlayActivity(wallet, 'tx id.0', { limit: 50, before: '2026-07-07T00:00:00.000Z' })
-    expect(calledUrl()).toBe('http://test-overlay/admin/activity?assetId=tx+id.0&limit=50&before=2026-07-07T00%3A00%3A00.000Z')
+    expect(calledUrl()).toBe('http://test-overlay/admin/activity?tokenId=tx+id.0&limit=50&before=2026-07-07T00%3A00%3A00.000Z')
   })
 
   it('signs the request with the wallet, never a bearer token (identity-bearing route)', async () => {
@@ -88,6 +88,11 @@ describe('fetchOverlayActivity', () => {
   it('throws on a non-ok response', async () => {
     mockFetch.mockResolvedValueOnce({ ok: false, status: 500 })
     await expect(fetchOverlayActivity(wallet, 'a.0')).rejects.toThrow('500')
+  })
+
+  it('names a clock-skew 401', async () => {
+    mockFetch.mockResolvedValueOnce({ ok: false, status: 401, json: async () => ({ error: 'unauthorized', code: 'ERR_ADMIN_CLOCK_SKEW' }) })
+    await expect(fetchOverlayActivity(wallet, 'a.0')).rejects.toThrow(/clock/)
   })
 
   it('returns an empty page for a malformed body', async () => {

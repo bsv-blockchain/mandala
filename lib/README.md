@@ -159,6 +159,27 @@ dependencies with matching overrides. Once the packages are published, the
 `@bsv/message-box-client ^2.5.4`, optional
 `@bsv/color-permission-module ^0.2.0`) already carry the published ranges.
 
+## Breaking changes in 0.6.0
+
+- The overlay's identity-bearing admin routes (`GET /admin/registry`,
+  `/admin/activity`, `/admin/admission/:txid`) take only requests signed by an
+  issuer wallet (`adminRequest.ts`: `signAdminRequest`, `adminFetch`,
+  `ADMIN_REQUEST_PROTOCOL [2, 'mandala admin request']`). The signature binds
+  the overlay origin, method, path and query, a timestamp (±120 s of the
+  overlay clock) and a single-use nonce.
+- `configureMandala`'s `adminApiToken`, `ADMIN_API_TOKEN` and
+  `adminAuthHeaders` are removed; no admin credential lives in the client.
+- `fetchRegistry(wallet)` and `fetchOverlayActivity(wallet, assetId?, opts)`
+  take the signing wallet first. `fetchOverlayActivity` now filters with the
+  overlay's `?tokenId=` (it sent `?assetId=`, which the overlay ignored).
+- `fetchAdmission(overlayUrl, txid, { wallet, ... })` requires the wallet and
+  returns `{ kind: 'unauthorized', status, code?, retryable: false }` on
+  401/403. Only issuer keys get a verdict.
+- `listRegistryAuth` falls back to the local basket only when the overlay is
+  unreachable or answers 5xx; a 401/403 or a wallet that will not sign
+  rejects. A 401 for clock skew names `ERR_ADMIN_CLOCK_SKEW` in its message
+  (`AdminRequestError.code`).
+
 ## Breaking changes in 0.5.0
 
 - Tokens are BRC-162 1Color (`OneColor`). The topics are

@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { PrivateKey, ProtoWallet } from '@bsv/sdk'
 import { configureMandala } from './constants.js'
-import { fetchRegistry } from './registry.js'
+import { fetchRegistry, listRegistryAuth } from './registry.js'
 
 const mockFetch = vi.fn()
 vi.stubGlobal('fetch', mockFetch)
@@ -36,6 +36,11 @@ describe('fetchRegistry', () => {
     await expect(fetchRegistry(wallet)).rejects.toThrow('500')
   })
 
+  it('names a clock-skew 401', async () => {
+    mockFetch.mockResolvedValueOnce({ ok: false, status: 401, json: async () => ({ error: 'unauthorized', code: 'ERR_ADMIN_CLOCK_SKEW' }) })
+    await expect(fetchRegistry(wallet)).rejects.toThrow(/clock/)
+  })
+
   it('throws before fetching when configureMandala has not set the overlay URL', async () => {
     configureMandala({ overlayUrl: '' })
     await expect(fetchRegistry(wallet)).rejects.toThrow(/configureMandala/)
@@ -45,6 +50,47 @@ describe('fetchRegistry', () => {
   it('throws before fetching when the overlay identity key (the signature counterparty) is not configured', async () => {
     configureMandala({ overlayIdentityKey: '' })
     await expect(fetchRegistry(wallet)).rejects.toThrow(/overlayIdentityKey/)
+    expect(mockFetch).not.toHaveBeenCalled()
+  })
+})
+
+describe('listRegistryAuth falls back to the basket only when the overlay cannot be reached', () => {
+  const stale = `${'aa'.repeat(32)}.0`
+  const live = `${'bb'.repeat(32)}.0`
+  const ci = (authKeyID: string) => JSON.stringify({ type: 'mandala-registry', authKeyID, tokenId: '' })
+  const issuerWallet = () => Object.assign(new ProtoWallet(PrivateKey.fromHex('66'.repeat(32))), {
+    listOutputs: vi.fn().mockResolvedValue({
+      outputs: [{ outpoint: stale, customInstructions: ci('k1') }, { outpoint: live, customInstructions: ci('k2') }]
+    })
+  })
+
+  beforeEach(() => {
+    mockFetch.mockReset()
+    configureMandala({ overlayUrl: 'http://test-overlay', overlayIdentityKey: OVERLAY_KEY })
+  })
+
+  it('uses the overlay head when the signed read succeeds', async () => {
+    mockFetch.mockResolvedValueOnce({ ok: true, json: async () => [{ identityKey: '02aa', status: 'admitted', txid: 'bb'.repeat(32), outputIndex: 0, admitSeq: 1, createdAt: '' }] })
+    expect((await listRegistryAuth(issuerWallet() as any))?.authOutpoint).toBe(live)
+  })
+
+  it.each([
+    ['a network error', () => mockFetch.mockRejectedValueOnce(new TypeError('Failed to fetch'))],
+    ['a 503', () => mockFetch.mockResolvedValueOnce({ ok: false, status: 503, json: async () => ({}) })]
+  ])('guesses from the basket on %s', async (_, arrange) => {
+    arrange()
+    expect((await listRegistryAuth(issuerWallet() as any))?.authOutpoint).toBe(stale)
+  })
+
+  it.each([401, 403])('rethrows a %s instead of guessing', async status => {
+    mockFetch.mockResolvedValueOnce({ ok: false, status, json: async () => ({ error: 'unauthorized' }) })
+    await expect(listRegistryAuth(issuerWallet() as any)).rejects.toThrow(String(status))
+  })
+
+  it('rethrows a signing failure instead of guessing', async () => {
+    const w = issuerWallet()
+    vi.spyOn(w, 'createSignature').mockRejectedValueOnce(new Error('user dismissed the prompt'))
+    await expect(listRegistryAuth(w as any)).rejects.toThrow(/dismissed/)
     expect(mockFetch).not.toHaveBeenCalled()
   })
 })

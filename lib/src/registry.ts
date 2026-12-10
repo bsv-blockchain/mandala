@@ -5,7 +5,7 @@
  */
 import { WalletInterface } from '@bsv/sdk'
 import { TREASURY_BASKET, OVERLAY_URL, OVERLAY_URL_UNSET, REGISTRY_TOPIC } from './constants.js'
-import { AdminSigner, adminFetch } from './adminRequest.js'
+import { AdminRequestError, AdminSigner, OverlayUnreachableError, adminFetch, adminResponseError } from './adminRequest.js'
 import { encodeStrictCbor } from '@bsv/templates'
 import { AdmissionReceipt, admissionReceipt } from './overlay.js'
 import { registryFlight } from './singleFlight.js'
@@ -66,14 +66,20 @@ export async function listRegistryAuth (wallet: WalletInterface): Promise<Regist
     if (ci != null) found.push({ authOutpoint: o.outpoint, authKeyID: ci.authKeyID, tokenId: tokenIdOf(ci, o.outpoint) })
   }
   if (found.length === 0) return null
+  let rows: OverlayRegistryRow[]
   try {
-    const rows = await fetchRegistry(wallet)
-    const live = rows.find(r => r.txid !== '')
-    if (live != null) {
-      const op = `${live.txid}.${live.outputIndex}`
-      return found.find(f => f.authOutpoint === op) ?? null
-    }
-  } catch { /* overlay unreachable — fall through */ }
+    rows = await fetchRegistry(wallet)
+  } catch (e) {
+    // Only an overlay that cannot answer justifies guessing from the basket. A refused signature (401/403), a wallet
+    // that would not sign or a misconfiguration is rethrown: a guess there could spend a stale authorization.
+    if (e instanceof OverlayUnreachableError || (e instanceof AdminRequestError && e.status >= 500)) return found[0]
+    throw e
+  }
+  const live = rows.find(r => r.txid !== '')
+  if (live != null) {
+    const op = `${live.txid}.${live.outputIndex}`
+    return found.find(f => f.authOutpoint === op) ?? null
+  }
   return found[0]
 }
 
@@ -213,7 +219,7 @@ export async function fetchRegistry (wallet: AdminSigner): Promise<OverlayRegist
   if (OVERLAY_URL === '') throw new Error(OVERLAY_URL_UNSET)
   // Identity-bearing route (S4): signed by the issuer's wallet (adminRequest.ts).
   const res = await adminFetch(wallet, `${OVERLAY_URL}/admin/registry`)
-  if (!res.ok) throw new Error(`registry fetch failed: ${res.status}`)
+  if (!res.ok) throw await adminResponseError(res, 'registry fetch')
   return parseRegistryRows(await res.json())
 }
 
