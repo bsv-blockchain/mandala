@@ -708,6 +708,18 @@ func (s *Store) SpendersOf(ctx context.Context, txid string) ([]string, error) {
 	return out, nil
 }
 
+// HasMerkleProof reports whether any stored output of txid, on any topic,
+// carries a validated or immutable merkle proof: the engine's own evidence
+// that the transaction is in a block. Not part of engine.Storage — eviction
+// refuses to touch a transaction (or a closure holding one) that has it.
+func (s *Store) HasMerkleProof(ctx context.Context, txid string) (bool, error) {
+	n, err := s.outputs.CountDocuments(ctx, bson.D{
+		{Key: "txid", Value: txid},
+		{Key: "merkleState", Value: bson.D{{Key: "$in", Value: bson.A{uint8(engine.MerkleStateValidated), uint8(engine.MerkleStateImmutable)}}}},
+	}, options.Count().SetLimit(1))
+	return n > 0, err
+}
+
 // DeleteOutputsByTxid removes every output document of txid across all
 // topics (terminal-status eviction). Deleting an unknown txid is a no-op.
 func (s *Store) DeleteOutputsByTxid(ctx context.Context, txid string) error {
