@@ -230,6 +230,9 @@ func TestBuildWithArcadeURLDefaultsBroadcasterAndTracker(t *testing.T) {
 	if _, ok := app.Engine.ChainTracker.(*arcade.Chaintracks); !ok {
 		t.Fatalf("Engine.ChainTracker = %T, want *arcade.Chaintracks", app.Engine.ChainTracker)
 	}
+	if app.Evictions == nil || app.Evictions.d.locks != app.Locks {
+		t.Fatal("the eviction worker must take the per-topic locks submits and maintenance take")
+	}
 }
 
 // WithChainTracker still wins over the ArcadeURL default.
