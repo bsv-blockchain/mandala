@@ -444,12 +444,22 @@ func (s *server) handleSettle(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "ERR_SETTLE_INVALID", false, err.Error())
 		return
 	}
-	if errors.Is(err, settle.ErrNotAdmitted) {
-		// The overlay has no admission for the tx (yet), evicted it, or
-		// cannot be asked: nothing was credited. Retryable: an admission
-		// may still land, and sweeper rule 4 owns the tx that never does.
-		s.log.Warn("httpapi: settle refused: tx not admitted by the overlay", "err", err, "txid", req.Txid)
-		writeErr(w, http.StatusConflict, "ERR_SETTLE_NOT_ADMITTED", true, err.Error())
+	var notAdmitted *settle.NotAdmittedError
+	if errors.As(err, &notAdmitted) {
+		// The overlay has no admission for the tx: nothing was credited.
+		// Retryable while an admission may still land (sweeper rule 4 owns
+		// the tx that never does); not after an eviction, a final refusal
+		// or with no overlay configured.
+		s.log.Warn("httpapi: settle refused: tx not admitted by the overlay", "err", err, "txid", req.Txid,
+			"overlayStatus", notAdmitted.Status, "final", notAdmitted.Final)
+		writeErr(w, http.StatusConflict, "ERR_SETTLE_NOT_ADMITTED", !notAdmitted.Final, err.Error())
+		return
+	}
+	if errors.Is(err, settle.ErrAdmissionLookup) {
+		// No verdict on the tx: a wrong FK_OVERLAY_ADMIN_TOKEN, an overlay
+		// outage or a transport failure. Retryable; an operator problem.
+		s.log.Error("httpapi: settle: overlay admission lookup failed", "err", err, "txid", req.Txid)
+		writeErr(w, http.StatusServiceUnavailable, "ERR_UNAVAILABLE", true, "overlay admission lookup failed")
 		return
 	}
 	if err != nil {

@@ -460,12 +460,36 @@ func TestSettle_InvalidMapsTo400Final(t *testing.T) {
 // rule 4 owns the stuck case.
 func TestSettle_NotAdmittedMapsTo409(t *testing.T) {
 	h := newHarness(t)
-	h.settler.err = fmt.Errorf("%w: overlay admission lookup for %s answered HTTP 404", settle.ErrNotAdmitted, txid1)
+	h.settler.err = fmt.Errorf("settle: %w", &settle.NotAdmittedError{Txid: txid1, Status: 404})
 	rec := h.do("POST", "/settle", map[string]any{"txid": txid1, "atomicBeef": "aa"}, h.apiKey)
 	require.Equal(t, 409, rec.Code)
 	m := decodeMap(t, rec)
 	require.Equal(t, "error", m["status"])
 	require.Equal(t, "ERR_SETTLE_NOT_ADMITTED", m["code"])
+	require.Equal(t, true, m["retryable"])
+}
+
+// An eviction or a final refusal by the overlay is a 409 nobody should retry,
+// and the message carries the overlay's status.
+func TestSettle_FinalNotAdmittedIsNotRetryable(t *testing.T) {
+	h := newHarness(t)
+	h.settler.err = fmt.Errorf("settle: %w", &settle.NotAdmittedError{Txid: txid1, Status: 410, Final: true})
+	rec := h.do("POST", "/settle", map[string]any{"txid": txid1, "atomicBeef": "aa"}, h.apiKey)
+	require.Equal(t, 409, rec.Code)
+	m := decodeMap(t, rec)
+	require.Equal(t, "ERR_SETTLE_NOT_ADMITTED", m["code"])
+	require.Equal(t, false, m["retryable"])
+	require.Contains(t, m["description"], "HTTP 410")
+}
+
+// A failed admission lookup (wrong admin token, overlay outage) says nothing
+// about the tx: 503, retryable, logged as an error.
+func TestSettle_AdmissionLookupFailureIs503(t *testing.T) {
+	h := newHarness(t)
+	h.settler.err = fmt.Errorf("%w: overlay answered HTTP 401", settle.ErrAdmissionLookup)
+	rec := h.do("POST", "/settle", map[string]any{"txid": txid1, "atomicBeef": "aa"}, h.apiKey)
+	require.Equal(t, 503, rec.Code)
+	m := decodeMap(t, rec)
 	require.Equal(t, true, m["retryable"])
 }
 
