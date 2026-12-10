@@ -1,9 +1,23 @@
 # fuelkeeper
 
-The Mandala fuel service: it signs issuer-paid fee drafts ("fuel pairs"),
-keeps the issuer's fuel UTXO pool topped up, tracks every issued fuel output
-through the reservation state machine, and credits the issuer's fee outputs
-once the overlay reports a broadcast. Design:
+> **Status: parked. Do not deploy.**
+>
+> - **Not wired in.** Neither overlay calls it: there is no `/draft`,
+>   `/consume` or `/settle` client in the overlays or the lib today.
+> - **Not 1Color-compatible.** It emits the pre-1Color MandalaToken fee
+>   script (`internal/token`, pinned by vectors vendored from the deleted
+>   `overlay-go/testdata/vectors.json`), which the current overlays do not
+>   admit. It has to be ported to the 1Color wire format before any use.
+> - **Not published.** Its container image is no longer built or pushed by
+>   CI. The `Dockerfile` stays for local builds.
+>
+> The rest of this file describes the code as it stands, so the port starts
+> from an accurate picture.
+
+The Mandala fuel service: it signs fee drafts ("fuel pairs") paid from its
+own fuel pool, keeps that pool topped up, tracks every issued fuel output
+through the reservation state machine, and credits the fee outputs once the
+overlay has admitted the transaction. Design:
 [`docs/design/2026-09-22-mandala-token-fee-design.md`](../docs/design/2026-09-22-mandala-token-fee-design.md)
 §4, with the P2 implementation notes in §13 (Revision 3).
 
@@ -14,40 +28,84 @@ One binary, one replica (see "Single replica" below):
 - **Storage server** — an in-process go-wallet-toolbox storage server
   (BRC-103/104) started from the infra yaml at `FK_STORAGE_CONFIG`, listening
   on the yaml's `http.port`.
-- **Issuer wallet** — a toolbox wallet for `ISSUER_ROOT_KEY` that talks to that
+- **Fuel wallet** — a toolbox wallet for `FK_FUEL_ROOT_KEY` that talks to that
   server over loopback (`FK_STORAGE_URL`), plus a read-only in-process storage
-  provider on the same DB for row-level fuel reads.
+  provider on the same DB for row-level fuel reads. It is the keeper's own
+  key, never the token issuer's (see "Keys" below).
 - **Pool keeper** — fans reserve funds out into `FUEL_D`-sized fuel outputs in
   the pool basket and keeps the pool between the low- and high-water marks.
 - **Draft signer** (`POST /draft`) — verifies the requester's signed request,
-  applies the deny list and quotas, reserves `k` proven fuel outputs and
-  returns the SIGHASH_SINGLE|ANYONECANPAY fuel-pair skeleton. A fuel output
-  is issued at most once: a released draft's fuel is never re-drafted.
+  checks the asset's issuer against `FK_ISSUER_IDENTITY_KEY`, applies the
+  optional requester allowlist, the deny list and the quotas, reserves `k`
+  proven fuel outputs and returns the SIGHASH_SINGLE|ANYONECANPAY fuel-pair
+  skeleton. A fuel output is issued at most once: a released draft's fuel is
+  never re-drafted. The quotas count requests still being drafted, so they
+  hold under a concurrent burst.
 - **Reservation API** — `POST /consume` (all-or-nothing at submit time),
   `POST /release` (by `requestId`, or eviction by `{txid, outpoints}`),
-  `POST /settle` (internalizes the fee outputs of a broadcast tx; a request
-  that can never settle is a final `400 ERR_SETTLE_INVALID`),
+  `POST /settle` (internalizes the fee outputs of a tx only after the
+  overlay's admission record answers 200 for it, else
+  `409 ERR_SETTLE_NOT_ADMITTED`; a request that can never settle is a final
+  `400 ERR_SETTLE_INVALID`),
   `DELETE /deny/{requester}`.
 - **Sweeper** (every `FK_SWEEPER_INTERVAL_SECONDS`) — spec §4.7 rules 0–4
   (expired reservations, chain rechecks of released fuel, unsettled consumed
-  fuel via the overlay's admission record) and the §4.8 alerts, logged at
+  fuel via the overlay's admission record), the §4.8 alerts, logged at
   Error with an `alert` attribute: `low_water`, `issuer_balance_low`,
   `pool_drain_unexplained`, `spent_external`, `consumedUnsettled`,
-  `chain_check_untrusted` (and `settle_invalid` from `/settle`).
-- **Probes** — `GET /health` (pool, reservation and deny-list counts, issuer
-  balance; the pool listing and counts are cached for 10 s) and `GET /livez`
-  (`{"ok":true}`, no I/O).
+  `chain_check_untrusted` (and `settle_invalid` from `/settle`), and pruning
+  of request nonces past the replay window. Rule 2 keeps re-checking a
+  released row whose draft was signed (the signature stays spendable while
+  the fuel is): after each unspent reading the next check waits twice as
+  long, from 10 min up to 24 h, until the fuel is spent (deny) or the row
+  leaves `released`.
+- **Probes** — `GET /health` (pool, reservation and deny-list counts, fuel
+  wallet balance, all cached for 10 s; the JSON field keeps its old name
+  `issuerBsvSats`) and `GET /livez` (`{"ok":true}`, no I/O).
 
 Every route except `/health` and `/livez` requires the `X-Fuel-Key` header: a
 shared secret between the overlay and the keeper, compared in constant time
 to `FK_API_KEY`. It is not a bearer token of any identity; treat it like a
 password and rotate it on both sides together.
 
+## Keys
+
+The keeper holds only its own fuel key. `FK_FUEL_ROOT_KEY` owns the fuel
+pool, signs the fuel inputs, derives the fee keys and holds the fee outputs
+`/settle` credits (basket `mandala-tokens`). The token issuer is known only
+by its public key, `FK_ISSUER_IDENTITY_KEY`, which `/draft` compares with the
+overlay's `issuerIdentityKey`. The keeper refuses to start if
+`ISSUER_ROOT_KEY` is set at all, or if the fuel key's identity equals the
+issuer identity.
+
+Consequence: the fees are credited to the fuel wallet, not to the issuer. A
+fee output is locked to a BRC-42 key derived from the deriving wallet's
+private key and the requester's public key, so crediting the issuer directly
+would need the issuer's private key in this process. Moving collected fees
+to the issuer is part of the 1Color port.
+
+## Residual risk: fuel is a bearer instrument
+
+A fuel input is signed SIGHASH_SINGLE|ANYONECANPAY: it commits to its own
+1-sat fee output and nothing else. A requester can spend the fuel in a
+transaction with no token inputs, so the fee output is worthless and the
+issuer side gets nothing back, and any fresh keypair passes the signed
+request check. The overlay registry gate the design assumed was never
+built. The keeper cannot close this on its own; it bounds it:
+
+- `FUEL_GLOBAL_DAILY_PAIRS` caps pairs across all requesters per 24 h, so
+  the worst case is that many times `FUEL_D` satoshis a day.
+- `FUEL_REQUESTER_ALLOWLIST` limits drafts to known requester keys.
+- Released fuel spent outside the overlay still gets its requester denied
+  (sweeper rule 2), but only with a chain check (`FK_WOC_API_KEY` on `main`
+  or `test`), and a fresh key makes the deny moot.
+
 ## Required environment
 
 | Var | Purpose |
 | --- | --- |
-| `ISSUER_ROOT_KEY` | Issuer wallet root private key, 32 bytes hex. |
+| `FK_FUEL_ROOT_KEY` | The keeper's own wallet root private key, 32 bytes hex. Must not be the issuer's key. |
+| `FK_ISSUER_IDENTITY_KEY` | The token issuer's identity public key, 33-byte compressed hex. |
 | `FK_API_KEY` | The `X-Fuel-Key` shared secret; at least 32 characters. |
 | `FK_NETWORK` | BSV network: `main`, `test`, `ttn` or `tstn`. The sweeper's chain check only runs on `main` and `test` (see below). |
 | `FK_STORAGE_CONFIG` | Path to the infra yaml handed to `infra.NewServer` (see below). |
@@ -71,7 +129,9 @@ password and rotate it on both sides together.
 | `FUEL_MAX_OUTSTANDING` | `2` |
 | `FUEL_DAILY_PAIRS` | `20` |
 | `FUEL_PAIRS_PER_MIN` | `60` |
-| `FK_OVERLAY_URL` | `""` (unset disables sweeper rule 4) |
+| `FUEL_GLOBAL_DAILY_PAIRS` | `2000` (pairs per 24 h across all requesters; reached → `ERR_FUEL_UNAVAILABLE`) |
+| `FUEL_REQUESTER_ALLOWLIST` | `""` (comma-separated compressed public keys; empty lets any signed requester draft) |
+| `FK_OVERLAY_URL` | `""` (unset disables sweeper rule 4 and makes `/settle` refuse every settle) |
 | `FK_OVERLAY_ADMIN_TOKEN` | `""` |
 | `FK_POOL_BASKET` | `fuel` |
 | `FK_RESERVE_BASKET` | `reserve` |
@@ -124,8 +184,18 @@ Kubernetes liveness at `/livez` and readiness at `/health`.
 Run exactly one keeper per issuer. Sweeper rule 2's "spent" readings, rule 4's
 observations and the pool-drain snapshot live in process memory, the pool
 keeper assumes it is the only one fanning out, and the default store is a
-SQLite file. Both the storage port and `FK_API_PORT` must be reachable only
-from inside the cluster (NetworkPolicy), never from a public ingress.
+SQLite file.
+
+## Storage server exposure
+
+Only the in-process fuel wallet uses the storage server, so it should listen
+on loopback only. go-wallet-toolbox (v0.186.3, and still v0.193.0) binds it
+to every interface (`:<http.port>`) and offers no bind-address option, so
+the keeper cannot restrict it. Until the toolbox gains one, keep the storage
+port unreachable from outside the pod (no Service port for it, and a
+NetworkPolicy), and keep `FK_API_PORT` reachable only from the overlay pods.
+With `request_price: 0`, any BRC-103 identity that reaches the storage port
+can register a user and use it as free wallet storage.
 
 ## Test
 
