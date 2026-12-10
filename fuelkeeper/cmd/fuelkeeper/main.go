@@ -1,5 +1,5 @@
 // Command fuelkeeper is the Mandala fuel service (spec §4.2): an in-process
-// go-wallet-toolbox storage server, the issuer wallet on it, the pool keeper,
+// go-wallet-toolbox storage server, the keeper's fuel wallet on it, the pool keeper,
 // the sweeper and the overlay-facing HTTP API, in one process.
 package main
 
@@ -99,15 +99,16 @@ func run() int {
 		}
 	}()
 
-	// (2) Issuer wallet over loopback HTTP.
-	priv, err := ec.PrivateKeyFromHex(cfg.IssuerRootKeyHex)
+	// (2) Fuel wallet over loopback HTTP. It runs on the keeper's own key,
+	// never the issuer's (config.Load refuses that).
+	priv, err := ec.PrivateKeyFromHex(cfg.FuelRootKeyHex)
 	if err != nil {
-		return fail("ISSUER_ROOT_KEY", err)
+		return fail("FK_FUEL_ROOT_KEY", err)
 	}
 	kd := sdk.NewKeyDeriver(priv)
 	w, err := connectWallet(startCtx, cfg, priv, logger)
 	if err != nil {
-		return fail("issuer wallet", err)
+		return fail("fuel wallet", err)
 	}
 	defer w.Close()
 

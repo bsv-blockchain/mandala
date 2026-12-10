@@ -2,7 +2,10 @@
 // fuel request on its own authority (§3.1), reserves k proven fuel outputs,
 // and returns the fuel-pair skeleton (§1.1): input i spends fuel i and is
 // signed SIGHASH_SINGLE|ANYONECANPAY|FORKID, so it commits only to itself and
-// to output i, the 1-sat fee output paying F tokens to the issuer.
+// to output i, the 1-sat fee output paying F tokens to a key the keeper's own
+// fuel wallet derives (counterparty: the requester). The keeper never holds
+// the issuer's private key, so the fee is credited to the fuel wallet, not
+// to the issuer; moving it to the issuer is left for the 1Color port.
 //
 // Reservation safety. Every row this request claims ends in exactly one of:
 //   - a verified survivor: claimed, detached from the pool basket, and still
@@ -188,8 +191,10 @@ func (d *Drafter) Draft(ctx context.Context, req Request) (*Response, *Refusal, 
 	if req.FeeRatePerKb < 1 {
 		return nil, ineligible("asset has no feeRatePerKb"), nil
 	}
-	if !strings.EqualFold(req.IssuerIdentityKey, d.src.IdentityKeyHex()) {
-		return nil, ineligible("issuerIdentityKey is not this keeper's identity"), nil
+	// The asset's issuer must be the one this keeper serves. The keeper holds
+	// only the issuer's public key; its own wallet is a separate fuel key.
+	if !strings.EqualFold(req.IssuerIdentityKey, d.cfg.IssuerIdentityKey) {
+		return nil, ineligible("issuerIdentityKey is not the issuer this keeper serves"), nil
 	}
 	fee, err := econ.FeePerPair(d.params, req.FeeRatePerKb)
 	if err != nil {

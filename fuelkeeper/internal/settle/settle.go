@@ -1,6 +1,13 @@
-// Package settle credits the issuer's fee outputs (spec §4.6, POST /settle):
-// every fuel pair a consumed transaction spent is internalized into the
-// keeper wallet's token basket, then its reservation row is marked settled.
+// Package settle credits the fee outputs (spec §4.6, POST /settle): every
+// fuel pair a consumed transaction spent is internalized into the keeper's
+// fuel wallet's token basket, then its reservation row is marked settled.
+//
+// The fee outputs belong to the fuel key, not to the issuer. Each fee output
+// is locked to a BRC-42 key derived from the deriving wallet's PRIVATE key
+// and the requester's public key, and internalizing it needs that same
+// wallet, so a keeper that holds only the issuer's public key cannot credit
+// the issuer directly. Moving the collected fees to the issuer is left for
+// the 1Color port.
 //
 // Settle is idempotent. A repeat re-internalizes (the toolbox merges a known
 // tx) and leaves already-settled rows as they are; an unknown txid is a
@@ -62,7 +69,7 @@ func New(st *store.Store, src fuel.Source) *Settler {
 	return &Settler{st: st, src: src}
 }
 
-// customInstructions is the token output bookkeeping the issuer wallet needs
+// customInstructions is the token output bookkeeping the fuel wallet needs
 // to spend the fee later: walletMandalaUnlock(keyID, counterparty) under
 // FT_PROTOCOL (the same shape the lib writes for its own token outputs).
 type customInstructions struct {

@@ -29,6 +29,10 @@ import (
 
 const asset = "abababababababababababababababababababababababababababababababab.0"
 
+// testIssuerIdentity is FK_ISSUER_IDENTITY_KEY: the public key of an issuer
+// whose private key the keeper never sees (generator point G).
+const testIssuerIdentity = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+
 type harness struct {
 	d      *Drafter
 	src    *fuel.Fake
@@ -37,7 +41,8 @@ type harness struct {
 	v      *auth.Verifier
 	cfg    config.Config
 	now    time.Time
-	issuer *ec.PrivateKey
+	fuel   *ec.PrivateKey // the keeper's own wallet key (FK_FUEL_ROOT_KEY)
+	issuer string         // FK_ISSUER_IDENTITY_KEY: a public key only
 	reqPW  *sdk.ProtoWallet
 	reqHex string
 }
@@ -47,7 +52,8 @@ type harness struct {
 func newHarness(t *testing.T, fuelRows int, env ...string) *harness {
 	t.Helper()
 	vars := map[string]string{
-		"ISSUER_ROOT_KEY": "dc745c57de627a6d3a3ca549e0f9fb6b8f779108a1fe6fe290cc4df3461125d6", "FK_API_KEY": "0123456789abcdef0123456789abcdef",
+		"FK_FUEL_ROOT_KEY": "dc745c57de627a6d3a3ca549e0f9fb6b8f779108a1fe6fe290cc4df3461125d6", "FK_API_KEY": "0123456789abcdef0123456789abcdef",
+		"FK_ISSUER_IDENTITY_KEY": testIssuerIdentity,
 		"FK_STORAGE_CONFIG": "x", "FK_NETWORK": "test", "FUEL_ASSET_IDS": asset,
 	}
 	require.Zero(t, len(env)%2, "env overrides come in key, value pairs")
@@ -58,8 +64,9 @@ func newHarness(t *testing.T, fuelRows int, env ...string) *harness {
 	require.NoError(t, err)
 	now := time.Unix(1_758_500_000, 0)
 	h := &harness{now: now, cfg: cfg}
-	h.issuer, _ = ec.PrivateKeyFromHex(cfg.IssuerRootKeyHex)
-	h.src = fuel.NewFake(h.issuer)
+	h.fuel, _ = ec.PrivateKeyFromHex(cfg.FuelRootKeyHex)
+	h.issuer = cfg.IssuerIdentityKey
+	h.src = fuel.NewFake(h.fuel)
 	for i := 0; i < fuelRows; i++ {
 		h.src.AddFuel(t, cfg.Denomination)
 	}
@@ -177,7 +184,7 @@ func (h *harness) signedRequest(t *testing.T, pw *sdk.ProtoWallet, requester, as
 	sig, err := auth.Sign(context.Background(), pw, nonce, msg)
 	require.NoError(t, err)
 	return Request{AssetID: assetID, N: n, M: m, Requester: requester, Nonce: nonce, Ts: h.now.Unix(), Sig: sig,
-		FeeRatePerKb: 10, IssuerIdentityKey: h.issuer.PubKey().ToDERHex()}
+		FeeRatePerKb: 10, IssuerIdentityKey: h.issuer}
 }
 
 // wire pins the §3.1 status and retryable flag of every refusal code.
@@ -211,7 +218,9 @@ func TestDraft_WorkedExample(t *testing.T) {
 	require.Equal(t, 0, p.Vin)
 	require.Equal(t, 0, p.Vout)
 	require.Equal(t, "fee-"+p.FuelOutpoint, p.KeyID)
-	require.Equal(t, h.issuer.PubKey().ToDERHex(), p.Counterparty)
+	// The fee key is derived by the keeper's own (fuel) wallet, so the payer
+	// derives it with the fuel identity as counterparty, not the issuer's.
+	require.Equal(t, h.fuel.PubKey().ToDERHex(), p.Counterparty)
 	require.Equal(t, "20", p.FeeAmount)
 
 	tx, err := transaction.NewTransactionFromHex(res.DraftTx)
@@ -326,7 +335,16 @@ func TestDraft_Refusals(t *testing.T) {
 	r = h.request(t, 1, 3, 7)
 	r.IssuerIdentityKey = h.reqHex
 	_, ref, _ = h.d.Draft(ctx, r)
-	require.Equal(t, "ERR_FUEL_INELIGIBLE", ref.Code, "issuer key must be this keeper's identity")
+	require.Equal(t, "ERR_FUEL_INELIGIBLE", ref.Code, "issuer key must be the configured issuer identity")
+	wire(t, ref)
+
+	// The keeper's own (fuel) identity is not the issuer: an overlay asset
+	// state naming it is refused.
+	r = h.request(t, 1, 3, 0x29)
+	r.IssuerIdentityKey = h.fuel.PubKey().ToDERHex()
+	_, ref, _ = h.d.Draft(ctx, r)
+	require.NotNil(t, ref, "the fuel identity must not pass as the issuer")
+	require.Equal(t, "ERR_FUEL_INELIGIBLE", ref.Code)
 	wire(t, ref)
 
 	require.NoError(t, h.st.Deny(ctx, h.reqHex, "test", "x.0"))

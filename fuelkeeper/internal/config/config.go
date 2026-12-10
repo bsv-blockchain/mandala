@@ -10,13 +10,21 @@ import (
 	"strconv"
 	"strings"
 
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/defs"
 )
 
 // Config is the fully validated process configuration.
 type Config struct {
-	IssuerRootKeyHex string
-	Network          defs.BSVNetwork
+	// FuelRootKeyHex is the root key of the keeper's own wallet: it owns the
+	// fuel pool, signs fuel inputs and holds the fee outputs /settle credits.
+	// It is never the token issuer's key (Load refuses that).
+	FuelRootKeyHex string
+	// IssuerIdentityKey is the token issuer's identity PUBLIC key, canonical
+	// lowercase compressed hex. The keeper only compares the overlay's
+	// issuerIdentityKey against it; it never needs the issuer's private key.
+	IssuerIdentityKey string
+	Network           defs.BSVNetwork
 
 	APIPort     int
 	APIKey      string
@@ -73,9 +81,31 @@ func Load(getenv func(string) string) (Config, error) {
 	var errs []string
 	fail := func(f string, a ...any) { errs = append(errs, fmt.Sprintf(f, a...)) }
 
-	c.IssuerRootKeyHex = strings.TrimSpace(getenv("ISSUER_ROOT_KEY"))
-	if b, err := hex.DecodeString(c.IssuerRootKeyHex); err != nil || len(b) != 32 {
-		fail("ISSUER_ROOT_KEY must be 32 bytes hex")
+	// The keeper used to run on ISSUER_ROOT_KEY. A deployment that still sets
+	// it is refused rather than silently ignored: the issuer key must not be
+	// in this process's environment at all.
+	if strings.TrimSpace(getenv("ISSUER_ROOT_KEY")) != "" {
+		fail("ISSUER_ROOT_KEY must not be set: the keeper runs on its own FK_FUEL_ROOT_KEY and takes only the issuer's public FK_ISSUER_IDENTITY_KEY")
+	}
+	var fuelPub *ec.PublicKey
+	c.FuelRootKeyHex = strings.TrimSpace(getenv("FK_FUEL_ROOT_KEY"))
+	if b, err := hex.DecodeString(c.FuelRootKeyHex); err != nil || len(b) != 32 {
+		fail("FK_FUEL_ROOT_KEY must be 32 bytes hex")
+	} else if k, err := ec.PrivateKeyFromHex(c.FuelRootKeyHex); err != nil {
+		fail("FK_FUEL_ROOT_KEY: %v", err)
+	} else {
+		fuelPub = k.PubKey()
+	}
+	issuerRaw := strings.TrimSpace(getenv("FK_ISSUER_IDENTITY_KEY"))
+	if b, err := hex.DecodeString(issuerRaw); err != nil || len(b) != 33 {
+		fail("FK_ISSUER_IDENTITY_KEY must be a 33-byte compressed public key, hex")
+	} else if pub, err := ec.PublicKeyFromBytes(b); err != nil {
+		fail("FK_ISSUER_IDENTITY_KEY is not a valid public key: %v", err)
+	} else {
+		c.IssuerIdentityKey = pub.ToDERHex()
+		if fuelPub != nil && fuelPub.ToDERHex() == c.IssuerIdentityKey {
+			fail("FK_FUEL_ROOT_KEY is the issuer's key (its identity equals FK_ISSUER_IDENTITY_KEY): give the keeper a fuel-only key")
+		}
 	}
 	c.APIKey = getenv("FK_API_KEY")
 	if len(c.APIKey) < 32 {

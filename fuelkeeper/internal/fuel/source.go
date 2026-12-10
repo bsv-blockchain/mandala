@@ -47,7 +47,8 @@ type Source interface {
 	// An unknown (or ambiguous) output is an error, never "spent": a caller
 	// must not drop fuel it cannot see.
 	StillSpendable(ctx context.Context, outpoint string) (bool, error)
-	// FeePubKeyHash is the issuer-side fee key hash for requester (spec §1.2).
+	// FeePubKeyHash is the fee key hash for requester (spec §1.2), derived by
+	// the keeper's own fuel wallet: the issuer's private key is not here.
 	FeePubKeyHash(ctx context.Context, keyID string, requester *ec.PublicKey) ([]byte, error)
 	// Unlocker signs a fuel input locked by the toolbox as self→self BRC-29
 	// change, with SINGLE|ANYONECANPAY|FORKID.
@@ -72,7 +73,7 @@ var FuelSigHash = sighash.SingleForkID | sighash.AnyOneCanPay // 0xC3
 // originator is the BRC-100 originator the keeper presents to its wallet.
 const originator = "fuelkeeper"
 
-// feePubKeyHash derives the issuer-side fee key for a requester (spec §1.2).
+// feePubKeyHash derives the keeper-side fee key for a requester (spec §1.2).
 func feePubKeyHash(ctx context.Context, pw interface {
 	GetPublicKey(context.Context, sdk.GetPublicKeyArgs, string) (*sdk.GetPublicKeyResult, error)
 }, keyID string, requester *ec.PublicKey) ([]byte, error) {

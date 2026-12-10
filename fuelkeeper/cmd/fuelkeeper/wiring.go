@@ -91,7 +91,7 @@ func retryWithBackoff(ctx context.Context, window, initial, maxDelay time.Durati
 	}
 }
 
-// connectWallet builds the issuer wallet over the loopback storage server
+// connectWallet builds the keeper's fuel wallet over the loopback storage server
 // and waits (up to 2 min) until a Balance round trip succeeds, i.e. the
 // server listens and the BRC-103 handshake completes. Each attempt is capped
 // at walletAttemptTimeout. AutoKnownTxids is off
@@ -123,7 +123,7 @@ func connectWallet(ctx context.Context, cfg config.Config, priv *ec.PrivateKey, 
 		logger.Warn("storage not ready", "attempt", n, "err", err, "retry_in", sleep.String())
 	})
 	if err != nil {
-		return nil, fmt.Errorf("connect issuer wallet to %s: %w", cfg.StorageURL, err)
+		return nil, fmt.Errorf("connect fuel wallet to %s: %w", cfg.StorageURL, err)
 	}
 	return w, nil
 }

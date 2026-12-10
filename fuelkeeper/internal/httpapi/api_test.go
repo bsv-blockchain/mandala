@@ -123,20 +123,21 @@ type harness struct {
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	vars := map[string]string{
-		"ISSUER_ROOT_KEY":      "dc745c57de627a6d3a3ca549e0f9fb6b8f779108a1fe6fe290cc4df3461125d6",
-		"FK_API_KEY":           "0123456789abcdef0123456789abcdef",
-		"FK_STORAGE_CONFIG":    "x",
-		"FK_NETWORK":           "test",
-		"FUEL_ASSET_IDS":       testAsset,
-		"FK_POOL_TARGET":       "100",
-		"FK_LOW_WATER_PERCENT": "60",
+		"FK_FUEL_ROOT_KEY":       "dc745c57de627a6d3a3ca549e0f9fb6b8f779108a1fe6fe290cc4df3461125d6",
+		"FK_ISSUER_IDENTITY_KEY": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+		"FK_API_KEY":             "0123456789abcdef0123456789abcdef",
+		"FK_STORAGE_CONFIG":      "x",
+		"FK_NETWORK":             "test",
+		"FUEL_ASSET_IDS":         testAsset,
+		"FK_POOL_TARGET":         "100",
+		"FK_LOW_WATER_PERCENT":   "60",
 	}
 	cfg, err := config.Load(func(k string) string { return vars[k] })
 	require.NoError(t, err)
 
-	issuer, err := ec.PrivateKeyFromHex(cfg.IssuerRootKeyHex)
+	fuelKey, err := ec.PrivateKeyFromHex(cfg.FuelRootKeyHex)
 	require.NoError(t, err)
-	src := fuel.NewFake(issuer)
+	src := fuel.NewFake(fuelKey)
 
 	now := time.Unix(1_758_500_000, 0)
 	st, err := store.Open("sqlite", filepath.Join(t.TempDir(), "fk.sqlite"), func() time.Time { return now })

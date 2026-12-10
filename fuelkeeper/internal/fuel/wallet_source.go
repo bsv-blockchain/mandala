@@ -189,7 +189,7 @@ func (s *WalletSource) StillSpendable(ctx context.Context, outpoint string) (boo
 	return rows[0].Spendable && rows[0].SpentBy == nil, nil
 }
 
-// FeePubKeyHash derives the issuer-side fee key via the wallet (spec §1.2).
+// FeePubKeyHash derives the keeper-side fee key via the wallet (spec §1.2).
 func (s *WalletSource) FeePubKeyHash(ctx context.Context, keyID string, requester *ec.PublicKey) ([]byte, error) {
 	return feePubKeyHash(ctx, s.w, keyID, requester)
 }
