@@ -183,12 +183,27 @@ sanctioned key. Access-mode screening (§2 gate 3) is a distinct check that
 applies only to peer transfers and exempts admin actions. Do not conflate the two.
 
 The overlay reads the list from `SANCTIONS_LIST_FILE`: a JSON array of
-compressed identity keys (lowercase hex, `[]` lists nobody). Edit it in place
-by atomic rename; the overlay picks up a change on the next submit, no restart.
-It fails closed: if the file goes missing or stops parsing, every submit answers
-503 `ERR_UNAVAILABLE` (retryable) until the file is fixed, never "not
-sanctioned". `NETWORK=main` refuses to boot without the file unless
-`SANCTIONS_DISABLED=true` is set explicitly. The screen sees the identity each
+compressed identity keys (`[]` lists nobody; keys are lowercased and repeats
+collapse, but any entry that is not a valid compressed key fails the file).
+Screening runs on token and registry submits (`tm_color_*`, `tm_mandala`);
+`tm_mandala_kyc` submits are not screened, since admitting or revoking an
+identity moves no value.
+
+Replace the file by atomic rename (write a temp file in the same directory,
+then rename it over the list); the overlay picks up the change on the next
+submit, no restart. In a container, mount the directory that holds the list:
+a single-file bind mount pins the old inode and never sees the rename. In
+Kubernetes use a ConfigMap or Secret volume without `subPath`; the change
+lands after the kubelet sync delay (up to a minute or two).
+
+It fails closed: while the file is missing or malformed, every token or
+registry submit that reaches the sanctions screen answers 503
+`ERR_UNAVAILABLE` (retryable), never "not sanctioned". Refusals from earlier
+checks keep their own codes, and a replay of an already-applied transaction
+still answers 200. The overlay logs each change of the list's state once (the
+key count, or the cause), and `/health/ready` reports `mandala-sanctions-list`
+as degraded until the file is fixed. `NETWORK=main` refuses to boot without
+the file unless `SANCTIONS_DISABLED=true` is set explicitly. The screen sees the identity each
 output declares (see §2 on declared counterparties), so a listed holder can
 still be paid under a fresh identity unless KYC membership or allowlist mode is
 on.

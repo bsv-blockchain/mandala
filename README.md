@@ -38,7 +38,7 @@ as the wire-parity reference for the Go port; it is not deployed.
 - **Token client** (`lib/`): `@bsv/mandala` — send, receive, and administer
   assets with overlay-first commit and journaled recovery.
 - **Token Flows**: Register asset (genesis outpoint = assetId) → Issue →
-  Transfer (per-output `revealSpecificKeyLinkage` proves counterparties to the
+  Transfer (per-output `revealSpecificKeyLinkage` declares counterparties to the
   overlay) → Receive (MessageBox internalize) → Redeem (burn) →
   Freeze/Reissue (regulatory recovery, supply-conserving).
 
@@ -261,7 +261,7 @@ HOSTING_URL=http://localhost:8081
 MONGO_URL=mongodb://mongodb:27017/mandala
 NETWORK=test                # or main
 # Required on main (or SANCTIONS_DISABLED=true): JSON array of sanctioned identity keys
-# SANCTIONS_LIST_FILE=/etc/mandala/sanctions.json
+# SANCTIONS_LIST_FILE=/etc/mandala/sanctions/sanctions.json   # mount the directory; see overlay-go/README.md
 # Optional — makes the overlay a full network participant (broadcast + SPV):
 # ARCADE_URL=<arcade host>
 # ARCADE_API_KEY=<key>

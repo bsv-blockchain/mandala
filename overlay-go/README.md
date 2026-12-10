@@ -78,10 +78,32 @@ silent 0 or a truncated value.
 | `HOSTING_URL`, `MONGO_URL`, `NETWORK` | yes | `NETWORK` is `main` or `test`; the `MONGO_URL` path is ignored. |
 | `MANDALA_ISSUER_KEYS` | yes | JSON array of trusted issuer identity keys. |
 | `MANDALA_TOKEN_ALLOWLIST` | no | JSON array of deploy txids to host; unset follows every token, `[]` hosts none. |
-| `SANCTIONS_LIST_FILE` | on `main` | Path to a JSON array of sanctioned identity keys (same format as `MANDALA_ISSUER_KEYS`; `[]` lists nobody). Read at boot (a bad file stops it) and re-read whenever its size or mtime changes, so edits apply without a restart. Fails closed: a missing or malformed file refuses every submit with 503 `ERR_UNAVAILABLE` until it is fixed. Replace it by atomic rename. |
+| `SANCTIONS_LIST_FILE` | on `main` | Path to a JSON array of sanctioned compressed identity keys (`[]` lists nobody). See "Sanctions list" below. |
 | `SANCTIONS_DISABLED` | no | `true` runs `NETWORK=main` without a list (loud startup warning); cannot be combined with `SANCTIONS_LIST_FILE`. On `test` the list is optional and its absence is one startup warning. |
 | `PORT` | no | Listen port, default `8080`. |
 | `ARCADE_*`, `CHAINTRACKS_*`, `ADMIN_API_TOKEN`, `ADMIN_CORS_ORIGINS` | no | See `.env.example`. |
+
+### Sanctions list
+
+`SANCTIONS_LIST_FILE` is a JSON array of compressed identity keys (02/03 + 64 hex). Keys are lowercased and repeats
+collapse; any element that is not a valid compressed key fails the whole file. Every identity a token or registry
+transaction touches (output owners and input owners, issuer and overlay keys included) is screened on `tm_color_*`
+and `tm_mandala`; a hit is 409 `ERR_SANCTIONED`. `tm_mandala_kyc` submits are not screened: admitting or revoking an
+identity moves no value.
+
+- Updates: replace the file by atomic rename (write a temp file in the same directory, then rename it over the
+  list). The overlay re-reads the file when its inode, size or mtime changes, when it was read less than 2 s after
+  its mtime, and at least every 30 s, so a change applies on the next submit without a restart.
+- Fails closed: a bad file stops the boot. At runtime a missing or malformed file makes every `tm_color_*` /
+  `tm_mandala` submit that reaches the screen answer 503 `ERR_UNAVAILABLE` (retryable) until the file is fixed, never
+  "not sanctioned". Earlier refusals (shape, linkage, conservation, pause, access) keep their own codes, a replay of
+  an already-applied transaction still answers 200, and KYC submits are unaffected. Each load-state change is logged
+  once (key count, or the cause), and `/health/ready` reports `mandala-sanctions-list` as degraded while the file
+  fails (still 200, like the owner-index check: every replica reads the same file, so a 503 would drain them all).
+- Containers: mount the **directory** holding the list, not the file. A single-file Docker bind mount pins the
+  original inode, so a rename on the host is never seen. In Kubernetes use a ConfigMap or Secret volume **without
+  `subPath`** (`subPath` mounts never update); the kubelet swaps the volume's symlink atomically, and the change
+  lands after its sync delay (typically up to a minute or two), not on the next submit.
 
 ## Toolchain
 
