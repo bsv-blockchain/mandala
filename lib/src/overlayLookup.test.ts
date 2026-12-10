@@ -67,6 +67,11 @@ describe('postLookup', () => {
     const f = vi.fn(async () => ok({ type: 'output-list', outputs: [] }))
     await postLookup('s', {}, { url: 'https://other', fetch: f as any })
     expect((f.mock.calls[0] as unknown as [string])[0]).toBe('https://other/lookup')
+    // Review P2-4: the S12 https rule applies to an explicit url, before any request.
+    f.mockClear()
+    await expect(postLookup('s', {}, { url: 'http://other', fetch: f as any })).rejects.toThrow(TypeError)
+    await expect(postLookup('s', {}, { url: 'http://evil.example\\@localhost', fetch: f as any })).rejects.toThrow(TypeError)
+    expect(f).not.toHaveBeenCalled()
   })
 
   it('an entry without txid is an invalid answer even when its AtomicBEEF names a subject (C§6: txid required)', async () => {
@@ -75,11 +80,12 @@ describe('postLookup', () => {
     expect(await lookupError(postLookup('s', {}, { fetch: f as any }))).toMatchObject({ code: 'ERR_INVALID_ANSWER', transport: false })
   })
 
-  it('503 ⇒ LookupError ERR_UNAVAILABLE, retryable, transport', async () => {
+  // Review P2-5: a typed body proves the overlay answered: not transport.
+  it('a typed 503 ⇒ LookupError ERR_UNAVAILABLE, retryable, not transport', async () => {
     const f = vi.fn(async () => status(503, { status: 'error', code: 'ERR_UNAVAILABLE', retryable: true, description: 'store down' }))
     const e = await lookupError(postLookup('s', {}, { fetch: f as any }))
     expect(e.name).toBe('LookupError')
-    expect(e).toMatchObject({ code: 'ERR_UNAVAILABLE', retryable: true, transport: true })
+    expect(e).toMatchObject({ code: 'ERR_UNAVAILABLE', retryable: true, transport: false })
     expect(e.message).toMatch(/\(ERR_UNAVAILABLE, retryable\)/)
   })
 
