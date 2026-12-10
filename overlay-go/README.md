@@ -61,7 +61,7 @@ silent 0 or a truncated value.
 | `GET /admin/authorities/beef/:txid?vout=` | public | Served only from a `tm_color_<assetId>` copy. |
 | `GET /admin/registry/beef/:txid?vout=` | public | KYC registry outputs. |
 | `GET /admin/registry`, `/admin/activity?tokenId&limit&before`, `/admin/admission/:txid?payloadHash=` | `ADMIN_API_TOKEN` | Narrowed CORS. |
-| `POST /arc-ingest` | Arcade callback token | Mounted only with Arcade and a non-empty token. Evicts only on a final rejection (`REJECTED`, `INVALID`, `MALFORMED`) that `GET $ARCADE_URL/tx/{txid}` confirms (no `blockHash`, no `merklePath`), and takes the transaction's admitted descendants with it; any other Arcade answer keeps the transaction (200), a failed query answers 503. |
+| `POST /arc-ingest` | Arcade callback token | Mounted only with Arcade and a non-empty token. Never evicts directly: `REJECTED`/`INVALID`/`MALFORMED` is queued (200) and `DOUBLE_SPEND_ATTEMPTED`/`MINED_IN_STALE_BLOCK`/`*ORPHAN*` queued for a re-check (202, no proof ingestion); a failed queue write answers 503. The eviction worker evicts only after two `REJECTED` reads of `GET $ARCADE_URL/tx/{txid}` at least `EVICTION_SETTLE_DELAY` apart, with the admitted descendants, and never a closure holding a stored merkle proof or a descendant Arcade sees on the network (see runbook, "Go eviction"). A `MINED` report for an evicted txid logs an `ALERT`; nothing un-evicts automatically. |
 | `GET /health`, `/health/live`, `/health/ready` | public | Readiness includes the `mandala-owner-index` check. |
 
 | Variable | Required | Meaning |
