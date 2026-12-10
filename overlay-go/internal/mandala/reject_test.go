@@ -80,6 +80,40 @@ func TestRejectCatalogue(t *testing.T) {
 	}
 }
 
+// S11: the refusals that read live state (which inputs are admitted, the asset state, the supply) are marked Live at
+// the point they are raised, so the host answers them without recording them as the payload's verdict.
+func TestLiveRefusalsAreMarked(t *testing.T) {
+	id := strings.Repeat("ab", 32) + "_0"
+	live := map[string]*RejectError{
+		"holderConservation":    rHolderConservation(id, big.NewInt(0), big.NewInt(1)),
+		"deltaRule":             rDeltaRule(id, "issue", "> 0", big.NewInt(0)),
+		"authorityWithoutInput": rAuthorityWithoutInput(0, id),
+		"aggregateRange":        rAggregateRange(id),
+	}
+	for name, e := range live {
+		if !e.Live {
+			t.Errorf("%s is not marked Live", name)
+		}
+	}
+	final := map[string]*RejectError{
+		"continuity":     rContinuity(id),
+		"deploySig":      rDeploySig(),
+		"twoCommitments": rTwoCommitments(id),
+		"envelope":       rEnvelope("must be an object"),
+		"noLinkage":      rNoLinkage(0),
+		"reissue":        rReissue(id, "must not spend value inputs"),
+	}
+	for name, e := range final {
+		if e.Live {
+			t.Errorf("%s is marked Live", name)
+		}
+	}
+	var re *RejectError
+	if !errors.As(WithTopic(rAggregateRange(id), "tm_a"), &re) || !re.Live {
+		t.Fatal("WithTopic dropped Live")
+	}
+}
+
 func TestRejectErrorUnwrapsItsCause(t *testing.T) {
 	e := rStoreUnavailable("the asset state", io.ErrUnexpectedEOF)
 	if !errors.Is(e, io.ErrUnexpectedEOF) || e.Unwrap() != io.ErrUnexpectedEOF {

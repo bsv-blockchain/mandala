@@ -298,12 +298,13 @@ func authRequireReissue(ctx context.Context, l *brc162.TokenLedger, a *Committed
 			break
 		}
 	}
+	// both Live: the freeze may be admitted later, and Δ counts only the admitted inputs
 	if frozen == nil {
-		return rReissue(l.TokenID, "target is not frozen")
+		return asLive(rReissue(l.TokenID, "target is not frozen"))
 	}
 	delta := authDelta(l)
 	if frozen.Amount.Big().Cmp(delta) != 0 { // exact: the frozen row's amount is any uint64
-		return rReissue(l.TokenID, "amount does not match the frozen row")
+		return asLive(rReissue(l.TokenID, "amount does not match the frozen row"))
 	}
 	if len(l.ValueInIndices) > 0 {
 		return rReissue(l.TokenID, "must not spend value inputs")

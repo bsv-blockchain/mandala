@@ -41,7 +41,10 @@ refused (`ERR_SHAPE`); deploys need a trusted issuer and a valid deploySig, plus
 freeze/pause/access and the admin chain as before. A deploy's `req` must be exactly the one-member map
 {Mandala issuer-v1 profile with `identityKey` K} (design §9 B7: no attested companion), where K is this overlay's
 identity key; another key, an extra member (the attested profile included), or any `ext` is a final `ERR_SHAPE`
-refusal, persisted and replayed by payload hash. A non-deploy output carrying `req`
+refusal, persisted and replayed by payload hash. A refusal that reads live state (conservation and the delta
+rules, an authority output without an admitted authority input, the aggregate storage range, a reissue whose target is
+not frozen or whose amount does not match) is answered but never persisted: a child
+submitted before its parent is admitted is refused, and the same bytes are admitted once the parent is. A non-deploy output carrying `req`
 or `ext` is refused. A deploy payload is at most 65536 bytes and an admin details or authority payload at most 4096
 bytes, each nested at most 64 deep (the codec itself is strict DAG-CBOR with templates-parity depth 1024).
 
