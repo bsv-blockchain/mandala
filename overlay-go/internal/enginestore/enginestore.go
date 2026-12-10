@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"log"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
@@ -679,13 +680,7 @@ func (s *Store) RawTxHexByTxid(ctx context.Context, txid string) (string, bool, 
 	var doc struct {
 		Beef []byte `bson:"beef"`
 	}
-	err = s.outputs.FindOne(ctx,
-		bson.D{
-			{Key: "txid", Value: txid},
-			{Key: "beef", Value: bson.D{{Key: "$exists", Value: true}}},
-		},
-		options.FindOne().SetProjection(bson.D{{Key: "beef", Value: 1}}),
-	).Decode(&doc)
+	err = s.outputs.FindOne(ctx, rawTxFilter(txid), options.FindOne().SetProjection(bson.D{{Key: "beef", Value: 1}})).Decode(&doc)
 	if err == mongo.ErrNoDocuments {
 		return "", false, nil
 	}
@@ -703,52 +698,54 @@ func (s *Store) RawTxHexByTxid(ctx context.Context, txid string) (string, bool, 
 	return tx.Hex(), true, nil
 }
 
-// RawTxHexesByTxid is RawTxHexByTxid for many txids in one aggregate: the txid index selects their output
-// documents that carry a BEEF and one BEEF per txid comes back, so a txid with many outputs ships one BEEF, not one
-// per output. Txids with no such document, or whose BEEF lacks them, are absent. A malformed txid or an unparseable
-// BEEF is an error.
-func (s *Store) RawTxHexesByTxid(ctx context.Context, txids []string) (map[string]string, error) {
-	out := make(map[string]string, len(txids))
-	if len(txids) == 0 {
-		return out, nil
-	}
-	hashes := make(map[string]*chainhash.Hash, len(txids))
-	for _, txid := range txids {
-		h, err := chainhash.NewHashFromHex(txid)
-		if err != nil {
-			return nil, fmt.Errorf("enginestore: bad txid %q: %w", txid, err)
-		}
-		hashes[txid] = h
-	}
-	cur, err := s.outputs.Aggregate(ctx, rawTxPipeline(txids))
-	if err != nil {
-		return nil, err
-	}
-	defer cur.Close(ctx)
-	for cur.Next(ctx) {
-		var doc struct {
-			Txid string `bson:"_id"`
-			Beef []byte `bson:"beef"`
-		}
-		if err := cur.Decode(&doc); err != nil {
-			return nil, err
-		}
-		beef, err := transaction.NewBeefFromBytes(doc.Beef)
-		if err != nil {
-			return nil, fmt.Errorf("enginestore: stored BEEF for %s unparseable: %w", doc.Txid, err)
-		}
-		if tx := beef.FindTransactionByHash(hashes[doc.Txid]); tx != nil {
-			out[doc.Txid] = tx.Hex()
-		}
-	}
-	return out, cur.Err()
+// rawTxFilter selects the output documents of txid that carry a BEEF (the txid index serves it).
+func rawTxFilter(txid string) bson.D {
+	return bson.D{{Key: "txid", Value: txid}, {Key: "beef", Value: bson.D{{Key: "$exists", Value: true}}}}
 }
 
-func rawTxPipeline(txids []string) mongo.Pipeline {
-	return mongo.Pipeline{
-		{{Key: "$match", Value: bson.D{{Key: "txid", Value: bson.D{{Key: "$in", Value: txids}}}, {Key: "beef", Value: bson.D{{Key: "$exists", Value: true}}}}}},
-		{{Key: "$group", Value: bson.D{{Key: "_id", Value: "$txid"}, {Key: "beef", Value: bson.D{{Key: "$first", Value: "$beef"}}}}}},
+// rawTxReaders bounds the concurrent reads of one RawTxHexesByTxid call.
+const rawTxReaders = 8
+
+// RawTxHexesByTxid is RawTxHexByTxid for many txids: one single-document read per txid (at most rawTxReaders at a
+// time), so a txid with many outputs ships one BEEF, not one per output. Txids with no such document, or whose BEEF
+// lacks them, are absent. A malformed txid or an unparseable BEEF is an error.
+func (s *Store) RawTxHexesByTxid(ctx context.Context, txids []string) (map[string]string, error) {
+	out := make(map[string]string, len(txids))
+	for _, txid := range txids {
+		if _, err := chainhash.NewHashFromHex(txid); err != nil {
+			return nil, fmt.Errorf("enginestore: bad txid %q: %w", txid, err)
+		}
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		mu       sync.Mutex
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	slots := make(chan struct{}, rawTxReaders)
+	for _, txid := range txids {
+		slots <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer func() { <-slots; wg.Done() }()
+			hex, ok, err := s.RawTxHexByTxid(ctx, txid)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err != nil && firstErr == nil:
+				firstErr = err
+				cancel()
+			case err == nil && ok:
+				out[txid] = hex
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return out, nil
 }
 
 // OutputBeefBytes returns the BEEF bytes stored for one (topic, txid, vout) —

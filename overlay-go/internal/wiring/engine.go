@@ -328,7 +328,7 @@ func tokenTopicFactory(deps mandala.TokenTopicDeps, v *mandala.Verifier, store *
 	}
 }
 
-// findRawTxs is enginestore.Store.RawTxHexesByTxid: one read for the whole batch; missing txids are absent.
+// findRawTxs is enginestore.Store.RawTxHexesByTxid: one single-document read per txid; missing txids are absent.
 func findRawTxs(es *enginestore.Store) func(context.Context, []string) (map[string]string, error) {
 	return func(ctx context.Context, txids []string) (map[string]string, error) {
 		out, err := es.RawTxHexesByTxid(ctx, txids)
