@@ -39,6 +39,9 @@ type Source interface {
 	// sorted OutputID desc. Rows under minSats are dropped before the sort
 	// and the truncation, so they never crowd usable fuel out of a listing.
 	ListProven(ctx context.Context, basket string, max int, minSats uint64) ([]Row, error)
+	// CountProven is how many rows ListProven could return with no max,
+	// counted without building any BEEF (for health and pool alerts).
+	CountProven(ctx context.Context, basket string, minSats uint64) (int, error)
 	// Detach removes the output from every basket (RelinquishOutput with
 	// basket "") so the toolbox never selects it as change. It stays
 	// spendable; Detach is idempotent.

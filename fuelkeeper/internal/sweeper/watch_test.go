@@ -110,3 +110,20 @@ func TestRule2_UncommittedRowIsNotWatched(t *testing.T) {
 	e.tick(t)
 	require.Equal(t, 1, e.chk.calls[fr.Outpoint])
 }
+
+// With WithRequestPrune the tick deletes nonce rows past the keep window, so
+// fuel_requests does not grow without bound.
+func TestPrune_OldNoncesAreDeleted(t *testing.T) {
+	e := newEnv(t)
+	e.sw = New(e.st, e.src, e.chk, e.ov, e.c.now, e.logger(), WithPoolWatch(poolBasket, 0, 60, 1000), WithRequestPrune(10*time.Minute))
+	q := store.Quotas{MaxOutstanding: 9, DailyPairs: 9, PairsPerMinute: 9, InFlightTTL: 60}
+	v, err := e.st.BeginRequest(e.ctx, "n-old", requester(t), e.c.now().Unix(), 1, q)
+	require.NoError(t, err)
+	require.Equal(t, store.VerdictOK, v)
+
+	e.c.add(10*time.Minute + time.Second)
+	e.tick(t)
+	v, err = e.st.BeginRequest(e.ctx, "n-old", requester(t), e.c.now().Unix(), 1, q)
+	require.NoError(t, err)
+	require.Equal(t, store.VerdictOK, v, "the pruned nonce row is gone")
+}

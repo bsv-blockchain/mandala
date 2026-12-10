@@ -1,6 +1,7 @@
 // Package sweeper is the fuelKeeper housekeeping loop (spec §4.7). Every
 // tick runs rules 0-4 in order against the reservation store, then the §4.8
-// pool watch:
+// pool watch, then (WithRequestPrune) deletes request nonces past the replay
+// window:
 //
 //	0  reserving past expires_at → re-run detach+verify: spendable →
 //	   released(needs_recheck=0); definitively not spendable → dropped; any
@@ -81,9 +82,6 @@ const (
 	// row rule 2 has not come back to (only reachable with a recheck queue
 	// longer than one batch). Forgetting a reading only delays a verdict.
 	spentMemoryTTL = 24 * time.Hour
-	// poolWatchLimit is the pool listing size the §4.8 watch counts.
-	poolWatchLimit = 10000
-
 	// recheckBatch bounds rule 2's chain lookups per tick (WhatsOnChain is
 	// rate limited; the rest wait for the next tick).
 	recheckBatch = 100
@@ -141,6 +139,10 @@ type Sweeper struct {
 	basket                                    string
 	poolTarget, lowWaterPercent, denomination uint64
 
+	// requestKeep is how long fuel_requests rows are kept (WithRequestPrune);
+	// 0 never prunes.
+	requestKeep time.Duration
+
 	mu sync.Mutex // serializes Tick and guards the in-process memory below
 	// firstUnspent is rule 4's first 404+unspent observation per txid. It is
 	// in-process only: a restart forgets it, which only delays a release by
@@ -173,6 +175,13 @@ func WithPoolWatch(basket string, poolTarget, lowWaterPercent, denomination uint
 	return func(s *Sweeper) {
 		s.basket, s.poolTarget, s.lowWaterPercent, s.denomination = basket, poolTarget, lowWaterPercent, denomination
 	}
+}
+
+// WithRequestPrune makes every tick delete fuel_requests rows older than
+// keep (store.PruneRequests). keep must cover the request verifier's ts
+// window and the drafter's in-flight TTL.
+func WithRequestPrune(keep time.Duration) Option {
+	return func(s *Sweeper) { s.requestKeep = keep }
 }
 
 // New returns a Sweeper. A nil checker means chain.Disabled (rule 2 then
@@ -251,7 +260,7 @@ func (s *Sweeper) Tick(ctx context.Context) error {
 		fn   func(context.Context) error
 	}{
 		{"rule0", s.rule0}, {"rule1", s.rule1}, {"rule2", s.rule2}, {"rule3", s.rule3}, {"rule4", s.rule4},
-		{"poolwatch", s.poolWatch},
+		{"poolwatch", s.poolWatch}, {"prune", s.pruneRequests},
 	}
 	var errs []error
 	for _, r := range rules {
@@ -707,10 +716,10 @@ func (s *Sweeper) poolWatch(ctx context.Context) error {
 	var errs []error
 
 	available, rows := -1, -1
-	if pool, err := s.src.ListProven(ctx, s.basket, poolWatchLimit, 0); err != nil {
-		errs = append(errs, fmt.Errorf("list pool: %w", err))
+	if n, err := s.src.CountProven(ctx, s.basket, 0); err != nil {
+		errs = append(errs, fmt.Errorf("count pool: %w", err))
 	} else {
-		available = len(pool)
+		available = n
 		if low := s.poolTarget * s.lowWaterPercent / 100; uint64(available) < low {
 			log.Error("sweeper: proven fuel is below the low-water mark", "alert", AlertLowWater,
 				"available", available, "lowWater", low, "poolTarget", s.poolTarget)
@@ -747,6 +756,21 @@ func (s *Sweeper) poolWatch(ctx context.Context) error {
 		s.lastWatch = &poolSnapshot{available: available, rows: rows}
 	}
 	return errors.Join(errs...)
+}
+
+// pruneRequests deletes nonce rows past the keep window (WithRequestPrune).
+func (s *Sweeper) pruneRequests(ctx context.Context) error {
+	if s.requestKeep <= 0 {
+		return nil
+	}
+	n, err := s.st.PruneRequests(ctx, s.requestKeep)
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		s.logger.Debug("sweeper: pruned request nonces past the replay window", "rows", n)
+	}
+	return nil
 }
 
 // balanceFloor is 20·d·target, saturating instead of wrapping.

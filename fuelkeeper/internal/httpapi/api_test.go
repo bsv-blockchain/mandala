@@ -606,6 +606,30 @@ func TestHealth_CachesListingAndCountsFor10s(t *testing.T) {
 	require.Equal(t, float64(1), m["pool"].(map[string]any)["reserved"])
 }
 
+// /health counts the pool without building fuel BEEF (CountProven, not
+// ListProven), and reuses the wallet balance for 10 s like the listing.
+func TestHealth_CountsPoolAndCachesBalance(t *testing.T) {
+	h := newHarness(t)
+	h.src.AddFuel(t, h.cfg.Denomination)
+	h.src.Balance = 500
+	rec := h.do("GET", "/health", nil, "")
+	m := decodeMap(t, rec)
+	require.Equal(t, float64(500), m["issuerBsvSats"])
+	require.Equal(t, 1, h.src.CountProvenCalls(), "the pool is counted, not listed")
+	require.Equal(t, 1, h.src.BalanceCalls())
+
+	h.src.Balance = 600
+	h.clock.add(healthCacheTTL - time.Second)
+	m = decodeMap(t, h.do("GET", "/health", nil, ""))
+	require.Equal(t, 1, h.src.BalanceCalls(), "the second call within 10 s hits the cache")
+	require.Equal(t, float64(500), m["issuerBsvSats"])
+
+	h.clock.add(time.Second)
+	m = decodeMap(t, h.do("GET", "/health", nil, ""))
+	require.Equal(t, 2, h.src.BalanceCalls(), "refreshed after 10 s")
+	require.Equal(t, float64(600), m["issuerBsvSats"])
+}
+
 // A failed listing is not cached: the next probe retries at once.
 func TestHealth_FailedListingIsNotCached(t *testing.T) {
 	h := newHarness(t)

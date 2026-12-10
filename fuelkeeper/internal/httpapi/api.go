@@ -47,12 +47,9 @@ const maxBodyBytes = 1 << 20
 // requestTimeout bounds every request end to end.
 const requestTimeout = 15 * time.Second
 
-// healthCacheTTL is how long /health reuses a pool listing and the store
-// counts: a probe every second costs one wallet listing per 10 s.
+// healthCacheTTL is how long /health reuses the pool count, the store counts
+// and the wallet balance: a probe every second costs one of each per 10 s.
 const healthCacheTTL = 10 * time.Second
-
-// healthListLimit is the pool listing size /health counts.
-const healthListLimit = 10000
 
 // alertSettleInvalid is logged (attribute alert=settle_invalid) when /settle
 // is refused as permanently invalid.
@@ -107,12 +104,15 @@ type server struct {
 	log  *slog.Logger
 	now  func() time.Time
 
-	// /health cache: the pool listing and the store counts, each reused for
-	// healthCacheTTL after a successful read (a failed read is not cached,
-	// so the next probe retries). The lock is never held across I/O.
+	// /health cache: the pool count, the store counts and the balance, each
+	// reused for healthCacheTTL after a successful read (a failed read is
+	// not cached, so the next probe retries). The lock is never held across
+	// I/O.
 	healthMu    sync.Mutex
 	listAt      time.Time
 	available   int
+	balanceAt   time.Time
+	balance     uint64
 	countsAt    time.Time
 	counts      map[store.Status]int
 	recheck     int
@@ -487,8 +487,9 @@ type healthResp struct {
 // handleHealth never fails the request over a wallet or listing error: it
 // degrades to null/zero fields and reports the failure in errors, so a
 // flaky wallet call cannot take the health probe itself down. The pool
-// listing and the store counts come from a healthCacheTTL cache (see
-// poolAvailable, storeCounts); the balance is read on every call.
+// count, the store counts and the balance come from a healthCacheTTL cache
+// (see poolAvailable, storeCounts, walletBalance). issuerBsvSats keeps its
+// wire name but is the keeper's own (fuel) wallet balance.
 func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var errs []string
@@ -507,7 +508,7 @@ func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var issuerBsvSats *uint64
-	if bal, err := s.deps.Source.BalanceSats(ctx); err != nil {
+	if bal, err := s.walletBalance(ctx); err != nil {
 		s.log.Error("httpapi: health balance", "err", err)
 		errs = append(errs, "issuer balance: "+err.Error())
 	} else {
@@ -541,7 +542,8 @@ func (s *server) fresh(at time.Time) bool {
 }
 
 // poolAvailable is the proven pool size (every proven row, any value),
-// cached for healthCacheTTL after a successful listing.
+// counted without building BEEF (Source.CountProven) and cached for
+// healthCacheTTL after a successful count.
 func (s *server) poolAvailable(ctx context.Context) (int, error) {
 	s.healthMu.Lock()
 	if s.fresh(s.listAt) {
@@ -550,14 +552,34 @@ func (s *server) poolAvailable(ctx context.Context) (int, error) {
 		return n, nil
 	}
 	s.healthMu.Unlock()
-	rows, err := s.deps.Source.ListProven(ctx, s.deps.Cfg.PoolBasket, healthListLimit, 0)
+	n, err := s.deps.Source.CountProven(ctx, s.deps.Cfg.PoolBasket, 0)
 	if err != nil {
 		return 0, err
 	}
 	s.healthMu.Lock()
-	s.available, s.listAt = len(rows), s.now()
+	s.available, s.listAt = n, s.now()
 	s.healthMu.Unlock()
-	return len(rows), nil
+	return n, nil
+}
+
+// walletBalance is Source.BalanceSats (the keeper wallet's spendable total),
+// cached for healthCacheTTL after a success.
+func (s *server) walletBalance(ctx context.Context) (uint64, error) {
+	s.healthMu.Lock()
+	if s.fresh(s.balanceAt) {
+		b := s.balance
+		s.healthMu.Unlock()
+		return b, nil
+	}
+	s.healthMu.Unlock()
+	b, err := s.deps.Source.BalanceSats(ctx)
+	if err != nil {
+		return 0, err
+	}
+	s.healthMu.Lock()
+	s.balance, s.balanceAt = b, s.now()
+	s.healthMu.Unlock()
+	return b, nil
 }
 
 // storeCounts is Store.Counts, cached for healthCacheTTL after a success.

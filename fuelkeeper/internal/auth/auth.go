@@ -31,6 +31,11 @@ func ReleaseMessage(requestID, requester string, ts int64) []byte {
 	return []byte("mandala-fuel-release:" + requestID + ":" + requester + ":" + strconv.FormatInt(ts, 10))
 }
 
+// Window is how far a request's ts may be from the verifier's clock, either
+// way. A nonce whose ts is older than this can never verify again, which is
+// what lets the keeper prune its nonce rows.
+const Window = 300 * time.Second
+
 type Verifier struct {
 	pw     *sdk.ProtoWallet
 	now    func() time.Time
@@ -42,7 +47,7 @@ func NewVerifier(now func() time.Time) (*Verifier, error) {
 	if err != nil {
 		return nil, fmt.Errorf("auth: anyone wallet: %w", err)
 	}
-	return &Verifier{pw: pw, now: now, window: 300 * time.Second}, nil
+	return &Verifier{pw: pw, now: now, window: Window}, nil
 }
 
 // ParseRequester enforces the parse boundary: 66 hex chars decoding to a valid compressed point.

@@ -94,9 +94,9 @@ func retryWithBackoff(ctx context.Context, window, initial, maxDelay time.Durati
 // connectWallet builds the keeper's fuel wallet over the loopback storage server
 // and waits (up to 2 min) until a Balance round trip succeeds, i.e. the
 // server listens and the BRC-103 handshake completes. Each attempt is capped
-// at walletAttemptTimeout. AutoKnownTxids is off
-// so basket listings carry full BEEF (fuel.ListProven needs each fuel tx's
-// own BUMP; a txid-only entry makes the row unusable).
+// at walletAttemptTimeout. AutoKnownTxids is off so wallet listings carry
+// full BEEF (fuel.ListProven builds its BEEF from storage and does not
+// depend on it).
 func connectWallet(ctx context.Context, cfg config.Config, priv *ec.PrivateKey, logger *slog.Logger) (*wallet.Wallet, error) {
 	var w *wallet.Wallet
 	err := retryWithBackoff(ctx, 2*time.Minute, 500*time.Millisecond, 10*time.Second, func() error {

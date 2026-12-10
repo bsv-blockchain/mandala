@@ -492,6 +492,20 @@ func unclaimedInFlight(filter string) string {
      FROM fuel_requests q WHERE ` + filter + `q.pairs>0 AND q.created_at>? AND q.nonce<>?) u)`
 }
 
+// PruneRequests deletes fuel_requests rows whose request ts and admission
+// time are both more than keep ago, and returns how many went. The caller
+// picks keep at least the verifier's ts window (an older nonce is refused on
+// its ts, so its row no longer guards a replay) and at least the in-flight
+// TTL (an older row no longer counts for the quotas). A ts in the future
+// keeps its row.
+func (s *Store) PruneRequests(ctx context.Context, keep time.Duration) (int64, error) {
+	if keep <= 0 {
+		return 0, errors.New("store: PruneRequests needs keep > 0")
+	}
+	cutoff := s.unix() - int64(keep/time.Second)
+	return s.exec(ctx, `DELETE FROM fuel_requests WHERE ts<? AND created_at<?`, cutoff, cutoff)
+}
+
 // EndRequest takes an admitted request out of flight (BeginRequest): its
 // unclaimed pairs stop counting, and it is no longer outstanding unless it
 // has reserved rows. The drafter calls it on every path that did not commit.

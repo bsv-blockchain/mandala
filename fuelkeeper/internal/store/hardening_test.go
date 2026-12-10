@@ -184,3 +184,32 @@ func TestRecheckWatch(t *testing.T) {
 		})
 	}
 }
+
+// PruneRequests deletes nonce rows whose ts and admission are both older
+// than keep: such a nonce can no longer be replayed (its ts is outside the
+// verifier window) and no longer counts for the quotas.
+func TestPruneRequests(t *testing.T) {
+	for _, e := range openAll(t) {
+		t.Run(e.name, func(t *testing.T) {
+			ctx := context.Background()
+			s := e.s
+			q := Quotas{MaxOutstanding: 10, DailyPairs: 10, PairsPerMinute: 10, InFlightTTL: 60}
+			t0 := e.c.t
+			v, _ := s.BeginRequest(ctx, "old", "02aa", t0.Unix(), 1, q)
+			require.Equal(t, VerdictOK, v)
+			e.c.t = t0.Add(400e9)
+			v, _ = s.BeginRequest(ctx, "new", "02aa", e.c.t.Unix(), 1, q)
+			require.Equal(t, VerdictOK, v)
+			v, _ = s.BeginRequest(ctx, "future", "02aa", e.c.t.Unix()+300, 1, q)
+			require.Equal(t, VerdictOK, v)
+
+			n, err := s.PruneRequests(ctx, 300*time.Second)
+			require.NoError(t, err)
+			require.EqualValues(t, 1, n, "only the nonce older than the window on both clocks")
+			v, _ = s.BeginRequest(ctx, "new", "02aa", e.c.t.Unix(), 1, q)
+			require.Equal(t, VerdictNonceUsed, v, "a nonce inside the window is kept")
+			v, _ = s.BeginRequest(ctx, "future", "02aa", e.c.t.Unix(), 1, q)
+			require.Equal(t, VerdictNonceUsed, v, "a future-dated nonce is kept")
+		})
+	}
+}
