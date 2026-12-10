@@ -251,6 +251,7 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 			return mandala.SweepOwnerIndex(ctx, mandala.SweepDeps{Store: store, Engine: es, Spends: spends, Applied: es, TokenIDs: tokens.Registered()})
 		},
 		RebuildBalances: store.RebuildBalances,
+		RebuildSupply:   store.RebuildSupply,
 	})
 	app := &App{
 		Engine:                    eng,

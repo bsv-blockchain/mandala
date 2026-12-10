@@ -23,7 +23,9 @@ import (
 // serializing on one hot document.
 //
 // The counter and its row are two writes, like the balances: the insert or delete that wins is the one that adjusts,
-// so concurrency never counts a row twice, but a crash between the two leaves drift. RebuildSupply heals it.
+// so concurrency never counts a row twice, but a crash or fault between the two leaves drift. RebuildSupply heals it:
+// boot runs it once for a store that predates the counter (EnsureSupplyCounters), and every owner-index maintenance
+// run (wiring.OwnerIndexMaintenance, beside RebuildBalances in the gate's exclusive section) runs it again.
 const SupplyCollection = "mandalaSupply"
 
 const (
@@ -213,7 +215,9 @@ func sumByToken(ctx context.Context, cur *mongo.Cursor, field string, sums map[s
 
 // EnsureSupplyCounters builds the counters from the rows once: when mandalaCounters has no built marker (a store
 // written before the counter) it runs RebuildSupply and then sets the marker. built reports whether it rebuilt. Boot
-// calls it before the listener, so no row writer runs beside the rebuild.
+// calls it before the listener and without the maintenance gate, so no row writer of this process runs beside the
+// rebuild. That holds only with one overlay process per database: a second process submitting against the same
+// database while this one boots could move a counter the rebuild then overwrites (the next maintenance run heals it).
 func (s *Store) EnsureSupplyCounters(ctx context.Context) (bool, error) {
 	n, err := s.counters.CountDocuments(ctx, bson.D{{Key: "_id", Value: supplyBuiltID}})
 	if err != nil || n > 0 {

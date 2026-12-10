@@ -55,7 +55,9 @@ silent 0 or a truncated value.
 Derived state. The storage-range check reads a per-token supply counter (`mandalaSupply`, 16 shards per token, kept
 by every value-row insert and delete) minus the rows of the token's reissued outpoints, never every holder's row.
 Boot builds the counter from the rows once for a store that predates it, before the listener
-(`Store.EnsureSupplyCounters`); `Store.RebuildSupply` recomputes it and must run under the exclusive maintenance gate.
+(`Store.EnsureSupplyCounters`; this assumes one overlay process per database), and every owner-index maintenance run
+recomputes it beside the balances under the exclusive maintenance gate (`Store.RebuildSupply`), healing drift left by a
+crash between a row write and its counter write.
 The asset state's four lists (blocked, allowed, frozen, evicted) are stored one entry per document in
 `mandalaAssetStateEntries`, not as arrays in `mandalaAssetStates`, so no list is bounded by the 16 MB document limit and
 a submit reads only the entries it tests; `NewStore` moves the arrays of an older store into entries once.
