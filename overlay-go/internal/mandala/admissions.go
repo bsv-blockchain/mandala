@@ -386,6 +386,17 @@ func (s *Store) RecordAdmission(ctx context.Context, rec AdmissionRecord) error 
 }
 
 func (s *Store) recordProvisional(ctx context.Context, rec AdmissionRecord) error {
+	// A fresh txid, the common case, is one insert; any record already there (E11000 on the unique txid) takes
+	// the read-then-write path below.
+	fresh := bson.D{{Key: "txid", Value: rec.Txid}, {Key: "topics", Value: admUniqueTopics(rec.Topics)}, {Key: "pending", Value: true}}
+	if merged := MergeRestoreSnapshot(nil, rec.Restore); merged != nil {
+		fresh = append(fresh, bson.E{Key: "restore", Value: merged})
+	}
+	fresh = append(fresh, bson.E{Key: "at", Value: rec.At})
+	_, err := s.admissions.InsertOne(ctx, fresh)
+	if !mongo.IsDuplicateKeyError(err) {
+		return err
+	}
 	for attempt := 0; attempt < 3; attempt++ {
 		prior, err := s.GetAdmission(ctx, rec.Txid)
 		if err != nil {
@@ -424,7 +435,19 @@ func (s *Store) recordProvisional(ctx context.Context, rec AdmissionRecord) erro
 		}
 		// An admission or eviction landed after the read: re-read and take the other shape.
 	}
-	return nil
+	// The record must be durable before the engine runs: never report a write that did not land.
+	return fmt.Errorf("admission record of %s: provisional write lost every race", rec.Txid)
+}
+
+// admUniqueTopics is topics deduplicated, first positions kept: what $addToSet $each stores on a new record.
+func admUniqueTopics(topics []string) []string {
+	out := make([]string, 0, len(topics))
+	for _, t := range topics {
+		if !slices.Contains(out, t) {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 func (s *Store) recordFinal(ctx context.Context, rec AdmissionRecord) error {
