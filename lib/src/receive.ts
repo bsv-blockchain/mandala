@@ -41,6 +41,11 @@
  *   retried up to UNREADABLE_BUDGET passes, then skipped and reported with
  *   `exhausted: true` until the host calls `dismissHandover` (deferred-lib
  *   item 4: a hostile sender cannot make every pass re-prompt forever).
+ * - A wallet refusal of the receipt's parameters (`WERR_INVALID_PARAMETER`)
+ *   is reported `exhausted` (ERR_WALLET_REFUSED) at once; any other
+ *   wallet/host error is retried up to WALLET_ERROR_BUDGET passes, then
+ *   reported `exhausted`. Neither is acknowledged automatically: the message
+ *   keeps the receipt's derivation data until `dismissHandover`.
  */
 import { PublicKey, Transaction, Utils, WalletInterface } from '@bsv/sdk'
 import { MESSAGEBOX, OVERLAY_IDENTITY_KEY, OVERLAY_IDENTITY_KEY_UNSET } from './constants.js'
@@ -83,6 +88,15 @@ export const ERR_BODY_UNREADABLE = 'ERR_BODY_UNREADABLE'
 export const ERR_NOT_COVERED = 'ERR_NOT_COVERED'
 /** Passes an unreadable message is retried before it is skipped (until `dismissHandover`). */
 export const UNREADABLE_BUDGET = 10
+/**
+ * The wallet refused the receipt's parameters (`WERR_INVALID_PARAMETER`, e.g.
+ * the output is already in another basket): retrying cannot help, so the
+ * message is reported `exhausted` at once and kept, unacknowledged, until the
+ * host calls `dismissHandover`.
+ */
+export const ERR_WALLET_REFUSED = 'ERR_WALLET_REFUSED'
+/** Passes a message failing with any other wallet/host error is retried before it is skipped (until `dismissHandover`). */
+export const WALLET_ERROR_BUDGET = 10
 
 const MANDALA_ASSET_ID = /^[0-9a-f]{64}_0$/
 const COMPRESSED_KEY = /^0[23][0-9a-f]{64}$/
@@ -100,6 +114,7 @@ const OPTIONAL_KEYS = new Set(['admission', 'note'])
 const ATTESTATION_KEYS = ['txid', 'outputs', 'signer', 'signature']
 const DEFAULT_DESCRIPTION = 'Receive Mandala tokens'
 const UNREADABLE_PREFIX = 'mandala.inbox.unreadable.'
+const WALLET_ERROR_PREFIX = 'mandala.inbox.walletError.'
 
 function invalid (message: string, code?: string): never {
   throw new InvalidTransferError(`@bsv/mandala: invalid hand-over: ${message}`, code)
@@ -467,13 +482,41 @@ async function bumpUnreadable (messageId: string, attempts: number): Promise<voi
   } catch { /* the budget is best effort; a failed write only means another retry */ }
 }
 
+/** A wallet refusal of the internalize parameters (BRC-100 `WERR_INVALID_PARAMETER`); names may only survive as a message marker. */
+function isWalletParameterRefusal (e: unknown): boolean {
+  const err = e as { name?: unknown, message?: unknown } | null | undefined
+  const message = typeof err?.message === 'string' ? err.message : ''
+  return err?.name === 'WERR_INVALID_PARAMETER' || message.includes('[WERR_INVALID_PARAMETER]') || message.startsWith('WERR_INVALID_PARAMETER')
+}
+
+async function walletErrors (messageId: string): Promise<{ attempts: number, code?: string }> {
+  try {
+    const raw = await getStorage().getItem(WALLET_ERROR_PREFIX + messageId)
+    if (raw == null) return { attempts: 0 }
+    const r = JSON.parse(raw) as { attempts?: unknown, code?: unknown }
+    const n = Number(r?.attempts)
+    return { attempts: Number.isInteger(n) && n >= 0 ? n : 0, ...(typeof r?.code === 'string' ? { code: r.code } : {}) }
+  } catch {
+    return { attempts: 0 }
+  }
+}
+
+async function setWalletErrors (messageId: string, attempts: number, code?: string): Promise<void> {
+  try {
+    await getStorage().setItem(WALLET_ERROR_PREFIX + messageId, JSON.stringify({ attempts, ...(code != null ? { code } : {}), at: Date.now() }))
+  } catch { /* the budget is best effort; a failed write only means another retry */ }
+}
+
 /**
  * Acknowledge (drop) a message the host decided to give up on, typically one
- * reported `exhausted` (unreadable past its budget). Clears its budget entry.
+ * reported `exhausted` (unreadable or failing in the wallet past its budget,
+ * or refused by the wallet). Clears its budget entries. Until then the
+ * message, and with it the receipt's derivation data, stays in the box.
  */
 export async function dismissHandover (p: { messageBoxClient: MessageBoxLike, messageId: string }): Promise<void> {
   await p.messageBoxClient.acknowledgeMessage({ messageIds: [p.messageId] })
   try { await getStorage().removeItem(UNREADABLE_PREFIX + p.messageId) } catch { /* best effort */ }
+  try { await getStorage().removeItem(WALLET_ERROR_PREFIX + p.messageId) } catch { /* best effort */ }
 }
 
 export interface ReceiveResult {
@@ -526,6 +569,19 @@ async function receivePass (p: ReceiveParams): Promise<ReceiveResult> {
       })
       continue
     }
+    const walletUsed = await walletErrors(messageId)
+    if (walletUsed.attempts >= WALLET_ERROR_BUDGET) {
+      processed?.delete(messageId)
+      failed.push({
+        messageId,
+        error: new Error(walletUsed.code === ERR_WALLET_REFUSED
+          ? '@bsv/mandala: the wallet refused this hand-over; kept until dismissHandover'
+          : '@bsv/mandala: hand-over failing in the wallet past its retry budget; kept until dismissHandover'),
+        ...(walletUsed.code != null ? { code: walletUsed.code } : {}),
+        exhausted: true
+      })
+      continue
+    }
 
     let row: AcceptedHandover
     try {
@@ -536,7 +592,17 @@ async function receivePass (p: ReceiveParams): Promise<ReceiveResult> {
         ...(p.markSettled != null ? { markSettled: p.markSettled } : {})
       })
     } catch (error) {
+      if (isWalletParameterRefusal(error)) {
+        // Final for this message, but never acknowledged by itself: the host
+        // decides (dismissHandover), so no receipt data is dropped.
+        await setWalletErrors(messageId, WALLET_ERROR_BUDGET, ERR_WALLET_REFUSED)
+        processed?.delete(messageId)
+        failed.push({ messageId, error, code: ERR_WALLET_REFUSED, exhausted: true })
+        continue
+      }
       const c = classifyReceiveError(error)
+      // Any other wallet/host error (no overlay code): bounded, not forever.
+      if (c.disposition === 'retry' && c.code == null) await setWalletErrors(messageId, walletUsed.attempts + 1)
       failed.push({ messageId, error, ...(c.code != null ? { code: c.code } : {}) })
       if (c.code === ERR_BODY_UNREADABLE) await bumpUnreadable(messageId, budgetUsed + 1)
       if (c.disposition === 'ack') {
@@ -552,6 +618,9 @@ async function receivePass (p: ReceiveParams): Promise<ReceiveResult> {
     }
 
     accepted.push({ messageId, ...row })
+    if (walletUsed.attempts > 0) {
+      try { await getStorage().removeItem(WALLET_ERROR_PREFIX + messageId) } catch { /* best effort */ }
+    }
     try {
       await messageBoxClient.acknowledgeMessage({ messageIds: [messageId] })
     } catch (e) {

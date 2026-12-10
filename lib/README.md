@@ -119,7 +119,11 @@ A delivery failure returns `notified: false`; the notification is journaled
 and `reconcileNotifications` redelivers it. An undelivered hand-over is
 never submitted by its sender. An unreadable inbox body is retried up to
 `UNREADABLE_BUDGET` passes, then reported `exhausted` until
-`dismissHandover`.
+`dismissHandover`. A wallet that refuses the receipt's parameters
+(`WERR_INVALID_PARAMETER`) makes the message `exhausted` at once
+(`ERR_WALLET_REFUSED`); any other wallet error is retried up to
+`WALLET_ERROR_BUDGET` passes first. Exhausted messages are never acknowledged
+automatically, so the receipt data stays in the box until `dismissHandover`.
 
 ## Wallet registration (`@bsv/mandala/profile`)
 
