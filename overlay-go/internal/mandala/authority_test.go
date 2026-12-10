@@ -399,7 +399,7 @@ func TestCheckAuthorityResult(t *testing.T) {
 	if !res.AdminTokens[acTokA] || res.AdminTokens[acTokB] {
 		t.Fatalf("admin tokens %v", res.AdminTokens)
 	}
-	if _, err := ReadAssetState(context.Background(), newMemStore(), acTokA); err != nil {
+	if _, err := ReadAssetState(context.Background(), newMemStore(), acTokA, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 }

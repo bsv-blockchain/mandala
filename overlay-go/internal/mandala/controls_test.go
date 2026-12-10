@@ -242,3 +242,21 @@ func TestControlsMissingInputOwnerIsAPlainError(t *testing.T) {
 		t.Fatalf("want a plain error for a missing input owner, got %v", err)
 	}
 }
+
+// P7: layer D reads the scalars and only the entries about the token's own inputs and parties, never the whole lists,
+// and answers as the whole state would.
+func TestControlsReadOnlyTheEntriesTheyTest(t *testing.T) {
+	st := newMemStore()
+	st.putState(ctlState(ctlTokenA, func(s *AssetAdminState) {
+		s.BlockedIdentities = []string{strings.Repeat("02", 33), strings.ToUpper(ctlReceiver)}
+		s.EvictedOutpoints = []string{strings.Repeat("12", 32) + ".0"}
+	}))
+	ctlRefusal(t, ctlTransfer().check(st, NoSanctions{}, nil), CodeAccess, "token "+ctlTokenA+": "+ctlReceiver+" is blocked (denylist)")
+	if st.fullStateReads != 0 {
+		t.Fatalf("layer D read the whole state %d times", st.fullStateReads)
+	}
+	want := []string{ctlTokenA + " ops=[" + ctlCoin + "] ids=[" + ctlReceiver + " " + ctlHolder + "]"}
+	if !slices.Equal(st.stateReadsFor, want) {
+		t.Fatalf("asked %v, want %v", st.stateReadsFor, want)
+	}
+}

@@ -8,100 +8,20 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+
+	"github.com/sirdeggen/mandala/overlay-go/internal/testmongo"
 )
 
-// planStages lists every "stage" of an explain's winning plan with its index name ("" for none), depth first. It walks
-// the whole document, so it reads the classic (inputStage/inputStages) and the SBE (queryPlan) layouts alike.
-func planStages(v bson.RawValue) []string {
-	var out []string
-	switch v.Type {
-	case bson.TypeEmbeddedDocument:
-		doc := v.Document()
-		if st, ok := doc.Lookup("stage").StringValueOK(); ok {
-			name, _ := doc.Lookup("indexName").StringValueOK()
-			out = append(out, st+":"+name)
-		}
-		elems, _ := doc.Elements()
-		for _, e := range elems {
-			out = append(out, planStages(e.Value())...)
-		}
-	case bson.TypeArray:
-		vals, _ := v.Array().Values()
-		for _, e := range vals {
-			out = append(out, planStages(e)...)
-		}
-	}
-	return out
-}
-
-// winningPlan runs explain (queryPlanner) of cmd and returns its winning plan's stages. For an aggregate the plan
-// sits under stages[0].$cursor on some servers, so the whole explain output is walked minus rejectedPlans.
 func winningPlan(t *testing.T, db *mongo.Database, cmd bson.D) []string {
-	t.Helper()
-	var raw bson.Raw
-	err := db.RunCommand(context.Background(), bson.D{{Key: "explain", Value: cmd}, {Key: "verbosity", Value: "queryPlanner"}}).Decode(&raw)
-	if err != nil {
-		t.Fatalf("explain %v: %v", cmd, err)
-	}
-	var stages []string
-	var walk func(d bson.Raw)
-	walk = func(d bson.Raw) {
-		elems, _ := d.Elements()
-		for _, e := range elems {
-			switch e.Key() {
-			case "rejectedPlans":
-				continue
-			case "winningPlan":
-				stages = append(stages, planStages(e.Value())...)
-			default:
-				switch e.Value().Type {
-				case bson.TypeEmbeddedDocument:
-					walk(e.Value().Document())
-				case bson.TypeArray:
-					vals, _ := e.Value().Array().Values()
-					for _, v := range vals {
-						if v.Type == bson.TypeEmbeddedDocument {
-							walk(v.Document())
-						}
-					}
-				}
-			}
-		}
-	}
-	walk(raw)
-	if len(stages) == 0 {
-		t.Fatalf("explain %v: no winning plan in %s", cmd, raw)
-	}
-	return stages
+	return testmongo.WinningPlan(t, db, cmd)
 }
 
-// requireIndexServed: the plan scans index (IXSCAN on it) and has no in-memory SORT and no COLLSCAN.
 func requireIndexServed(t *testing.T, what string, stages []string, index string) {
 	t.Helper()
-	joined := strings.Join(stages, " ")
-	if !strings.Contains(joined, "IXSCAN:"+index) {
-		t.Fatalf("%s: plan %v does not scan index %s", what, stages, index)
-	}
-	for _, s := range stages {
-		if strings.HasPrefix(s, "SORT:") || strings.HasPrefix(s, "COLLSCAN:") {
-			t.Fatalf("%s: plan %v has a %s stage", what, stages, s)
-		}
-	}
+	testmongo.RequireIndexServed(t, what, stages, index)
 }
 
-func findCmd(coll string, filter, sort bson.D, skip, limit int64) bson.D {
-	cmd := bson.D{{Key: "find", Value: coll}, {Key: "filter", Value: filter}}
-	if sort != nil {
-		cmd = append(cmd, bson.E{Key: "sort", Value: sort})
-	}
-	if skip > 0 {
-		cmd = append(cmd, bson.E{Key: "skip", Value: skip})
-	}
-	if limit > 0 {
-		cmd = append(cmd, bson.E{Key: "limit", Value: limit})
-	}
-	return cmd
-}
+var findCmd = testmongo.FindCmd
 
 // seedTokenRows stores n value rows of tokenID over n/2 txids, so the planner has data to choose on.
 func seedTokenRows(t *testing.T, s *Store, tokenID string, n int) {

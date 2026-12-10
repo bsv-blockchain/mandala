@@ -11,6 +11,9 @@ import (
 // write. *Store implements it, and so does the in-memory memStore of fakes_test.go.
 type StateStore interface {
 	GetAssetState(ctx context.Context, tokenID string) (AssetAdminState, error)
+	// GetAssetStateFor is GetAssetState with the lists cut down to the given outpoints (frozen, evicted) and
+	// identities (blocked, allowed), case-insensitively: what a submit tests, without reading whole lists.
+	GetAssetStateFor(ctx context.Context, tokenID string, outpoints, identities []string) (AssetAdminState, error)
 	GetTokenRow(ctx context.Context, txid string, vout uint32) (*TokenRecord, error)
 	GetAuthorityRow(ctx context.Context, txid string, vout uint32) (*AuthorityRecord, error)
 	GetOwnerJournal(ctx context.Context, txid string, vout uint32, topic string) (*OwnerRecord, error)

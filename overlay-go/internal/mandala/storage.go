@@ -45,7 +45,8 @@ type Store struct {
 	linkage       *mongo.Collection // mandalaLinkageRecords
 	balances      *mongo.Collection // mandalaBalances
 	metadata      *mongo.Collection // mandalaMetadata
-	states        *mongo.Collection // mandalaAssetStates
+	states        *mongo.Collection // mandalaAssetStates (scalars)
+	stateEntries  *mongo.Collection // mandalaAssetStateEntries (the lists, assetstate_store.go)
 	history       *mongo.Collection // mandalaAdminHistory
 	counters      *mongo.Collection // mandalaCounters
 	tokenRegistry *mongo.Collection // mandalaTokenRegistry
@@ -85,6 +86,7 @@ func NewStore(db *mongo.Database) (*Store, error) {
 		balances:      db.Collection(BalancesCollection),
 		metadata:      db.Collection(MetadataCollection),
 		states:        db.Collection(AssetStatesCollection),
+		stateEntries:  db.Collection(AssetStateEntriesCollection),
 		history:       db.Collection(AdminHistoryCollection),
 		counters:      db.Collection(CountersCollection),
 		tokenRegistry: db.Collection(TokenRegistryCollection),
@@ -109,6 +111,7 @@ func NewStore(db *mongo.Database) (*Store, error) {
 		{s.balances, BalancesCollection, mongo.IndexModel{Keys: storeAsc("identityKey"), Options: uniq()}},
 		{s.metadata, MetadataCollection, mongo.IndexModel{Keys: storeAsc("tokenId"), Options: uniq()}},
 		{s.states, AssetStatesCollection, mongo.IndexModel{Keys: storeAsc("tokenId"), Options: uniq()}},
+		{s.stateEntries, AssetStateEntriesCollection, mongo.IndexModel{Keys: storeAsc("tokenId", "kind", "key"), Options: uniq()}},
 		{s.history, AdminHistoryCollection, mongo.IndexModel{Keys: storeAsc("tokenId", "height", "offset", "admitSeq")}},
 		{s.history, AdminHistoryCollection, mongo.IndexModel{Keys: storeAsc("tokenId", "txid", "outputIndex"), Options: uniq()}},
 		{s.history, AdminHistoryCollection, mongo.IndexModel{Keys: storeAsc("txid")}},
@@ -124,6 +127,9 @@ func NewStore(db *mongo.Database) (*Store, error) {
 		if _, err := ix.coll.Indexes().CreateOne(ctx, ix.model); err != nil {
 			return nil, fmt.Errorf("mandala store: index creation failed on %s: %w", ix.name, err)
 		}
+	}
+	if err := s.migrateAssetStateLists(ctx); err != nil {
+		return nil, fmt.Errorf("mandala store: moving the asset-state lists into %s: %w", AssetStateEntriesCollection, err)
 	}
 	return s, nil
 }
@@ -284,15 +290,13 @@ var storeOutpointText = regexp.MustCompile(`^([0-9a-fA-F]{64})\.(0|[1-9]\d{0,9})
 // liveTokenFilter is TS liveTokenFilter: the token's rows minus its evicted outpoints (txid
 // lowercased; malformed entries ignored).
 func (s *Store) liveTokenFilter(ctx context.Context, tokenID string) (bson.D, error) {
-	var st struct {
-		EvictedOutpoints []string `bson:"evictedOutpoints"`
-	}
-	if _, err := storeFindOne(ctx, s.states, bson.D{{Key: "tokenId", Value: tokenID}}, &st); err != nil {
+	evicted, err := s.evictedOutpoints(ctx, tokenID)
+	if err != nil {
 		return nil, err
 	}
 	filter := bson.D{{Key: "tokenId", Value: tokenID}}
 	nor := bson.A{}
-	for _, op := range st.EvictedOutpoints {
+	for _, op := range evicted {
 		m := storeOutpointText.FindStringSubmatch(op)
 		if m == nil {
 			continue
@@ -682,49 +686,7 @@ func (s *Store) AllMetadata(ctx context.Context) ([]MetadataRecord, error) {
 	return storeAll[MetadataRecord](ctx, cur, err)
 }
 
-// ---- asset state ----
-
-// storeNormalizedState gives every list a non-nil value, so a state is never written with a BSON null
-// list and always reads back as JSON [].
-func storeNormalizedState(st AssetAdminState) AssetAdminState {
-	if st.BlockedIdentities == nil {
-		st.BlockedIdentities = []string{}
-	}
-	if st.AllowedIdentities == nil {
-		st.AllowedIdentities = []string{}
-	}
-	if st.FrozenOutpoints == nil {
-		st.FrozenOutpoints = []FrozenRef{}
-	}
-	if st.EvictedOutpoints == nil {
-		st.EvictedOutpoints = []string{}
-	}
-	return st
-}
-
-// GetAssetState reads the token's state; a token with none reads DefaultAssetState(tokenID, nil),
-// which is not persisted.
-func (s *Store) GetAssetState(ctx context.Context, tokenID string) (AssetAdminState, error) {
-	var st AssetAdminState
-	found, err := storeFindOne(ctx, s.states, bson.D{{Key: "tokenId", Value: tokenID}}, &st)
-	if err != nil {
-		return AssetAdminState{}, err
-	}
-	if !found {
-		return DefaultAssetState(tokenID, nil), nil
-	}
-	return storeNormalizedState(st), nil
-}
-
-// PutAssetState replaces the token's state ($set upsert by tokenId).
-func (s *Store) PutAssetState(ctx context.Context, st AssetAdminState) error {
-	return storeUpsertSet(ctx, s.states, bson.D{{Key: "tokenId", Value: st.TokenID}}, storeNormalizedState(st))
-}
-
-// PutAssetStateIfAbsent stores the state unless the token has one: true iff this call inserted.
-func (s *Store) PutAssetStateIfAbsent(ctx context.Context, st AssetAdminState) (bool, error) {
-	return storeInsertIfAbsent(ctx, s.states, bson.D{{Key: "tokenId", Value: st.TokenID}}, storeNormalizedState(st))
-}
+// ---- asset state: assetstate_store.go ----
 
 // ---- admin history ----
 
@@ -774,21 +736,24 @@ func (s *Store) DeleteAdminHistoryByTxid(ctx context.Context, txid string) error
 }
 
 // nextSeq increments counter id and returns its new value (TS: findOneAndUpdate $inc, upsert,
-// returnDocument after; a missing result reads 1). A duplicate-key race on the first upsert is
-// retried: the document exists then, so the retry increments it.
-func (s *Store) nextSeq(ctx context.Context, id string) (int64, error) {
+// returnDocument after; a missing result reads 1).
+func (s *Store) nextSeq(ctx context.Context, id string) (int64, error) { return s.addSeq(ctx, id, 1) }
+
+// addSeq adds n (>= 1) to counter id and returns its new value: the caller owns the n values ending there. A
+// duplicate-key race on the first upsert is retried: the document exists then, so the retry increments it.
+func (s *Store) addSeq(ctx context.Context, id string, n int64) (int64, error) {
 	for attempt := 0; ; attempt++ {
 		var doc struct {
 			Seq int64 `bson:"seq"`
 		}
 		err := s.counters.FindOneAndUpdate(ctx, bson.D{{Key: "_id", Value: id}},
-			bson.D{{Key: "$inc", Value: bson.D{{Key: "seq", Value: 1}}}},
+			bson.D{{Key: "$inc", Value: bson.D{{Key: "seq", Value: n}}}},
 			options.FindOneAndUpdate().SetUpsert(true).SetReturnDocument(options.After)).Decode(&doc)
 		if mongo.IsDuplicateKeyError(err) && attempt < 3 {
 			continue
 		}
 		if errors.Is(err, mongo.ErrNoDocuments) {
-			return 1, nil
+			return n, nil
 		}
 		if err != nil {
 			return 0, err

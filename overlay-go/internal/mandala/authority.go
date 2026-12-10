@@ -43,9 +43,10 @@ type AuthorityResult struct {
 
 const authPlain = "plain authority"
 
-// ReadAssetState reads the token's admin state; a fault is the retryable ERR_UNAVAILABLE.
-func ReadAssetState(ctx context.Context, s StateStore, tokenID string) (AssetAdminState, error) {
-	st, err := s.GetAssetState(ctx, tokenID)
+// ReadAssetState reads the token's admin state with its lists cut down to the given outpoints and identities
+// (StateStore.GetAssetStateFor); a fault is the retryable ERR_UNAVAILABLE.
+func ReadAssetState(ctx context.Context, s StateStore, tokenID string, outpoints, identities []string) (AssetAdminState, error) {
+	st, err := s.GetAssetStateFor(ctx, tokenID, outpoints, identities)
 	if err != nil {
 		return AssetAdminState{}, rStoreUnavailable("the asset state", err)
 	}
@@ -287,7 +288,7 @@ func authRequireStorageRange(ctx context.Context, ledgers []*brc162.TokenLedger,
 // output of the token goes to the recipient.
 func authRequireReissue(ctx context.Context, l *brc162.TokenLedger, a *CommittedAction, owners []VerifiedOwner, s StateStore) error {
 	target := strings.ToLower(a.Details.Outpoint)
-	st, err := ReadAssetState(ctx, s, l.TokenID)
+	st, err := ReadAssetState(ctx, s, l.TokenID, []string{target}, nil)
 	if err != nil {
 		return err
 	}

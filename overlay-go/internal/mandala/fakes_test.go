@@ -35,6 +35,9 @@ type memStore struct {
 	balances    map[string]Amount
 	claim       *string
 	failures    map[string]error
+
+	fullStateReads int      // GetAssetState calls
+	stateReadsFor  []string // GetAssetStateFor calls: "<tokenId> ops=[..] ids=[..]"
 }
 
 var (
@@ -134,6 +137,7 @@ func (m *memStore) fail(method string) error {
 func (m *memStore) GetAssetState(_ context.Context, tokenID string) (AssetAdminState, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.fullStateReads++
 	if err := m.fail("GetAssetState"); err != nil {
 		return AssetAdminState{}, err
 	}
@@ -141,6 +145,41 @@ func (m *memStore) GetAssetState(_ context.Context, tokenID string) (AssetAdminS
 		return st, nil
 	}
 	return DefaultAssetState(tokenID, nil), nil
+}
+
+// GetAssetStateFor mirrors Store.GetAssetStateFor: the state with its lists cut down to the asked outpoints (frozen,
+// evicted) and identities (blocked, allowed), case-insensitively. A pending "GetAssetState" failure fails it too.
+func (m *memStore) GetAssetStateFor(_ context.Context, tokenID string, outpoints, identities []string) (AssetAdminState, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stateReadsFor = append(m.stateReadsFor, fmt.Sprintf("%s ops=%v ids=%v", tokenID, outpoints, identities))
+	if err := m.fail("GetAssetState"); err != nil {
+		return AssetAdminState{}, err
+	}
+	st, ok := m.states[tokenID]
+	if !ok {
+		st = DefaultAssetState(tokenID, nil)
+	}
+	ops, ids := ctlLowerSet(outpoints), ctlLowerSet(identities)
+	keep := func(xs []string, set map[string]bool) []string {
+		out := []string{}
+		for _, x := range xs {
+			if set[strings.ToLower(x)] {
+				out = append(out, x)
+			}
+		}
+		return out
+	}
+	st.BlockedIdentities, st.AllowedIdentities = keep(st.BlockedIdentities, ids), keep(st.AllowedIdentities, ids)
+	st.EvictedOutpoints = keep(st.EvictedOutpoints, ops)
+	frozen := []FrozenRef{}
+	for _, f := range st.FrozenOutpoints {
+		if ops[strings.ToLower(f.Outpoint)] {
+			frozen = append(frozen, f)
+		}
+	}
+	st.FrozenOutpoints = frozen
+	return st, nil
 }
 
 func (m *memStore) GetTokenRow(_ context.Context, txid string, vout uint32) (*TokenRecord, error) {

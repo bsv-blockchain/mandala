@@ -215,11 +215,13 @@ func (l *TokenLookupService) recordAction(ctx context.Context, a *lookupAdmitted
 	if readErr != nil {
 		return readErr // the row is kept without a context; the boot refold folds it
 	}
-	state, err := l.store.GetAssetState(ctx, a.output.TokenID)
+	// The fold changes no list entry but the action's own outpoint or identity key: read those and write the delta.
+	ops, ids := foldKeys(action.Details)
+	state, err := l.store.GetAssetStateFor(ctx, a.output.TokenID, ops, ids)
 	if err != nil {
 		return err
 	}
-	return l.store.PutAssetState(ctx, foldEntry(state, action.Details, entry, fc))
+	return l.store.ApplyAssetState(ctx, state, foldEntry(state, action.Details, entry, fc))
 }
 
 // indexDeploy stores the decoded deploy payload and the token's first state with its fee rate.
