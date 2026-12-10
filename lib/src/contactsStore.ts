@@ -1,9 +1,13 @@
 /**
  * contactsStore.ts — wallet-native managed contacts via PushDrop + WalletClient.
  *
- * Contacts live as wallet-owned PushDrop outputs in CONTACTS_BASKET.
- * The record is stored as JSON in `customInstructions` (the wallet-native
- * readable field); the PushDrop output makes each contact a real spendable UTXO.
+ * Contacts live as wallet-owned PushDrop outputs in CONTACTS_BASKET; the
+ * PushDrop output makes each contact a real spendable UTXO. That output is
+ * broadcast, so the record (name, email, handle, note) is encrypted to self
+ * (`wallet.encrypt`, CONTACT_RECORD_PROTOCOL) before it goes into the PushDrop
+ * field, and `customInstructions` carry the same ciphertext as
+ * `{"v":2,"sealed":"<base64>"}`. Records written before that (plaintext
+ * contact JSON in customInstructions) are still read.
  *
  * Public API:
  *   listContacts(wallet)                → Promise<StoredContact[]>
@@ -11,7 +15,8 @@
  *   removeContact(wallet, identityKey)  → Promise<void>
  */
 
-import { PushDrop, Utils, Transaction, WalletProtocol, WalletInterface, LockingScript } from '@bsv/sdk'
+import { PushDrop, Utils, Transaction, WalletProtocol, WalletInterface, LockingScript, type WalletOutput } from '@bsv/sdk'
+import { listAllOutputs } from './walletPaging.js'
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -19,6 +24,9 @@ import { PushDrop, Utils, Transaction, WalletProtocol, WalletInterface, LockingS
 
 export const CONTACTS_BASKET = 'mandala-contacts'
 export const CONTACTS_PROTOCOL: WalletProtocol = [2, 'mandala contacts']
+/** Encryption of the record itself (to self); never the PushDrop signing protocol. */
+export const CONTACT_RECORD_PROTOCOL: WalletProtocol = [2, 'mandala contact records']
+const CONTACT_RECORD_KEY_ID = '1'
 
 // ---------------------------------------------------------------------------
 // Types
@@ -43,9 +51,54 @@ export function contactKeyID (identityKey: string): string {
   return 'contact-' + identityKey.slice(0, 16)
 }
 
-/** Serialise a StoredContact to UTF-8 byte array for PushDrop fields. */
-export function contactToFields (contact: StoredContact): number[][] {
-  return [Utils.toArray(JSON.stringify(contact), 'utf8')]
+/** The contact JSON encrypted to self: the only bytes that go on chain. */
+export async function sealContact (wallet: Pick<WalletInterface, 'encrypt'>, contact: StoredContact): Promise<number[]> {
+  const { ciphertext } = await wallet.encrypt({
+    plaintext: Utils.toArray(JSON.stringify(contact), 'utf8'),
+    protocolID: CONTACT_RECORD_PROTOCOL,
+    keyID: CONTACT_RECORD_KEY_ID,
+    counterparty: 'self'
+  })
+  return ciphertext
+}
+
+const isContact = (v: unknown): v is StoredContact =>
+  typeof (v as Partial<StoredContact> | null)?.identityKey === 'string' && (v as StoredContact).identityKey !== ''
+
+/**
+ * The contact in one output's customInstructions: a sealed (v2) record opened
+ * with the wallet, or a legacy plaintext one. Undefined when absent,
+ * malformed, or sealed by another wallet.
+ */
+async function openContact (wallet: Pick<WalletInterface, 'decrypt'>, ci: unknown): Promise<StoredContact | undefined> {
+  if (typeof ci !== 'string' || ci === '') return undefined
+  try {
+    const parsed = JSON.parse(ci) as unknown
+    const sealed = (parsed as { v?: unknown, sealed?: unknown } | null)
+    if (sealed?.v === 2 && typeof sealed.sealed === 'string') {
+      const { plaintext } = await wallet.decrypt({
+        ciphertext: Utils.toArray(sealed.sealed, 'base64'),
+        protocolID: CONTACT_RECORD_PROTOCOL,
+        keyID: CONTACT_RECORD_KEY_ID,
+        counterparty: 'self'
+      })
+      const contact = JSON.parse(Utils.toUTF8(plaintext)) as unknown
+      return isContact(contact) ? contact : undefined
+    }
+    return isContact(parsed) ? parsed : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Every readable contact record in `outputs`, in order, with its output. */
+async function openAll (wallet: Pick<WalletInterface, 'decrypt'>, outputs: WalletOutput[]): Promise<Array<{ output: WalletOutput, contact: StoredContact }>> {
+  const found: Array<{ output: WalletOutput, contact: StoredContact }> = []
+  for (const output of outputs) {
+    const contact = await openContact(wallet, output.customInstructions)
+    if (contact != null) found.push({ output, contact })
+  }
+  return found
 }
 
 export interface ContactSaveArgs {
@@ -70,15 +123,16 @@ export interface ContactSaveArgs {
 }
 
 /**
- * Pure builder: given a lockingScript hex and optional existing outpoint to
- * replace, returns the createAction args for saveContact.
+ * Pure builder: given the sealed record (sealContact), its lockingScript hex
+ * and an optional existing outpoint to replace, returns the createAction args
+ * for saveContact. Nothing of the plaintext contact goes into the args.
  */
 export function buildSaveContactArgs (
-  contact: StoredContact,
+  sealed: number[],
   lockingScriptHex: string,
   existing?: { outpoint: string, beef: number[] }
 ): ContactSaveArgs {
-  const ci = JSON.stringify(contact)
+  const ci = JSON.stringify({ v: 2, sealed: Utils.toBase64(sealed) })
   const output = {
     satoshis: 1,
     lockingScript: lockingScriptHex,
@@ -90,7 +144,7 @@ export function buildSaveContactArgs (
 
   if (existing != null) {
     return {
-      description: `update contact ${contact.name}`,
+      description: 'update contact record',
       labels: ['mandala', 'contact-save'],
       inputBEEF: existing.beef,
       inputs: [{
@@ -104,7 +158,7 @@ export function buildSaveContactArgs (
   }
 
   return {
-    description: `save contact ${contact.name}`,
+    description: 'save contact record',
     labels: ['mandala', 'contact-save'],
     outputs: [output],
     options: { randomizeOutputs: false }
@@ -152,30 +206,19 @@ export function buildRemoveContactArgs (
 /**
  * List all stored contacts, deduped by identityKey (latest wins).
  * Records are read from customInstructions, which the wallet stores
- * alongside each PushDrop output in CONTACTS_BASKET.
+ * alongside each PushDrop output in CONTACTS_BASKET (sealed or legacy
+ * plaintext; malformed or unopenable records are skipped).
  */
 export async function listContacts (wallet: WalletInterface): Promise<StoredContact[]> {
-  const res = await wallet.listOutputs({
+  const res = await listAllOutputs(wallet, {
     basket: CONTACTS_BASKET,
     include: 'locking scripts',
-    includeCustomInstructions: true,
-    limit: 1000
+    includeCustomInstructions: true
   })
 
   // Use a Map to dedupe — last entry for each identityKey wins.
   const map = new Map<string, StoredContact>()
-  for (const o of res.outputs) {
-    const ci = (o as { customInstructions?: string }).customInstructions
-    if (ci == null || ci === '') continue
-    try {
-      const parsed = JSON.parse(ci) as Partial<StoredContact>
-      if (typeof parsed.identityKey !== 'string' || parsed.identityKey === '') continue
-      map.set(parsed.identityKey, parsed as StoredContact)
-    } catch {
-      // skip malformed records
-    }
-  }
-
+  for (const { contact } of await openAll(wallet, res.outputs)) map.set(contact.identityKey, contact)
   return [...map.values()]
 }
 
@@ -195,10 +238,11 @@ export async function saveContact (
 ): Promise<{ txid: string }> {
   const keyID = contactKeyID(contact.identityKey)
 
-  // Build the PushDrop locking script.
-  const fields = contactToFields(contact)
+  // Build the PushDrop locking script over the sealed record (S15: this
+  // output is broadcast; the plaintext never leaves the wallet).
+  const sealed = await sealContact(wallet, contact)
   const lockingScript = await new PushDrop(wallet).lock(
-    fields, CONTACTS_PROTOCOL, keyID, 'self', true, false
+    [sealed], CONTACTS_PROTOCOL, keyID, 'self', true, false
   )
   const lockingScriptHex = lockingScript.toHex()
 
@@ -206,37 +250,25 @@ export async function saveContact (
   let existing: { outpoint: string, beef: number[] } | undefined
 
   try {
-    const scriptRes = await wallet.listOutputs({
+    const scriptRes = await listAllOutputs(wallet, {
       basket: CONTACTS_BASKET,
       include: 'locking scripts',
-      includeCustomInstructions: true,
-      limit: 1000
+      includeCustomInstructions: true
     })
-    const beefRes = await wallet.listOutputs({
+    const beefRes = await listAllOutputs(wallet, {
       basket: CONTACTS_BASKET,
-      include: 'entire transactions',
-      limit: 1000
+      include: 'entire transactions'
     })
 
-    for (const o of scriptRes.outputs) {
-      const ci = (o as { customInstructions?: string }).customInstructions
-      if (ci == null) continue
-      try {
-        const parsed = JSON.parse(ci) as Partial<StoredContact>
-        if (parsed.identityKey === contact.identityKey) {
-          const beef = beefRes.BEEF
-          if (beef != null) {
-            existing = { outpoint: o.outpoint as string, beef: beef as number[] }
-          }
-          break
-        }
-      } catch { /* skip */ }
+    const match = (await openAll(wallet, scriptRes.outputs)).find(r => r.contact.identityKey === contact.identityKey)
+    if (match != null && beefRes.BEEF != null) {
+      existing = { outpoint: match.output.outpoint, beef: beefRes.BEEF as number[] }
     }
   } catch {
     // If we can't look up existing outputs, proceed with create-only.
   }
 
-  const actionArgs = buildSaveContactArgs(contact, lockingScriptHex, existing)
+  const actionArgs = buildSaveContactArgs(sealed, lockingScriptHex, existing)
 
   if (existing != null) {
     // Replace path: spend prior output + create new one in a single action.
@@ -288,32 +320,22 @@ export async function removeContact (
   wallet: WalletInterface,
   identityKey: string
 ): Promise<void> {
-  const scriptRes = await wallet.listOutputs({
+  const scriptRes = await listAllOutputs(wallet, {
     basket: CONTACTS_BASKET,
     include: 'locking scripts',
-    includeCustomInstructions: true,
-    limit: 1000
+    includeCustomInstructions: true
   })
-  const beefRes = await wallet.listOutputs({
+  const beefRes = await listAllOutputs(wallet, {
     basket: CONTACTS_BASKET,
-    include: 'entire transactions',
-    limit: 1000
+    include: 'entire transactions'
   })
 
   if (beefRes.BEEF == null) throw new Error('removeContact: listOutputs returned no BEEF')
 
-  // Find matching outpoints.
-  const outpointsToRemove: string[] = []
-  for (const o of scriptRes.outputs) {
-    const ci = (o as { customInstructions?: string }).customInstructions
-    if (ci == null) continue
-    try {
-      const parsed = JSON.parse(ci) as Partial<StoredContact>
-      if (parsed.identityKey === identityKey) {
-        outpointsToRemove.push(o.outpoint as string)
-      }
-    } catch { /* skip */ }
-  }
+  // Find matching outpoints (sealed or legacy plaintext records).
+  const outpointsToRemove = (await openAll(wallet, scriptRes.outputs))
+    .filter(r => r.contact.identityKey === identityKey)
+    .map(r => r.output.outpoint)
 
   if (outpointsToRemove.length === 0) return // nothing to remove
 
