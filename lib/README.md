@@ -162,7 +162,10 @@ storage has room.
 
 Wallet listings of the treasury basket and of the `mandala` actions are
 paged (`listAllOutputs`, `listAllActions` in `walletPaging`), so baskets
-past 1000 outputs are read whole.
+past 1000 outputs are read whole. A walk that ends with fewer unique rows
+than the wallet reports, or whose reported total changed mid-walk, is
+repeated at most twice and then throws `WalletListingIncompleteError`; a
+partial listing is never returned.
 
 ## Subpaths
 
