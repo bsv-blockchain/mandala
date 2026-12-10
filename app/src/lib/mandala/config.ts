@@ -4,15 +4,17 @@
  * overlay identity key, overlay URL or MessageBox URL refuses start-up with a
  * reason naming the first bad variable; nothing is defaulted or repaired.
  *
- * The identity key must be the canonical form (contract §0): 33-byte
+ * Both identity keys must be the canonical form (contract §0): 33-byte
  * compressed, lowercase hex. An uppercase or padded copy is refused rather
- * than normalized, so `identityKey === overlayIdentityKey` comparisons can
- * never silently disagree with the overlay's own key.
+ * than normalized, so key comparisons (the wallet's identity against
+ * VITE_ISSUER_IDENTITY_KEY, signatures against the overlay key) can never
+ * silently disagree with the configured key.
  *
- * S1: the issuer console is gated on VITE_ISSUER_IDENTITY_KEY, the issuer
- * wallet's identity key, held to the same canonical form. It is never the
- * overlay's key (on main the overlay refuses to boot when they match), and a
- * missing or malformed value refuses start-up like the overlay key.
+ * The issuer console is gated on VITE_ISSUER_IDENTITY_KEY, the issuer
+ * wallet's identity key, not on the overlay key. A missing or malformed value
+ * refuses start-up like the overlay key. Equal keys are accepted here (an
+ * unmigrated testnet still shares one); the overlay itself refuses to boot on
+ * NETWORK=main when its key is a trusted issuer.
  */
 
 export interface AppMandalaConfig {

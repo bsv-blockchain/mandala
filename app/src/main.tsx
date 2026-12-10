@@ -16,9 +16,9 @@ import './globals.css'
 // optional and only travels on the identity-bearing /admin routes.
 //
 // S5 fail closed: a missing or malformed overlay identity key, issuer identity
-// key (S1), overlay URL or MessageBox URL configures nothing and hands the reason to WalletProvider,
-// which then never constructs a wallet, so no wallet flow can start against an
-// unknown overlay.
+// key, overlay URL or MessageBox URL configures nothing and hands the reason to
+// WalletProvider, which then never constructs a wallet, so no wallet flow can
+// start against an unknown overlay.
 //
 // No basket is configured: holder value lives in the wallet's BRC-207 per-asset
 // `p color` baskets and issuer outputs in the lib's fixed TREASURY_BASKET.

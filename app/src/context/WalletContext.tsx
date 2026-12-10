@@ -21,6 +21,8 @@ interface WalletState {
   identityKey: string | null
   /** The configured overlay identity key (S5); null until the wallet initialises or when config failed. */
   overlayIdentityKey: string | null
+  /** The configured issuer identity key (VITE_ISSUER_IDENTITY_KEY); null until the wallet initialises or when config failed. */
+  issuerIdentityKey: string | null
   isIssuer: boolean
   isInitialized: boolean
   error: string | null
@@ -39,15 +41,15 @@ type WalletFields = Omit<WalletState, 'drainNow'>
 const notReady = async (): Promise<undefined> => undefined
 
 const WalletContext = createContext<WalletState>({
-  wallet: null, messageBoxClient: null, identityKey: null, overlayIdentityKey: null,
+  wallet: null, messageBoxClient: null, identityKey: null, overlayIdentityKey: null, issuerIdentityKey: null,
   isIssuer: false, isInitialized: false, error: null, drainNow: notReady
 })
 
 export const useWallet = (): WalletState => useContext(WalletContext)
 
 /**
- * `issuerIdentityKey` is the validated VITE_ISSUER_IDENTITY_KEY (S1): the
- * issuer console shows only for that wallet. null (config failed) is never
+ * `issuerIdentityKey` is the validated VITE_ISSUER_IDENTITY_KEY: the issuer
+ * console shows only for that wallet, never for the overlay's key. null (config failed) is never
  * an issuer.
  */
 export function WalletProvider({ children, configError = null, issuerIdentityKey = null }: {
@@ -56,7 +58,7 @@ export function WalletProvider({ children, configError = null, issuerIdentityKey
   issuerIdentityKey?: string | null
 }) {
   const [state, setState] = useState<WalletFields>({
-    wallet: null, messageBoxClient: null, identityKey: null, overlayIdentityKey: null,
+    wallet: null, messageBoxClient: null, identityKey: null, overlayIdentityKey: null, issuerIdentityKey: null,
     isIssuer: false, isInitialized: false, error: null
   })
 
@@ -108,7 +110,7 @@ export function WalletProvider({ children, configError = null, issuerIdentityKey
       : null)
     if (failClosed != null) {
       setState({
-        wallet: null, messageBoxClient: null, identityKey: null, overlayIdentityKey: null,
+        wallet: null, messageBoxClient: null, identityKey: null, overlayIdentityKey: null, issuerIdentityKey: null,
         isIssuer: false, isInitialized: true, error: failClosed
       })
       return
@@ -128,7 +130,7 @@ export function WalletProvider({ children, configError = null, issuerIdentityKey
         })
         if (cancelled) return
         setState({
-          wallet, messageBoxClient, identityKey, overlayIdentityKey,
+          wallet, messageBoxClient, identityKey, overlayIdentityKey, issuerIdentityKey,
           isIssuer: issuerIdentityKey != null && identityKey === issuerIdentityKey,
           isInitialized: true, error: null
         })

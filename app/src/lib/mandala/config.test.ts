@@ -22,7 +22,7 @@ describe('readMandalaConfig (S5: fail closed)', () => {
     [{ ...good, VITE_OVERLAY_IDENTITY_KEY: K.toUpperCase() }, 'VITE_OVERLAY_IDENTITY_KEY'],
     [{ ...good, VITE_OVERLAY_IDENTITY_KEY: '04' + 'ab'.repeat(32) }, 'VITE_OVERLAY_IDENTITY_KEY'],
     [{ ...good, VITE_OVERLAY_IDENTITY_KEY: ` ${K}` }, 'VITE_OVERLAY_IDENTITY_KEY'],
-    // S1: the issuer console is gated on its own key, never the overlay's.
+    // The issuer console is gated on its own key, never the overlay's.
     [{ ...good, VITE_ISSUER_IDENTITY_KEY: undefined }, 'VITE_ISSUER_IDENTITY_KEY'],
     [{ ...good, VITE_ISSUER_IDENTITY_KEY: '' }, 'VITE_ISSUER_IDENTITY_KEY'],
     [{ ...good, VITE_ISSUER_IDENTITY_KEY: 'paste_the_issuer_wallet_identity_key' }, 'VITE_ISSUER_IDENTITY_KEY'],
