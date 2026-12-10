@@ -277,7 +277,8 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	return app, nil
 }
 
-// Start runs the boot union (TT §6.2.1), then the registry's boot repair (D-21), then the boot refold + reconcile over
+// Start runs the boot union (TT §6.2.1), then the registry's boot repair (D-21), then builds the supply counters if the
+// store has none (mandala.Store.EnsureSupplyCounters), then the boot refold + reconcile over
 // the topics it registered (before the overlay listens), then arms the 30-minute interval. A boot-union or repair
 // fault fails boot; an owner-index fault only degrades readiness.
 func (a *App) Start(ctx context.Context) error {
@@ -290,6 +291,12 @@ func (a *App) Start(ctx context.Context) error {
 	}
 	if len(restored) > 0 {
 		log.Printf("wiring: restored %d lost token registry record(s): %v", len(restored), restored)
+	}
+	// A store written before the supply counter gets it built from the rows, here, while no submit can run.
+	if built, err := a.Store.EnsureSupplyCounters(ctx); err != nil {
+		return fmt.Errorf("wiring: start: build the supply counters: %w", err)
+	} else if built {
+		log.Printf("wiring: built the token supply counters from the value rows")
 	}
 	a.OwnerIndex.RunOnce(ctx)
 	a.OwnerIndex.Start(OwnerIndexInterval)

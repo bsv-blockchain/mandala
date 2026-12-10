@@ -1209,8 +1209,12 @@ func TestGetTokenRowRefusesOldDoubleAmount(t *testing.T) {
 	if row, err := s.GetTokenRow(ctx, stHex(1), 0); err == nil {
 		t.Fatalf("old double read as %+v", row)
 	}
-	if _, err := s.CirculatingSupply(ctx, tok); err == nil {
-		t.Fatal("supply read an old double")
+	// The supply counter is built from the rows (boot runs EnsureSupplyCounters), so that build refuses the store.
+	if _, err := s.RebuildSupply(ctx); err == nil {
+		t.Fatal("the supply rebuild read an old double row")
+	}
+	if _, err := s.EnsureSupplyCounters(ctx); err == nil {
+		t.Fatal("the boot's supply build read an old double row")
 	}
 	if _, err := s.RebuildBalances(ctx); err == nil {
 		t.Fatal("rebuild read an old double row")

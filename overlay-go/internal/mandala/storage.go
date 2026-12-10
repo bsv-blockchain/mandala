@@ -52,6 +52,7 @@ type Store struct {
 	tokenRegistry *mongo.Collection // mandalaTokenRegistry
 	kyc           *mongo.Collection // mandalaRegistry
 	admissions    *mongo.Collection // mandalaAdmissions
+	supply        *mongo.Collection // mandalaSupply (supply.go)
 }
 
 var (
@@ -92,6 +93,7 @@ func NewStore(db *mongo.Database) (*Store, error) {
 		tokenRegistry: db.Collection(TokenRegistryCollection),
 		kyc:           db.Collection(KYCRegistryCollection),
 		admissions:    db.Collection(AdmissionsCollection),
+		supply:        db.Collection(SupplyCollection),
 	}
 	// A fresh options builder per unique index: IndexView.CreateMany calls SetName on the builder it
 	// is given, so one shared builder would hand its first index name to every later index.
@@ -121,6 +123,7 @@ func NewStore(db *mongo.Database) (*Store, error) {
 		{s.kyc, KYCRegistryCollection, mongo.IndexModel{Keys: storeAsc("identityKey"), Options: uniq()}},
 		{s.kyc, KYCRegistryCollection, mongo.IndexModel{Keys: storeAsc("status")}},
 		{s.admissions, AdmissionsCollection, mongo.IndexModel{Keys: storeAsc("txid"), Options: uniq()}},
+		{s.supply, SupplyCollection, mongo.IndexModel{Keys: storeAsc("tokenId", "shard"), Options: uniq()}},
 	}
 	ctx := context.Background()
 	for _, ix := range indexes {
@@ -265,12 +268,18 @@ func (s *Store) GetTokenRow(ctx context.Context, txid string, vout uint32) (*Tok
 	return &r, nil
 }
 
-// StoreTokenIfAbsent stores the value row unless one exists: true iff this call inserted.
+// StoreTokenIfAbsent stores the value row unless one exists: true iff this call inserted. The inserting call adds
+// the amount to the token's supply counter (supply.go).
 func (s *Store) StoreTokenIfAbsent(ctx context.Context, r TokenRecord) (bool, error) {
-	return storeInsertIfAbsent(ctx, s.tokens, storeOutpoint(r.Txid, r.OutputIndex), r)
+	inserted, err := storeInsertIfAbsent(ctx, s.tokens, storeOutpoint(r.Txid, r.OutputIndex), r)
+	if err != nil || !inserted {
+		return inserted, err
+	}
+	return true, s.adjustSupply(ctx, r.TokenID, r.Txid, r.Amount)
 }
 
-// TakeToken removes and returns the value row of (txid, vout), or nil: exactly one caller gets it.
+// TakeToken removes and returns the value row of (txid, vout), or nil: exactly one caller gets it, and that call
+// takes the amount off the token's supply counter. A counter fault is returned with the row: the row is gone.
 func (s *Store) TakeToken(ctx context.Context, txid string, vout uint32) (*TokenRecord, error) {
 	var r TokenRecord
 	err := s.tokens.FindOneAndDelete(ctx, storeOutpoint(txid, vout),
@@ -281,7 +290,7 @@ func (s *Store) TakeToken(ctx context.Context, txid string, vout uint32) (*Token
 	if err != nil {
 		return nil, err
 	}
-	return &r, nil
+	return &r, s.adjustSupply(ctx, r.TokenID, r.Txid, r.Amount.Neg())
 }
 
 // storeOutpointText is TS MandalaStorageManager OUTPOINT: case-insensitive txid, vout of 1-10 digits.
@@ -357,31 +366,6 @@ func (s *Store) ListTokenRowsByTokenID(ctx context.Context, tokenID string, limi
 	}
 	cur, err := s.tokens.Find(ctx, tokenRowsAfter(bson.D{{Key: "tokenId", Value: tokenID}}, after), opts)
 	return storeAll[TokenRecord](ctx, cur, err)
-}
-
-// CirculatingSupply sums the token's live value rows exactly (big.Int over Decimal128 rows). A row
-// whose amount is not a Decimal128 (an old-format store) fails the read.
-func (s *Store) CirculatingSupply(ctx context.Context, tokenID string) (*big.Int, error) {
-	filter, err := s.liveTokenFilter(ctx, tokenID)
-	if err != nil {
-		return nil, err
-	}
-	cur, err := s.tokens.Find(ctx, filter, options.Find().SetProjection(bson.D{{Key: "_id", Value: 0}, {Key: "amount", Value: 1}}))
-	if err != nil {
-		return nil, err
-	}
-	defer cur.Close(ctx)
-	sum := new(big.Int)
-	for cur.Next(ctx) {
-		var row struct {
-			Amount Amount `bson:"amount"`
-		}
-		if err := cur.Decode(&row); err != nil {
-			return nil, err
-		}
-		sum.Add(sum, row.Amount.Big())
-	}
-	return sum, cur.Err()
 }
 
 // IndexedVoutsByTxid lists, ascending and unique, the vouts of txid that hold a value or an
@@ -487,6 +471,9 @@ func (s *Store) RepairOwnerRow(ctx context.Context, journal OwnerRecord) (bool, 
 		return false, err
 	}
 	if journal.Role == brc162.RoleValue {
+		if err := s.adjustSupply(ctx, journal.TokenID, journal.Txid, journal.Amount); err != nil {
+			return true, err
+		}
 		if err := s.AdjustBalance(ctx, journal.IdentityKey, journal.Amount); err != nil {
 			return true, err
 		}
