@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -211,6 +212,33 @@ func TestBroadcastNonFinalStatusOnHTTP200IsSuccess(t *testing.T) {
 		srv.Close()
 		if failure != nil || success == nil {
 			t.Errorf("%s: success %+v failure %+v, want a success", body, success, failure)
+		}
+	}
+}
+
+// A non-final 2xx answer is a success that the caller is told about (OnNonFinal), so it can schedule a re-check
+// instead of forgetting the transaction; a plain in-flight or final answer is not reported.
+func TestBroadcastReportsNonFinalStatuses(t *testing.T) {
+	cases := map[string]bool{
+		`{"txStatus":"DOUBLE_SPEND_ATTEMPTED"}`:                        true,
+		`{"txStatus":"MINED_IN_STALE_BLOCK"}`:                          true,
+		`{"txStatus":"SEEN_ON_NETWORK","extraInfo":"orphaned parent"}`: true,
+		`{"txStatus":"SEEN_ON_NETWORK"}`:                               false,
+		`{"txStatus":"REJECTED"}`:                                      false,
+	}
+	for body, want := range cases {
+		srv, _, _ := arcTxServer(t, http.StatusOK, body)
+		b := NewBroadcaster(srv.URL, "", "", "", nil)
+		var got []string
+		b.OnNonFinal(func(_ context.Context, txid, status string) { got = append(got, txid+" "+status) })
+		tx := simpleTx(t)
+		b.Broadcast(tx)
+		srv.Close()
+		if (len(got) == 1) != want {
+			t.Errorf("%s: reported %v, want reported=%v", body, got, want)
+		}
+		if want && len(got) == 1 && !strings.HasPrefix(got[0], tx.TxID().String()+" ") {
+			t.Errorf("%s: reported %q, want the broadcast txid", body, got[0])
 		}
 	}
 }

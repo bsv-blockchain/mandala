@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"unicode/utf16"
@@ -13,8 +15,6 @@ import (
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/gofiber/fiber/v2"
-
-	"github.com/sirdeggen/mandala/overlay-go/internal/arcade"
 )
 
 // stubMerkleProofHandler is a MerkleProofHandler test double: it records
@@ -41,48 +41,39 @@ func newArcIngestApp(h MerkleProofHandler, callbackToken string) *fiber.App {
 	return newArcIngestAppEvict(h, callbackToken, nil)
 }
 
-// newArcIngestAppEvict wires evict behind an Arcade that confirms every txid as finally REJECTED.
-func newArcIngestAppEvict(h MerkleProofHandler, callbackToken string, evict EvictTx) *fiber.App {
-	return newArcIngestAppConfirm(h, callbackToken, (&stubTxStatus{status: arcade.TxStatus{TxStatus: "REJECTED"}}).query, evict)
-}
-
-func newArcIngestAppConfirm(h MerkleProofHandler, callbackToken string, status TxStatusQuery, evict EvictTx) *fiber.App {
+// newArcIngestAppEvict mounts /arc-ingest over q (a nil *stubQueue wires no queue).
+func newArcIngestAppEvict(h MerkleProofHandler, callbackToken string, q *stubQueue) *fiber.App {
 	f := fiber.New()
-	registerArcIngestRoutes(f, h, callbackToken, status, evict)
+	var queue EvictionQueue
+	if q != nil {
+		queue = q
+	}
+	registerArcIngestRoutes(f, h, callbackToken, queue)
 	return f
 }
 
-// stubTxStatus stands in for Arcade's GET /tx/{txid}: it answers status (with the asked txid) or err.
-type stubTxStatus struct {
-	status arcade.TxStatus
-	err    error
+// stubQueue records Enqueue calls and answers Evicted from a canned flag.
+type stubQueue struct {
+	err        error
+	evicted    bool
+	evictedErr error
 
-	calls int
+	calls     int
+	gotTxids  []string
+	gotStatus []string
+	asked     int
 }
 
-func (s *stubTxStatus) query(_ context.Context, txid string) (arcade.TxStatus, error) {
-	s.calls++
-	if s.err != nil {
-		return arcade.TxStatus{}, s.err
-	}
-	st := s.status
-	st.Txid = txid
-	return st, nil
+func (q *stubQueue) Enqueue(_ context.Context, txid, status string) error {
+	q.calls++
+	q.gotTxids = append(q.gotTxids, txid)
+	q.gotStatus = append(q.gotStatus, status)
+	return q.err
 }
 
-// stubEvictTx records EvictTx calls and returns a canned outcome/error.
-type stubEvictTx struct {
-	err     error
-	outcome EvictionOutcome
-
-	calls    int
-	gotTxids []string
-}
-
-func (s *stubEvictTx) evict(_ context.Context, txid string) (EvictionOutcome, error) {
-	s.calls++
-	s.gotTxids = append(s.gotTxids, txid)
-	return s.outcome, s.err
+func (q *stubQueue) Evicted(context.Context, string) (bool, error) {
+	q.asked++
+	return q.evicted, q.evictedErr
 }
 
 // samplePathHex builds a trivial single-leaf MerklePath and returns its hex
@@ -214,9 +205,7 @@ func TestArcIngestNoProofReturns202(t *testing.T) {
 	}
 }
 
-// TestArcIngestTerminalStatusReturns200WithoutProofHandling covers the
-// nil-EvictTx fallback (eviction not wired): the terminal status is still
-// acknowledged with 200 (log-only) and never reaches the proof handler.
+// With no queue wired a terminal status is log-only: acknowledged 200, never sent to the proof handler.
 func TestArcIngestTerminalStatusReturns200WithoutProofHandling(t *testing.T) {
 	h := &stubMerkleProofHandler{}
 	app := newArcIngestApp(h, "")
@@ -229,95 +218,35 @@ func TestArcIngestTerminalStatusReturns200WithoutProofHandling(t *testing.T) {
 		t.Fatalf("status = %d, want 200 for terminal status", resp.StatusCode)
 	}
 	if h.calls != 0 {
-		t.Fatalf("handler called %d times, want 0 (no eviction hook to call)", h.calls)
+		t.Fatalf("handler called %d times, want 0", h.calls)
 	}
 }
 
-// TestArcIngestTerminalStatusEvicts pins the TS-parity path: a terminal
-// txStatus evicts the applied transaction (EvictTx gets the txid) and
-// acknowledges with 200; the proof handler is never involved.
-func TestArcIngestTerminalStatusEvicts(t *testing.T) {
+// A final rejection is only queued for the eviction worker (never evicted on the callback's say-so) and answered 200
+// at once, with the §9.12 txid / txStatus / reason; the proof handler is never involved.
+func TestArcIngestTerminalStatusIsQueued(t *testing.T) {
 	h := &stubMerkleProofHandler{}
-	ev := &stubEvictTx{}
-	app := newArcIngestAppEvict(h, "", ev.evict)
+	q := &stubQueue{}
+	app := newArcIngestAppEvict(h, "", q)
 
-	req := httptest.NewRequest(http.MethodPost, "/arc-ingest", strings.NewReader(`{"txid":"`+sampleTxidHex+`","txStatus":"REJECTED"}`))
+	req := httptest.NewRequest(http.MethodPost, "/arc-ingest", strings.NewReader(`{"txid":"`+sampleTxidHex+`","txStatus":"REJECTED","extraInfo":"fee too low"}`))
 	req.Header.Set("Content-Type", "application/json")
 
 	resp := doRequest(t, app, req)
 	if resp.StatusCode != fiber.StatusOK {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
-	if ev.calls != 1 || len(ev.gotTxids) != 1 || ev.gotTxids[0] != sampleTxidHex {
-		t.Fatalf("EvictTx calls = %d txids = %v, want 1 call with %s", ev.calls, ev.gotTxids, sampleTxidHex)
+	if q.calls != 1 || q.gotTxids[0] != sampleTxidHex || q.gotStatus[0] != "REJECTED" {
+		t.Fatalf("Enqueue calls = %d %v %v, want one with the txid and status", q.calls, q.gotTxids, q.gotStatus)
 	}
 	if h.calls != 0 {
 		t.Fatalf("proof handler called %d times, want 0", h.calls)
 	}
-}
-
-// Wire contract §9.8: a failed eviction must NOT be acknowledged, and it is a
-// retryable dependency fault (503) — nothing was stamped, the inputs are still
-// marked spent, and Arcade must re-deliver so the unwind is attempted again.
-func TestArcIngestTerminalStatusEvictionErrorIs503(t *testing.T) {
-	h := &stubMerkleProofHandler{}
-	ev := &stubEvictTx{err: errors.New("mongo down")}
-	app := newArcIngestAppEvict(h, "", ev.evict)
-
-	req := httptest.NewRequest(http.MethodPost, "/arc-ingest", strings.NewReader(`{"txid":"`+sampleTxidHex+`","txStatus":"REJECTED"}`))
-	req.Header.Set("Content-Type", "application/json")
-
-	resp := doRequest(t, app, req)
-	if resp.StatusCode != fiber.StatusServiceUnavailable {
-		t.Fatalf("status = %d, want 503", resp.StatusCode)
-	}
 	body := decodeJSON(t, resp)
-	if body["status"] != "error" {
-		t.Fatalf("body = %v, want status:error", body)
-	}
-	if ev.calls != 1 {
-		t.Fatalf("EvictTx calls = %d, want 1", ev.calls)
-	}
-}
-
-// Wire contract §9.12 — the terminal-status 200 body, byte-for-byte: both
-// engines answer with the same message and the same six data keys, so Arcade
-// (and an operator reading its delivery log) sees one shape.
-func TestArcIngestTerminalStatusBodyMatchesTheContract(t *testing.T) {
-	h := &stubMerkleProofHandler{}
-	ev := &stubEvictTx{outcome: EvictionOutcome{
-		RestoredOutpoints: 2, RestoredTokenRows: 1, AlreadyEvicted: true,
-	}}
-	app := newArcIngestAppEvict(h, "", ev.evict)
-
-	req := httptest.NewRequest(http.MethodPost, "/arc-ingest",
-		strings.NewReader(`{"txid":"`+sampleTxidHex+`","txStatus":"REJECTED","extraInfo":"fee too low"}`))
-	req.Header.Set("Content-Type", "application/json")
-
-	resp := doRequest(t, app, req)
-	if resp.StatusCode != fiber.StatusOK {
-		t.Fatalf("status = %d, want 200", resp.StatusCode)
-	}
-	body := decodeJSON(t, resp)
-	if body["status"] != "success" || body["message"] != "Terminal transaction status processed" {
-		t.Fatalf("body = %v", body)
-	}
 	data, _ := body["data"].(map[string]any)
-	if data == nil {
-		t.Fatalf("body = %v, missing data", body)
-	}
-	want := map[string]any{
-		"txid":     sampleTxidHex,
-		"txStatus": "REJECTED",
-		// The reason is "<txStatus> <extraInfo>", trimmed — the TS route's (and
-		// upstream overlay-express's) construction, byte-identical (§9.12).
-		"reason":            "REJECTED fee too low",
-		"restoredOutpoints": float64(2),
-		"restoredTokenRows": float64(1),
-		"alreadyEvicted":    true,
-	}
-	if len(data) != len(want) {
-		t.Fatalf("data has keys %v, want exactly %v", data, want)
+	want := map[string]any{"txid": sampleTxidHex, "txStatus": "REJECTED", "reason": "REJECTED fee too low"}
+	if body["status"] != "success" || body["message"] != "Terminal status queued for confirmation" || len(data) != len(want) {
+		t.Fatalf("body = %v", body)
 	}
 	for k, v := range want {
 		if data[k] != v {
@@ -326,29 +255,27 @@ func TestArcIngestTerminalStatusBodyMatchesTheContract(t *testing.T) {
 	}
 }
 
-// With eviction unwired the shape is unchanged — only the counts are zero.
-func TestArcIngestTerminalStatusBodyWithoutEvictionWired(t *testing.T) {
-	app := newArcIngestApp(&stubMerkleProofHandler{}, "")
-	req := httptest.NewRequest(http.MethodPost, "/arc-ingest",
-		strings.NewReader(`{"txid":"`+sampleTxidHex+`","txStatus":"REJECTED"}`))
-	req.Header.Set("Content-Type", "application/json")
-
-	body := decodeJSON(t, doRequest(t, app, req))
-	if body["message"] != "Terminal transaction status processed" {
-		t.Fatalf("body = %v", body)
-	}
-	data, _ := body["data"].(map[string]any)
-	if data["restoredOutpoints"] != float64(0) || data["alreadyEvicted"] != false {
-		t.Fatalf("data = %v", data)
+// A queue that cannot record the report answers 503 so Arcade re-delivers: the report must not be lost.
+func TestArcIngestQueueFailureIs503(t *testing.T) {
+	for _, status := range []string{"REJECTED", "DOUBLE_SPEND_ATTEMPTED"} {
+		q := &stubQueue{err: errors.New("mongo down")}
+		app := newArcIngestAppEvict(&stubMerkleProofHandler{}, "", q)
+		req := httptest.NewRequest(http.MethodPost, "/arc-ingest", strings.NewReader(`{"txid":"`+sampleTxidHex+`","txStatus":"`+status+`"}`))
+		req.Header.Set("Content-Type", "application/json")
+		resp := doRequest(t, app, req)
+		if resp.StatusCode != fiber.StatusServiceUnavailable {
+			t.Fatalf("%s: status = %d, want 503", status, resp.StatusCode)
+		}
+		if body := decodeJSON(t, resp); body["status"] != "error" {
+			t.Fatalf("%s: body = %v", status, body)
+		}
 	}
 }
 
-// TestArcIngestNonTerminalStatusDoesNotEvict guards against over-eager
-// eviction: an in-flight status must leave EvictTx uncalled.
+// An in-flight status is neither queued nor evicted.
 func TestArcIngestNonTerminalStatusDoesNotEvict(t *testing.T) {
-	h := &stubMerkleProofHandler{}
-	ev := &stubEvictTx{}
-	app := newArcIngestAppEvict(h, "", ev.evict)
+	q := &stubQueue{}
+	app := newArcIngestAppEvict(&stubMerkleProofHandler{}, "", q)
 
 	req := httptest.NewRequest(http.MethodPost, "/arc-ingest", strings.NewReader(`{"txid":"`+sampleTxidHex+`","txStatus":"SENT_TO_NETWORK"}`))
 	req.Header.Set("Content-Type", "application/json")
@@ -357,83 +284,63 @@ func TestArcIngestNonTerminalStatusDoesNotEvict(t *testing.T) {
 	if resp.StatusCode != fiber.StatusAccepted {
 		t.Fatalf("status = %d, want 202", resp.StatusCode)
 	}
-	if ev.calls != 0 {
-		t.Fatalf("EvictTx calls = %d, want 0", ev.calls)
+	if q.calls != 0 {
+		t.Fatalf("Enqueue calls = %d, want 0", q.calls)
 	}
 }
 
-// A status that is not a final rejection never evicts and never asks Arcade: a stale-block or orphan-mempool
-// transaction is normally mined in the end, and a double-spend attempt may still win.
-func TestArcIngestNonFinalStatusesDoNotEvict(t *testing.T) {
+// A doubtful status (double-spend attempt, stale block, orphan) is queued for a re-check, since Arcade may never
+// deliver the rejection that follows, and answered 202 before the proof branch: a stale-block merkle path is never
+// ingested.
+func TestArcIngestDoubtfulStatusesAreQueuedAndNeverProven(t *testing.T) {
 	for _, body := range []string{
 		`{"txid":"` + sampleTxidHex + `","txStatus":"DOUBLE_SPEND_ATTEMPTED","competingTxs":["` + strings.Repeat("d", 64) + `"]}`,
-		`{"txid":"` + sampleTxidHex + `","txStatus":"MINED_IN_STALE_BLOCK"}`,
+		`{"txid":"` + sampleTxidHex + `","txStatus":"MINED_IN_STALE_BLOCK","merklePath":"` + strings.Repeat("ab", 40) + `"}`,
 		`{"txid":"` + sampleTxidHex + `","txStatus":"SEEN_IN_ORPHAN_MEMPOOL"}`,
 		`{"txid":"` + sampleTxidHex + `","txStatus":"SEEN_ON_NETWORK","extraInfo":"seen orphaned parent"}`,
 	} {
-		ev, st := &stubEvictTx{}, &stubTxStatus{status: arcade.TxStatus{TxStatus: "REJECTED"}}
-		app := newArcIngestAppConfirm(&stubMerkleProofHandler{}, "", st.query, ev.evict)
+		h, q := &stubMerkleProofHandler{}, &stubQueue{}
+		app := newArcIngestAppEvict(h, "", q)
 		req := httptest.NewRequest(http.MethodPost, "/arc-ingest", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		resp := doRequest(t, app, req)
-		if resp.StatusCode != fiber.StatusAccepted || ev.calls != 0 || st.calls != 0 {
-			t.Errorf("%s: status %d, evictions %d, Arcade queries %d; want 202 with neither", body, resp.StatusCode, ev.calls, st.calls)
+		if resp.StatusCode != fiber.StatusAccepted || q.calls != 1 || h.calls != 0 {
+			t.Errorf("%s: status %d, queued %d, proofs %d; want 202, queued once, no proof", body, resp.StatusCode, q.calls, h.calls)
 		}
 	}
 }
 
-// A REJECTED callback evicts only once Arcade's own record confirms a final rejection with no sign of a block. Any
-// other answer keeps the transaction and is acknowledged (200), so Arcade stops re-delivering a callback its own state
-// has moved past.
-func TestArcIngestEvictsOnlyWhatArcadeConfirmsRejected(t *testing.T) {
-	kept := []arcade.TxStatus{
-		{TxStatus: "MINED", BlockHash: "bh", MerklePath: "fe00"},
-		{TxStatus: "IMMUTABLE"},
-		{TxStatus: "REJECTED", MerklePath: "fe00"},
-		{TxStatus: "REJECTED", BlockHash: "bh"},
-		{TxStatus: "DOUBLE_SPEND_ATTEMPTED"},
-		{TxStatus: "SEEN_ON_NETWORK"},
-	}
-	for _, s := range kept {
-		ev, st := &stubEvictTx{}, &stubTxStatus{status: s}
-		app := newArcIngestAppConfirm(&stubMerkleProofHandler{}, "", st.query, ev.evict)
-		req := httptest.NewRequest(http.MethodPost, "/arc-ingest", strings.NewReader(`{"txid":"`+sampleTxidHex+`","txStatus":"REJECTED"}`))
-		req.Header.Set("Content-Type", "application/json")
-		resp := doRequest(t, app, req)
-		if resp.StatusCode != fiber.StatusOK || ev.calls != 0 || st.calls != 1 {
-			t.Fatalf("Arcade %+v: status %d, evictions %d, queries %d; want 200, no eviction, one query", s, resp.StatusCode, ev.calls, st.calls)
-		}
-		body := decodeJSON(t, resp)
-		data, _ := body["data"].(map[string]any)
-		if body["message"] != "Terminal status not confirmed by Arcade; transaction kept" || data["txid"] != sampleTxidHex || data["arcadeStatus"] != s.TxStatus {
-			t.Fatalf("Arcade %+v: body %v", s, body)
-		}
-	}
+// A MINED report (or any merkle path) for a transaction this overlay evicted is an alert: the eviction was wrong and
+// needs an operator (nothing un-evicts automatically). The proof is still handed on as before.
+func TestArcIngestMinedAfterEvictionAlerts(t *testing.T) {
+	var logs strings.Builder
+	log.SetOutput(&logs)
+	defer log.SetOutput(os.Stderr)
 
-	ev, st := &stubEvictTx{}, &stubTxStatus{status: arcade.TxStatus{TxStatus: "REJECTED", ExtraInfo: "missing inputs"}}
-	app := newArcIngestAppConfirm(&stubMerkleProofHandler{}, "", st.query, ev.evict)
-	req := httptest.NewRequest(http.MethodPost, "/arc-ingest", strings.NewReader(`{"txid":"`+sampleTxidHex+`","txStatus":"REJECTED"}`))
+	txid, _ := chainhash.NewHashFromHex(sampleTxidHex)
+	h, q := &stubMerkleProofHandler{}, &stubQueue{evicted: true}
+	app := newArcIngestAppEvict(h, "", q)
+	req := httptest.NewRequest(http.MethodPost, "/arc-ingest", strings.NewReader(`{"txid":"`+sampleTxidHex+`","txStatus":"MINED","merklePath":"`+samplePathHex(t, txid)+`"}`))
 	req.Header.Set("Content-Type", "application/json")
-	if resp := doRequest(t, app, req); resp.StatusCode != fiber.StatusOK || ev.calls != 1 {
-		t.Fatalf("confirmed rejection: status %d, evictions %d; want 200 and one eviction", resp.StatusCode, ev.calls)
+	if resp := doRequest(t, app, req); resp.StatusCode != fiber.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
-}
+	if q.asked != 1 || h.calls != 1 {
+		t.Fatalf("evicted asked %d, proofs %d; want 1 and 1", q.asked, h.calls)
+	}
+	if !strings.Contains(logs.String(), "ALERT") || !strings.Contains(logs.String(), sampleTxidHex) {
+		t.Fatalf("log = %q, want an ALERT naming the txid", logs.String())
+	}
 
-// Failing to confirm is retryable (503) and never an eviction; so is having no way to ask.
-func TestArcIngestUnconfirmableRejectionIs503(t *testing.T) {
-	cases := map[string]TxStatusQuery{
-		"Arcade unreachable": (&stubTxStatus{err: errors.New("dial tcp: timeout")}).query,
-		"no status query":    nil,
+	logs.Reset()
+	q.evicted = false
+	req = httptest.NewRequest(http.MethodPost, "/arc-ingest", strings.NewReader(`{"txid":"`+sampleTxidHex+`","txStatus":"MINED","merklePath":"`+samplePathHex(t, txid)+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	if resp := doRequest(t, app, req); resp.StatusCode != fiber.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
-	for name, q := range cases {
-		ev := &stubEvictTx{}
-		app := newArcIngestAppConfirm(&stubMerkleProofHandler{}, "", q, ev.evict)
-		req := httptest.NewRequest(http.MethodPost, "/arc-ingest", strings.NewReader(`{"txid":"`+sampleTxidHex+`","txStatus":"REJECTED"}`))
-		req.Header.Set("Content-Type", "application/json")
-		resp := doRequest(t, app, req)
-		if resp.StatusCode != fiber.StatusServiceUnavailable || ev.calls != 0 {
-			t.Fatalf("%s: status %d, evictions %d; want 503 and none", name, resp.StatusCode, ev.calls)
-		}
+	if strings.Contains(logs.String(), "ALERT") {
+		t.Fatalf("an alert for a transaction that was not evicted: %q", logs.String())
 	}
 }
 
@@ -486,7 +393,7 @@ func TestArcIngestRouteAbsentWhenArcadeDisabled(t *testing.T) {
 
 func TestArcIngestRoutePresentWhenArcadeEnabled(t *testing.T) {
 	h := &stubMerkleProofHandler{}
-	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithArcade(h, "callback-token", nil, nil))
+	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithArcade(h, "callback-token", nil))
 
 	req := httptest.NewRequest(http.MethodPost, "/arc-ingest", strings.NewReader(`{"txid":"`+sampleTxidHex+`","txStatus":"SENT_TO_NETWORK"}`))
 	req.Header.Set("Content-Type", "application/json")
@@ -507,8 +414,8 @@ func TestArcIngestRoutePresentWhenArcadeEnabled(t *testing.T) {
 // serves normally.
 func TestArcIngestRouteAbsentWhenCallbackTokenIsEmpty(t *testing.T) {
 	h := &stubMerkleProofHandler{}
-	evict := &stubEvictTx{}
-	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithArcade(h, "", nil, evict.evict))
+	evict := &stubQueue{}
+	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithArcade(h, "", evict))
 
 	req := httptest.NewRequest(http.MethodPost, "/arc-ingest", strings.NewReader(`{"txid":"`+sampleTxidHex+`","txStatus":"REJECTED"}`))
 	req.Header.Set("Content-Type", "application/json")
@@ -542,8 +449,8 @@ func TestArcIngestRefusesATxidThatIsNot64Hex(t *testing.T) {
 	for name, bad := range cases {
 		t.Run(name, func(t *testing.T) {
 			h := &stubMerkleProofHandler{}
-			ev := &stubEvictTx{}
-			app := newArcIngestAppEvict(h, "", ev.evict)
+			ev := &stubQueue{}
+			app := newArcIngestAppEvict(h, "", ev)
 			for _, body := range []string{
 				`{"txid":"` + bad + `","txStatus":"REJECTED"}`,
 				`{"txid":"` + bad + `","txStatus":"MINED","merklePath":"deadbeef"}`,
@@ -569,8 +476,8 @@ func TestArcIngestRefusesATxidThatIsNot64Hex(t *testing.T) {
 // An upper-case txid is accepted and lowercased before anything uses it, as
 // on TS — the admission record is keyed by the lowercase txid.
 func TestArcIngestLowercasesTheTxid(t *testing.T) {
-	ev := &stubEvictTx{}
-	app := newArcIngestAppEvict(&stubMerkleProofHandler{}, "", ev.evict)
+	ev := &stubQueue{}
+	app := newArcIngestAppEvict(&stubMerkleProofHandler{}, "", ev)
 	upper := strings.ToUpper(strings.Repeat("ab", 32))
 	req := httptest.NewRequest(http.MethodPost, "/arc-ingest", strings.NewReader(`{"txid":"`+upper+`","txStatus":"REJECTED"}`))
 	req.Header.Set("Content-Type", "application/json")
@@ -579,7 +486,7 @@ func TestArcIngestLowercasesTheTxid(t *testing.T) {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
 	if len(ev.gotTxids) != 1 || ev.gotTxids[0] != strings.Repeat("ab", 32) {
-		t.Fatalf("evicted %v, want the lowercase txid", ev.gotTxids)
+		t.Fatalf("queued %v, want the lowercase txid", ev.gotTxids)
 	}
 	data, _ := decodeJSON(t, resp)["data"].(map[string]any)
 	if data["txid"] != strings.Repeat("ab", 32) {
@@ -596,7 +503,7 @@ func TestArcIngestBoundsTheReasonTo256UTF16Units(t *testing.T) {
 		"bmp multi-byte": strings.Repeat("é", 2000),
 	} {
 		t.Run(name, func(t *testing.T) {
-			app := newArcIngestAppEvict(&stubMerkleProofHandler{}, "", (&stubEvictTx{}).evict)
+			app := newArcIngestAppEvict(&stubMerkleProofHandler{}, "", &stubQueue{})
 			payload, _ := json.Marshal(map[string]string{"txid": sampleTxidHex, "txStatus": "REJECTED", "extraInfo": extra})
 			req := httptest.NewRequest(http.MethodPost, "/arc-ingest", strings.NewReader(string(payload)))
 			req.Header.Set("Content-Type", "application/json")
@@ -639,7 +546,7 @@ func TestEvictionReasonCutRespectsSurrogatePairs(t *testing.T) {
 
 // With no extraInfo the reason is the status alone; with neither it is empty.
 func TestArcIngestReasonWithoutExtraInfo(t *testing.T) {
-	app := newArcIngestAppEvict(&stubMerkleProofHandler{}, "", (&stubEvictTx{}).evict)
+	app := newArcIngestAppEvict(&stubMerkleProofHandler{}, "", &stubQueue{})
 	req := httptest.NewRequest(http.MethodPost, "/arc-ingest", strings.NewReader(`{"txid":"`+sampleTxidHex+`","txStatus":"REJECTED"}`))
 	req.Header.Set("Content-Type", "application/json")
 	data, _ := decodeJSON(t, doRequest(t, app, req))["data"].(map[string]any)

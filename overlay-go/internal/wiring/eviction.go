@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 
 	"github.com/sirdeggen/mandala/overlay-go/internal/enginestore"
 	"github.com/sirdeggen/mandala/overlay-go/internal/maintenance"
@@ -28,9 +29,21 @@ type evictError struct {
 func (e *evictError) Error() string { return e.msg }
 func (e *evictError) Unwrap() error { return e.cause }
 
-// evictTx is the /arc-ingest terminal-status eviction (TT §6.5): the exact inverse of admission for inputs, per topic,
-// taking the transaction's admitted descendants with it (evictWithDescendants). The whole run holds the reconcile lock
-// and then the submit gate exclusively; this is the only place eviction takes them. Per transaction (evictOnce):
+// errOnChainEvidence: a transaction in the closure carries a stored merkle proof, so the eviction is refused whole.
+var errOnChainEvidence = errors.New("on-chain evidence")
+
+// evictPlan sees the closure (children first, the root last) under the locks, before anything is evicted. An error
+// stops the run with nothing changed; the eviction worker uses it to refuse a closure it has not checked and to record
+// its decision durably before the first evictOnce.
+type evictPlan func(ctx context.Context, closure []string) error
+
+// evictTx is the terminal-status eviction (TT §6.5): the exact inverse of admission for inputs, per topic, over root
+// and every admitted transaction standing on its outputs. It is the only place eviction takes the locks (the reconcile
+// lock, then the submit gate, exclusively), held across the closure computation, the plan and the evictions, so no
+// submit can add a descendant in between. Before the plan, a closure holding a transaction with a stored merkle proof
+// is refused (errOnChainEvidence). recorded is a closure decided earlier (nil for a first run); see evictionClosure.
+//
+// Per transaction, children first (evictOnce):
 //  1. read the admission record (fails closed: an unreadable record means we do not know what to restore);
 //  2. unless already evicted, unmark every engine-side spend by this txid (all topics) and restore the owner rows of
 //     its inputs from the owner journal, per journal row and only where the engine shows the coin live again on that
@@ -43,12 +56,30 @@ func (e *evictError) Unwrap() error { return e.cause }
 //  6. delete its applied records on every topic;
 //  7. purge its history rows and refold every token they touched.
 //
-// Steps 3–7 run on a repeat callback too (all idempotent), so a retry after any failure converges.
-func evictTx(d evictDeps) func(ctx context.Context, txid string) (mandala.EvictionOutcome, error) {
-	return func(ctx context.Context, txid string) (mandala.EvictionOutcome, error) {
+// Steps 3–7 run on a repeat too (all idempotent), so re-running a recorded closure after any failure converges.
+//
+// Why cascade rather than refuse: a transaction finally rejected (as the worker establishes before calling this) can
+// never be mined, and neither can anything spending its outputs. Leaving such a descendant admitted keeps its outputs
+// live on top of outputs that no longer exist while root's inputs are handed back, so the same value is live twice
+// (the descendant's outputs, and whatever spends the restored inputs next). Refusing instead would keep root's outputs
+// live forever, an overlay state no chain can match.
+func evictTx(d evictDeps) func(ctx context.Context, root string, recorded []string, plan evictPlan) (mandala.EvictionOutcome, error) {
+	return func(ctx context.Context, root string, recorded []string, plan evictPlan) (mandala.EvictionOutcome, error) {
 		var out mandala.EvictionOutcome
 		run := func(ctx context.Context) error {
-			o, err := evictWithDescendants(ctx, d, txid)
+			closure, err := evictionClosure(ctx, d, root, recorded)
+			if err != nil {
+				return &evictError{msg: fmt.Sprintf("could not find the transactions spending the outputs of %s; retry", root), cause: err}
+			}
+			if err := refuseOnChain(ctx, d.es, closure); err != nil {
+				return err
+			}
+			if plan != nil {
+				if err := plan(ctx, closure); err != nil {
+					return err
+				}
+			}
+			o, err := evictClosure(ctx, d, closure)
 			out = o
 			return err
 		}
@@ -59,42 +90,93 @@ func evictTx(d evictDeps) func(ctx context.Context, txid string) (mandala.Evicti
 		err := d.quiesce(ctx, run)
 		var busy *maintenance.BusyError
 		if errors.As(err, &busy) {
-			return mandala.EvictionOutcome{}, &evictError{msg: fmt.Sprintf("the overlay is busy with maintenance, so %s could not be evicted; retry", txid), cause: err}
+			return mandala.EvictionOutcome{}, &evictError{msg: fmt.Sprintf("the overlay is busy with maintenance, so %s could not be evicted; retry", root), cause: err}
 		}
 		return out, err
 	}
 }
 
-// evictWithDescendants evicts every transaction that stands on txid's outputs, children before parents, and then txid
-// itself; the outcome is txid's own.
-//
-// Why cascade rather than refuse: eviction runs only for a final rejection Arcade has confirmed, so txid can never be
-// mined, and neither can anything spending its outputs. Leaving such a descendant admitted keeps its outputs live on
-// top of outputs that no longer exist while txid's inputs are handed back, so the same value is live twice (the
-// descendant's outputs, and whatever spends the restored inputs next). Refusing the eviction instead would keep txid's
-// outputs live forever, an overlay state no chain can match. Evicting the descendants the same way (inputs restored,
-// stamped, rows retired, outputs and applied records deleted, history purged) leaves the live set equal to what can be
-// on chain. Descendants are not confirmed with Arcade one by one: none can be mined while txid is finally rejected.
-//
-// Order is what makes a retry converge: txid's outputs are deleted only after every descendant is fully evicted, and
-// as long as they exist their spend marks and consumedBy name the descendants (enginestore.SpendersOf), even one whose
-// eviction failed after releasing its own marks. A descendant that fails stops the run before txid is touched, and the
-// 503 brings the callback back.
-func evictWithDescendants(ctx context.Context, d evictDeps, txid string) (mandala.EvictionOutcome, error) {
-	descendants, err := descendantsChildrenFirst(ctx, d, txid)
-	if err != nil {
-		return mandala.EvictionOutcome{}, &evictError{msg: fmt.Sprintf("could not find the transactions spending the outputs of %s; retry", txid), cause: err}
+// refuseOnChain fails with errOnChainEvidence when any transaction in closure has a stored validated (or immutable)
+// merkle proof: the engine's own evidence that it is in a block, which no Arcade answer overrides.
+func refuseOnChain(ctx context.Context, es *enginestore.Store, closure []string) error {
+	for _, txid := range closure {
+		has, err := es.HasMerkleProof(ctx, txid)
+		if err != nil {
+			return &evictError{msg: fmt.Sprintf("could not read the merkle proof state of %s; retry", txid), cause: err}
+		}
+		if has {
+			return fmt.Errorf("%w: %s has a stored merkle proof, so the closure of %s is not evicted", errOnChainEvidence, txid, closure[len(closure)-1])
+		}
 	}
-	for _, desc := range descendants {
+	return nil
+}
+
+// evictClosure evicts closure in order (children first) and returns the root's (last) outcome. A descendant that
+// fails stops the run before its parents are touched.
+func evictClosure(ctx context.Context, d evictDeps, closure []string) (mandala.EvictionOutcome, error) {
+	root := closure[len(closure)-1]
+	for _, desc := range closure[:len(closure)-1] {
 		o, err := evictOnce(ctx, d, desc)
 		if err != nil {
-			return mandala.EvictionOutcome{}, &evictError{msg: fmt.Sprintf("could not evict %s, which descends from %s: %v", desc, txid, err), cause: err}
+			return mandala.EvictionOutcome{}, &evictError{msg: fmt.Sprintf("could not evict %s, which descends from %s: %v", desc, root, err), cause: err}
 		}
 		if !o.AlreadyEvicted {
-			log.Printf("wiring: evicted %s with %s, whose outputs it spends (outpoints=%d tokenRows=%d)", desc, txid, o.RestoredOutpoints, o.RestoredTokenRows)
+			log.Printf("wiring: evicted %s with %s, from whose outputs it descends (outpoints=%d tokenRows=%d)", desc, root, o.RestoredOutpoints, o.RestoredTokenRows)
 		}
 	}
-	return evictOnce(ctx, d, txid)
+	return evictOnce(ctx, d, root)
+}
+
+// evictionClosure lists root's admitted descendants children first, then root. It takes no lock (the eviction worker
+// computes it before deciding, to check each member with Arcade) and evictTx recomputes it under the locks.
+//
+// With recorded (a closure decided and persisted earlier) the result is every descendant found now that recorded does
+// not hold, in walk order, followed by recorded as it stands. A retry therefore never depends on what the failed run
+// already cleared: recorded keeps every member it decided on, in its children-first order. Anything found now and not
+// recorded was admitted after the decision, so it can only be a child, never a parent, of a recorded member, and goes
+// first.
+func evictionClosure(ctx context.Context, d evictDeps, root string, recorded []string) ([]string, error) {
+	found, err := descendantsChildrenFirst(ctx, d, root)
+	if err != nil {
+		return nil, err
+	}
+	if len(recorded) == 0 {
+		return append(found, root), nil
+	}
+	known := make(map[string]bool, len(recorded))
+	for _, txid := range recorded {
+		known[txid] = true
+	}
+	out := make([]string, 0, len(found)+len(recorded))
+	for _, txid := range found {
+		if !known[txid] {
+			out = append(out, txid)
+		}
+	}
+	return append(out, recorded...), nil
+}
+
+// spendersOf is the union of what the engine knows (spend marks and consumedBy on txid's outputs,
+// enginestore.SpendersOf) and what the admission records know (restore snapshots naming an outpoint of txid,
+// mandala.Store.SpendersByRestore). The records cover what the engine cannot: a spender whose marks an eviction
+// released, one that admitted no outputs (no consumedBy), and one spending an output of txid no topic admitted.
+func spendersOf(ctx context.Context, d evictDeps, txid string) ([]string, error) {
+	engine, err := d.es.SpendersOf(ctx, txid)
+	if err != nil {
+		return nil, err
+	}
+	records, err := d.store.SpendersByRestore(ctx, txid)
+	if err != nil {
+		return nil, err
+	}
+	out := engine
+	for _, t := range records {
+		if !slices.Contains(out, t) {
+			out = append(out, t)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
 }
 
 // descendantsChildrenFirst walks the spenders of root's outputs, and of theirs, depth first, and lists them in post
@@ -106,7 +188,7 @@ func descendantsChildrenFirst(ctx context.Context, d evictDeps, root string) ([]
 		spenders []string
 		next     int
 	}
-	rootSpenders, err := d.es.SpendersOf(ctx, root)
+	rootSpenders, err := spendersOf(ctx, d, root)
 	if err != nil {
 		return nil, err
 	}
@@ -128,7 +210,7 @@ func descendantsChildrenFirst(ctx context.Context, d evictDeps, root string) ([]
 			continue
 		}
 		seen[child] = true
-		spenders, err := d.es.SpendersOf(ctx, child)
+		spenders, err := spendersOf(ctx, d, child)
 		if err != nil {
 			return nil, err
 		}
@@ -185,4 +267,11 @@ func evictOnce(ctx context.Context, d evictDeps, txid string) (mandala.EvictionO
 		return out, &evictError{msg: fmt.Sprintf("could not refold the tokens touched by %s; retry", txid), cause: err}
 	}
 	return out, nil
+}
+
+// directEvict is App.EvictTx: evictTx with no recorded closure and no plan.
+func directEvict(evict func(ctx context.Context, root string, recorded []string, plan evictPlan) (mandala.EvictionOutcome, error)) func(ctx context.Context, txid string) (mandala.EvictionOutcome, error) {
+	return func(ctx context.Context, txid string) (mandala.EvictionOutcome, error) {
+		return evict(ctx, txid, nil, nil)
+	}
 }

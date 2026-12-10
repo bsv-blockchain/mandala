@@ -49,11 +49,11 @@ func New(app *wiring.App) *fiber.App {
 		opts = append(opts, WithReadiness(app.OwnerIndex.Readiness))
 	}
 	if app.ArcadeEnabled {
-		var evict EvictTx
-		if app.EvictTx != nil {
-			evict = app.EvictTx
+		var queue EvictionQueue
+		if app.Evictions != nil {
+			queue = app.Evictions
 		}
-		opts = append(opts, WithArcade(app.Engine, app.ArcadeCallbackToken, app.ArcadeTxStatus, evict))
+		opts = append(opts, WithArcade(app.Engine, app.ArcadeCallbackToken, queue))
 	}
 	return newServer(app.Engine, app.Engine, app.Store, func(ctx context.Context) error {
 		return app.Mongo.Client().Ping(ctx, nil)
@@ -65,8 +65,7 @@ type serverOptions struct {
 	arcadeEnabled       bool
 	merkleHandler       MerkleProofHandler
 	arcCallbackToken    string
-	evictTx             EvictTx
-	txStatus            TxStatusQuery
+	evictionQueue       EvictionQueue
 	prepareCompensation PrepareSubmitCompensation
 	admissionSigner     mandala.AdmissionSigner
 	admissionRecorder   AdmissionRecorder
@@ -91,15 +90,14 @@ func WithOutputBeefWhere(f OutputBeefWhereFunc) ServerOption {
 	return func(o *serverOptions) { o.outputBeefWhere = f }
 }
 
-// WithArcade mounts POST /arc-ingest (only with a non-empty callback token). status confirms a terminal status with
-// Arcade before evict runs; without it a terminal status is never evicted (503, retryable).
-func WithArcade(handler MerkleProofHandler, callbackToken string, status TxStatusQuery, evict EvictTx) ServerOption {
+// WithArcade mounts POST /arc-ingest (only with a non-empty callback token). queue receives terminal and doubtful
+// statuses for the eviction worker; without it a terminal status is log-only.
+func WithArcade(handler MerkleProofHandler, callbackToken string, queue EvictionQueue) ServerOption {
 	return func(o *serverOptions) {
 		o.arcadeEnabled = true
 		o.merkleHandler = handler
 		o.arcCallbackToken = callbackToken
-		o.evictTx = evict
-		o.txStatus = status
+		o.evictionQueue = queue
 	}
 }
 
@@ -188,7 +186,7 @@ func newServer(submitter Submitter, lookuper Lookuper, store AdminStore, ping Pi
 		if o.arcCallbackToken == "" {
 			log.Printf("arc-ingest: NOT mounted — ARCADE_CALLBACK_TOKEN is empty; merkle-proof ingestion and terminal-status eviction are disabled until it is set")
 		} else {
-			registerArcIngestRoutes(f, o.merkleHandler, o.arcCallbackToken, o.txStatus, o.evictTx)
+			registerArcIngestRoutes(f, o.merkleHandler, o.arcCallbackToken, o.evictionQueue)
 		}
 	}
 	f.Use(notFoundMiddleware)

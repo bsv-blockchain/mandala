@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -42,6 +43,25 @@ func TestLoadConfigArcadeCallbackTokenDefaultsEmpty(t *testing.T) {
 	cfg, err := loadConfig(envMap(requiredEnv()))
 	if err != nil || cfg.ArcadeCallbackToken != "" {
 		t.Fatalf("cfg.ArcadeCallbackToken = %q, err %v", cfg.ArcadeCallbackToken, err)
+	}
+}
+
+// EVICTION_SETTLE_DELAY is a Go duration; unset leaves the worker's default (0); anything else is refused.
+func TestLoadConfigEvictionSettleDelay(t *testing.T) {
+	cfg, err := loadConfig(envMap(requiredEnv()))
+	if err != nil || cfg.EvictionSettleDelay != 0 {
+		t.Fatalf("unset: %v, %v", cfg.EvictionSettleDelay, err)
+	}
+	vars := requiredEnv()
+	vars["EVICTION_SETTLE_DELAY"] = "90s"
+	if cfg, err := loadConfig(envMap(vars)); err != nil || cfg.EvictionSettleDelay != 90*time.Second {
+		t.Fatalf("90s: %v, %v", cfg.EvictionSettleDelay, err)
+	}
+	for _, bad := range []string{"ten minutes", "-1m", "0"} {
+		vars["EVICTION_SETTLE_DELAY"] = bad
+		if _, err := loadConfig(envMap(vars)); err == nil || !strings.Contains(err.Error(), "EVICTION_SETTLE_DELAY") {
+			t.Fatalf("%q: err %v, want a refusal naming the variable", bad, err)
+		}
 	}
 }
 

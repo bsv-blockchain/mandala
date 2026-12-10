@@ -3,6 +3,7 @@ package arcade
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,9 +11,12 @@ import (
 	"time"
 )
 
-// StatusQueryTimeout bounds one GET /tx/{txid} when NewStatusClient builds its own client. The query runs inside an
-// /arc-ingest callback, before eviction takes the maintenance gate, so a hung Arcade must not hold the callback open.
-const StatusQueryTimeout = 10 * time.Second
+// StatusQueryTimeout bounds one GET /tx/{txid} when NewStatusClient builds its own client. The eviction worker asks once
+// per transaction it decides on; a slow Arcade fails fast and is retried on the worker's next pass.
+const StatusQueryTimeout = 3 * time.Second
+
+// ErrNotFound is Status's answer for a txid Arcade does not know (404).
+var ErrNotFound = errors.New("arcade: transaction not known")
 
 // maxStatusBody caps the GET /tx/{txid} body read; a status document is a few hundred bytes plus a merkle path.
 const maxStatusBody = 1 << 20
@@ -27,11 +31,47 @@ type TxStatus struct {
 	MerklePath string `json:"merklePath"`
 }
 
-// FinallyRejected reports whether Arcade's own record says the transaction can never be mined: a final-rejection
-// status (IsTerminalStatus) and no sign of a block (no blockHash, no merklePath). It is what eviction requires before
-// unwinding anything; every other answer keeps the transaction.
-func (s TxStatus) FinallyRejected() bool {
-	return IsTerminalStatus(s.TxStatus) && s.BlockHash == "" && s.MerklePath == ""
+// Verdict is what one GET /tx/{txid} answer says about whether the transaction can still be mined.
+type Verdict int
+
+const (
+	// Undecided: in flight, retrying, a double-spend attempt, an orphan or a stale-block answer; ask again later.
+	Undecided Verdict = iota
+	// Rejected: a final rejection (IsTerminalStatus) with no blockHash and no merklePath.
+	Rejected
+	// Alive: positive evidence the network accepted or mined it (a block, a merkle path, ACCEPTED_BY_NETWORK, a SEEN_*
+	// status that is not an orphan, STUMP_PROCESSING, MINED, IMMUTABLE).
+	Alive
+)
+
+func (v Verdict) String() string {
+	switch v {
+	case Rejected:
+		return "rejected"
+	case Alive:
+		return "alive"
+	}
+	return "undecided"
+}
+
+// Verdict classifies the answer. One Rejected read is not proof the transaction can never be mined (peers disagree,
+// and Arcade's record can move from REJECTED back to SEEN/MINED); the eviction worker requires Rejected on two reads a
+// settle delay apart.
+func (s TxStatus) Verdict() Verdict {
+	if s.BlockHash != "" || s.MerklePath != "" {
+		return Alive
+	}
+	upper := strings.ToUpper(s.TxStatus)
+	switch {
+	case IsDoubtfulStatus(s.TxStatus, s.ExtraInfo):
+		return Undecided
+	case IsTerminalStatus(upper):
+		return Rejected
+	case upper == "MINED" || upper == "IMMUTABLE" || upper == "STUMP_PROCESSING" || upper == "ACCEPTED_BY_NETWORK" ||
+		strings.HasPrefix(upper, "SEEN_"):
+		return Alive
+	}
+	return Undecided
 }
 
 // StatusClient reads a transaction's current status from Arcade (GET {baseURL}/tx/{txid}). It is separate from the
@@ -52,8 +92,7 @@ func NewStatusClient(baseURL, apiKey string, client *http.Client) *StatusClient 
 }
 
 // Status returns Arcade's current record of txid (64 lowercase hex). Only a 200 whose JSON names the same txid is an
-// answer; anything else (404 included: Arcade does not know the transaction it just called back about) is an error,
-// so a caller deciding whether to evict fails closed.
+// answer; a 404 is ErrNotFound; anything else is an error, so a caller deciding whether to evict fails closed.
 func (c *StatusClient) Status(ctx context.Context, txid string) (TxStatus, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/tx/"+txid, nil)
 	if err != nil {
@@ -71,6 +110,9 @@ func (c *StatusClient) Status(ctx context.Context, txid string) (TxStatus, error
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxStatusBody))
 	if err != nil {
 		return TxStatus{}, fmt.Errorf("arcade: status of %s: %w", txid, err)
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return TxStatus{}, fmt.Errorf("%w: %s", ErrNotFound, txid)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return TxStatus{}, fmt.Errorf("arcade: status of %s: HTTP %d", txid, resp.StatusCode)

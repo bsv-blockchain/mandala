@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sirdeggen/mandala/overlay-go/internal/mandalatest"
 	"github.com/sirdeggen/mandala/overlay-go/internal/testmongo"
@@ -62,6 +63,7 @@ func newArcadeFlowApp(t *testing.T, nodeName string) (*flowApp, *stubArcade) {
 	cfg := flowConfig(nodeName)
 	cfg.ArcadeURL = srv.URL
 	cfg.ArcadeCallbackToken = flowCallbackToken
+	cfg.EvictionSettleDelay = time.Millisecond
 	return openFlowApp(t, cfg), arc
 }
 
@@ -87,7 +89,8 @@ func (f *flowApp) evictedAt(t *testing.T, txid string) string {
 }
 
 // A synchronous broadcast answering DOUBLE_SPEND_ATTEMPTED is not a broadcast failure: the submit is admitted and
-// nothing is compensated, since the transaction may still be mined.
+// nothing is compensated, since the transaction may still be mined; it is queued for a re-check, since Arcade may never
+// call back with the rejection that could follow.
 func TestSubmitStandsWhenArcadeAnswersDoubleSpendAttempted(t *testing.T) {
 	f, arc := newArcadeFlowApp(t, "mandala3_test_arc_flow_dsa")
 	dep, topic := f.deploy(t, "USD")
@@ -104,38 +107,58 @@ func TestSubmitStandsWhenArcadeAnswersDoubleSpendAttempted(t *testing.T) {
 	if rec, err := f.app.Store.GetAdmission(context.Background(), t1.Txid); err != nil || !rec.Admitted() {
 		t.Fatalf("admission record %+v (%v), want a final admission", rec, err)
 	}
+	if p, err := f.app.Store.GetPendingEviction(context.Background(), t1.Txid); err != nil || p == nil || p.Source != "broadcast" || p.FirstStatus != "DOUBLE_SPEND_ATTEMPTED" {
+		t.Fatalf("pending entry %+v (%v), want one queued by the broadcast", p, err)
+	}
 }
 
-// /arc-ingest through New(app): a REJECTED callback evicts only once Arcade's GET /tx/{txid} confirms it.
+// /arc-ingest through New(app): a REJECTED callback only queues; the worker evicts after two REJECTED reads of
+// Arcade's GET /tx/{txid} a settle delay apart.
 func TestArcIngestOnTheRealStackEvictsOnlyAfterArcadeConfirms(t *testing.T) {
 	f, arc := newArcadeFlowApp(t, "mandala3_test_arc_flow_confirm")
+	ctx := context.Background()
 	dep, topic := f.deploy(t, "USD")
 	iss := mandalatest.Issue(t, dep, 0, mandalatest.Issuer, mandalatest.Holder, 100)
 	f.mustPost(t, iss, topic)
 	t1 := mandalatest.Transfer(t, iss, 1, mandalatest.Receiver, 100)
 	f.mustPost(t, t1, topic)
 
-	// Unknown to Arcade: retryable, nothing evicted.
-	if code, body := f.arcIngest(t, t1.Txid, "REJECTED"); code != http.StatusServiceUnavailable || f.evictedAt(t, t1.Txid) != "" {
-		t.Fatalf("unconfirmable: %d %v (evictedAt %q), want 503 and no eviction", code, body, f.evictedAt(t, t1.Txid))
-	}
-
-	arc.set(func(a *stubArcade) { a.status[t1.Txid] = "MINED" })
-	if code, body := f.arcIngest(t, t1.Txid, "REJECTED"); code != http.StatusOK || body["message"] != "Terminal status not confirmed by Arcade; transaction kept" {
-		t.Fatalf("mined: %d %v", code, body)
+	if code, body := f.arcIngest(t, t1.Txid, "REJECTED"); code != http.StatusOK || body["message"] != "Terminal status queued for confirmation" {
+		t.Fatalf("callback: %d %v", code, body)
 	}
 	if f.evictedAt(t, t1.Txid) != "" {
-		t.Fatal("a transaction Arcade reports mined was evicted")
+		t.Fatal("the callback evicted on its own say-so")
+	}
+
+	// Unknown to Arcade: undecided, kept.
+	f.app.Evictions.RunOnce(ctx)
+	if f.evictedAt(t, t1.Txid) != "" {
+		t.Fatal("evicted a transaction Arcade does not know")
 	}
 
 	arc.set(func(a *stubArcade) { a.status[t1.Txid] = "REJECTED" })
-	if code, body := f.arcIngest(t, t1.Txid, "REJECTED"); code != http.StatusOK || body["message"] != "Terminal transaction status processed" {
-		t.Fatalf("confirmed: %d %v", code, body)
-	}
+	forceDue(t, f, t1.Txid)
+	f.app.Evictions.RunOnce(ctx)
+	time.Sleep(5 * time.Millisecond)
+	forceDue(t, f, t1.Txid)
+	f.app.Evictions.RunOnce(ctx)
 	if f.evictedAt(t, t1.Txid) == "" {
-		t.Fatal("a confirmed rejection was not evicted")
+		t.Fatal("not evicted after two REJECTED reads a settle delay apart")
 	}
-	if live, err := f.app.EngineStore.IsUnspent(context.Background(), topic, iss.Txid, 1); err != nil || !live {
+	if live, err := f.app.EngineStore.IsUnspent(ctx, topic, iss.Txid, 1); err != nil || !live {
 		t.Fatalf("the evicted transfer's input is not live again (%v)", err)
+	}
+}
+
+// forceDue makes txid's pending entry due now (the worker backs off undecided entries by minutes).
+func forceDue(t *testing.T, f *flowApp, txid string) {
+	t.Helper()
+	p, err := f.app.Store.GetPendingEviction(context.Background(), txid)
+	if err != nil || p == nil {
+		t.Fatalf("no pending entry for %s (%v)", txid, err)
+	}
+	p.NextCheckAt = time.Now().Add(-time.Second)
+	if err := f.app.Store.SavePendingEviction(context.Background(), *p); err != nil {
+		t.Fatal(err)
 	}
 }

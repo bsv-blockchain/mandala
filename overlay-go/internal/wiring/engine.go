@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"time"
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -48,6 +49,9 @@ type Config struct {
 	IssuerKeys          []string // parsed MANDALA_ISSUER_KEYS; Build fails on an empty set (manager constructor error)
 	TokenAllowlist      []string // deploy txids; meaningful only when TokenAllowlistSet
 	TokenAllowlistSet   bool
+	// EvictionSettleDelay is the least time between the two REJECTED reads of Arcade an eviction needs
+	// (EVICTION_SETTLE_DELAY; 0 means DefaultEvictionWorkerConfig's 10 minutes).
+	EvictionSettleDelay time.Duration
 }
 
 // App is the wired application: the engine, the Mandala stores, the registrar, the gates and the host seams httpapi
@@ -67,15 +71,17 @@ type App struct {
 
 	ArcadeEnabled       bool
 	ArcadeCallbackToken string
-	// ArcadeTxStatus reads Arcade's current record of a txid (GET $ARCADE_URL/tx/{txid}); /arc-ingest confirms a final
-	// rejection with it before EvictTx runs. Set only with Arcade.
-	ArcadeTxStatus func(ctx context.Context, txid string) (arcade.TxStatus, error)
+	// Evictions queues the transactions Arcade reports final-rejected or doubtful and decides, on its own timer,
+	// which to evict (EvictionWorker). Set only with Arcade; Start arms it.
+	Evictions *EvictionWorker
 
 	// PrepareSubmitCompensation snapshots a submit's inputs before Engine.Submit and returns the broadcast-failure
 	// compensation (prepareSubmitCompensation). Always set: the snapshot is also what the admission record keeps for
 	// a later eviction.
 	PrepareSubmitCompensation func(ctx context.Context, beef []byte, topics []string) (compensate func(context.Context) error, restore *mandala.RestoreSnapshot, err error)
-	// EvictTx is the /arc-ingest terminal-status eviction (evictTx). Always set.
+	// EvictTx evicts txid and its admitted descendants now (evictTx with no recorded closure and no plan), refusing a
+	// closure that holds a stored merkle proof. It asks Arcade nothing: production evictions go through Evictions,
+	// which decides first. Always set.
 	EvictTx func(ctx context.Context, txid string) (mandala.EvictionOutcome, error)
 	// AppliedAdmissionProof maps every topic with an engine applied record for txid to its admitted vouts.
 	AppliedAdmissionProof func(ctx context.Context, txid string) (map[string][]uint32, error)
@@ -257,6 +263,15 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		},
 		RebuildBalances: store.RebuildBalances,
 	})
+	evictD := evictDeps{es: es, store: store, quiesce: maintenance.ReconcileThenSubmit(reconcileLock, gate)}
+	evict := evictTx(evictD)
+	var evictions *EvictionWorker
+	if txStatus != nil {
+		evictions = newEvictionWorker(store, es, evictD, txStatus, EvictionWorkerConfig{SettleDelay: cfg.EvictionSettleDelay}, time.Now, log.Printf)
+		if b, ok := o.broadcaster.(*arcade.Broadcaster); ok {
+			b.OnNonFinal(evictions.EnqueueBroadcast)
+		}
+	}
 	app := &App{
 		Engine:                    eng,
 		Store:                     store,
@@ -270,9 +285,9 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		OwnerIndex:                ownerIndex,
 		ArcadeEnabled:             cfg.ArcadeURL != "",
 		ArcadeCallbackToken:       cfg.ArcadeCallbackToken,
-		ArcadeTxStatus:            txStatus,
 		PrepareSubmitCompensation: prepareSubmitCompensation(es, store),
-		EvictTx:                   evictTx(evictDeps{es: es, store: store, quiesce: maintenance.ReconcileThenSubmit(reconcileLock, gate)}),
+		EvictTx:                   directEvict(evict),
+		Evictions:                 evictions,
 		AppliedAdmissionProof:     appliedAdmissionProof(es),
 		FindRawTxs:                findRawTxs(es),
 		OutputBeefWhere:           es.OutputBeefWhere,
@@ -284,7 +299,8 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 }
 
 // Start runs the boot union (TT §6.2.1), then the registry's boot repair (D-21), then the boot refold + reconcile over
-// the topics it registered (before the overlay listens), then arms the 30-minute interval. A boot-union or repair
+// the topics it registered (before the overlay listens), then arms the 30-minute interval and, with Arcade, the eviction
+// worker. A boot-union or repair
 // fault fails boot; an owner-index fault only degrades readiness.
 func (a *App) Start(ctx context.Context) error {
 	if _, err := a.Tokens.Boot(ctx, a.Store.AllRegistryTokenIDs, journalTokenIDs(a.Store)); err != nil {
@@ -299,13 +315,19 @@ func (a *App) Start(ctx context.Context) error {
 	}
 	a.OwnerIndex.RunOnce(ctx)
 	a.OwnerIndex.Start(OwnerIndexInterval)
+	if a.Evictions != nil {
+		a.Evictions.Start(EvictionCheckInterval)
+	}
 	return nil
 }
 
-// Close stops the owner-index interval. It never disconnects Mongo; the caller owns the client.
+// Close stops the owner-index interval and the eviction worker. It never disconnects Mongo; the caller owns the client.
 func (a *App) Close() {
 	if a.OwnerIndex != nil {
 		a.OwnerIndex.Stop()
+	}
+	if a.Evictions != nil {
+		a.Evictions.Stop()
 	}
 }
 

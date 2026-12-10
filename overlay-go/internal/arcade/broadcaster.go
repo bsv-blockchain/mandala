@@ -18,18 +18,19 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 )
 
-// terminalStatuses are the Arcade/ARC txStatus values that are final rejections: the transaction can never be mined,
-// so a broadcast answering one failed, and an /arc-ingest callback naming one may evict.
+// terminalStatuses are the Arcade/ARC txStatus values that are final rejections: a broadcast answering one failed, and
+// an /arc-ingest callback naming one queues the transaction for eviction (after re-confirmation, see TxStatus.Verdict).
 //
 // Narrower than ArcadeProvider.ts's TERMINAL_STATUSES (which the TS overlay, never deployed, still uses through
-// isTerminalArcStatus). These are NOT final and are deliberately left out:
+// isTerminalArcStatus). These are NOT final and are deliberately left out (IsDoubtfulStatus):
 //   - MINED_IN_STALE_BLOCK: the block was orphaned by a reorg; the transaction normally goes back to the mempool and is
 //     re-mined;
-//   - any status or extraInfo naming ORPHAN: the orphan mempool resolves once the missing parent arrives;
+//   - a status naming ORPHAN (and, in IsDoubtfulStatus, an extraInfo naming one): the orphan mempool resolves once the
+//     missing parent arrives;
 //   - DOUBLE_SPEND_ATTEMPTED: ARC holds the transaction while a competitor exists, and either one may still be mined;
 //     ARC reports REJECTED once the competitor wins.
 //
-// Evicting on any of them unwound history that could still be (or already was) on chain, permanently.
+// extraInfo plays no part here: a REJECTED whose extraInfo mentions an orphan is still a rejection.
 var terminalStatuses = map[string]bool{
 	"REJECTED":  true,
 	"INVALID":   true,
@@ -38,11 +39,20 @@ var terminalStatuses = map[string]bool{
 
 // IsTerminalStatus reports whether an Arcade txStatus is a final rejection (terminalStatuses). It is shared by the
 // Broadcaster here (a 2xx answer with a final rejection is a failed broadcast, which /submit compensates) and by the
-// /arc-ingest handler in internal/httpapi (a callback with one may evict, once Arcade confirms it; see TxStatus).
-// Any other status, including the non-final ones above, is not a failure: the synchronous broadcast succeeds and the
-// submit stands.
+// /arc-ingest handler in internal/httpapi (a callback with one is queued for eviction). Any other status, including
+// the non-final ones above, is not a failure: the synchronous broadcast succeeds and the submit stands.
 func IsTerminalStatus(status string) bool {
 	return terminalStatuses[strings.ToUpper(status)]
+}
+
+// IsDoubtfulStatus reports whether an Arcade status/extraInfo pair is one of the non-final answers that may still end
+// in a rejection (DOUBLE_SPEND_ATTEMPTED, MINED_IN_STALE_BLOCK, anything naming ORPHAN). Neither the broadcast nor a
+// callback treats one as a failure; both schedule a re-check, because Arcade may never deliver the rejection that
+// follows (it delivers each status once).
+func IsDoubtfulStatus(status, extraInfo string) bool {
+	upper := strings.ToUpper(status)
+	return upper == "DOUBLE_SPEND_ATTEMPTED" || upper == "MINED_IN_STALE_BLOCK" ||
+		strings.Contains(upper, "ORPHAN") || strings.Contains(strings.ToUpper(extraInfo), "ORPHAN")
 }
 
 // IsBroadcastFailureErr reports whether err is (or wraps) the
@@ -116,6 +126,7 @@ type Broadcaster struct {
 	callbackURL   string
 	callbackToken string
 	client        *http.Client
+	onNonFinal    func(ctx context.Context, txid, status string)
 }
 
 var _ transaction.Broadcaster = (*Broadcaster)(nil)
@@ -136,6 +147,13 @@ func NewBroadcaster(baseURL, apiKey, callbackURL, callbackToken string, client *
 	}
 }
 
+// OnNonFinal registers f to hear of every broadcast Arcade answered 2xx with a doubtful status (IsDoubtfulStatus), with
+// the transaction's txid and that status. The broadcast still succeeds; f is how the overlay schedules a re-check.
+// Call it before the Broadcaster is in use.
+func (b *Broadcaster) OnNonFinal(f func(ctx context.Context, txid, status string)) {
+	b.onNonFinal = f
+}
+
 // Broadcast implements transaction.Broadcaster using context.Background().
 func (b *Broadcaster) Broadcast(tx *transaction.Transaction) (*transaction.BroadcastSuccess, *transaction.BroadcastFailure) {
 	return b.BroadcastCtx(context.Background(), tx)
@@ -145,7 +163,8 @@ func (b *Broadcaster) Broadcast(tx *transaction.Transaction) (*transaction.Broad
 // result (ArcadeProvider.ts's broadcast()): non-2xx is always a failure;
 // 2xx with a final-rejection txStatus in the body (IsTerminalStatus) is also a
 // failure; anything else 2xx, a non-final status such as
-// DOUBLE_SPEND_ATTEMPTED included, is a success.
+// DOUBLE_SPEND_ATTEMPTED included, is a success (a doubtful one is also
+// reported to OnNonFinal).
 func (b *Broadcaster) BroadcastCtx(ctx context.Context, tx *transaction.Transaction) (*transaction.BroadcastSuccess, *transaction.BroadcastFailure) {
 	payload, err := json.Marshal(map[string]string{"rawTx": rawTxForArcade(tx)})
 	if err != nil {
@@ -191,14 +210,13 @@ func (b *Broadcaster) BroadcastCtx(ctx context.Context, tx *transaction.Transact
 	}
 
 	if IsTerminalStatus(data.TxStatus) {
-		code := data.TxStatus
-		if code == "" {
-			code = "UNKNOWN"
-		}
 		return nil, &transaction.BroadcastFailure{
-			Code:        code,
+			Code:        data.TxStatus,
 			Description: strings.TrimSpace(data.TxStatus + " " + data.ExtraInfo),
 		}
+	}
+	if b.onNonFinal != nil && IsDoubtfulStatus(data.TxStatus, data.ExtraInfo) {
+		b.onNonFinal(ctx, tx.TxID().String(), data.TxStatus)
 	}
 
 	txid := data.Txid

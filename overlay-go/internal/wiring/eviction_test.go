@@ -353,7 +353,7 @@ func TestEvictBusyGateStampsNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
-	evict := evictTx(evictDeps{es: app.EngineStore, store: app.Store, quiesce: maintenance.ReconcileThenSubmit(lock, gate)})
+	evict := directEvict(evictTx(evictDeps{es: app.EngineStore, store: app.Store, quiesce: maintenance.ReconcileThenSubmit(lock, gate)}))
 
 	_, err = evict(ctx, t1.Txid)
 	want := fmt.Sprintf("the overlay is busy with maintenance, so %s could not be evicted; retry", t1.Txid)
