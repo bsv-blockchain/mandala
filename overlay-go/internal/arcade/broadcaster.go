@@ -14,9 +14,16 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
 )
+
+// DefaultBroadcastTimeout bounds one POST /tx when NewBroadcaster builds its own client. The engine calls Broadcast
+// without a context (go-overlay-services v1.3.7 broadcastIfNeeded), so this is the only bound on a hung Arcade: without
+// it the submit pins its maintenance-gate slot and the next exclusive section fails with BusyError (S10). A timeout
+// is a *transaction.BroadcastFailure like any other, so /submit runs the broadcast-failure compensation.
+const DefaultBroadcastTimeout = 30 * time.Second
 
 // terminalStatuses mirrors ArcadeProvider.ts's TERMINAL_STATUSES set: Arcade
 // txStatus values that will never resolve to a successful broadcast, so the
@@ -116,10 +123,10 @@ var _ transaction.Broadcaster = (*Broadcaster)(nil)
 
 // NewBroadcaster builds an Arcade-backed Broadcaster. apiKey, callbackURL
 // and callbackToken are optional (empty string omits the corresponding
-// header); client defaults to http.DefaultClient when nil.
+// header); a nil client gets one with DefaultBroadcastTimeout.
 func NewBroadcaster(baseURL, apiKey, callbackURL, callbackToken string, client *http.Client) *Broadcaster {
 	if client == nil {
-		client = http.DefaultClient
+		client = &http.Client{Timeout: DefaultBroadcastTimeout}
 	}
 	return &Broadcaster{
 		baseURL:       strings.TrimRight(baseURL, "/"),
@@ -130,7 +137,7 @@ func NewBroadcaster(baseURL, apiKey, callbackURL, callbackToken string, client *
 	}
 }
 
-// Broadcast implements transaction.Broadcaster using context.Background().
+// Broadcast implements transaction.Broadcaster using context.Background(); the client's timeout bounds it.
 func (b *Broadcaster) Broadcast(tx *transaction.Transaction) (*transaction.BroadcastSuccess, *transaction.BroadcastFailure) {
 	return b.BroadcastCtx(context.Background(), tx)
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
@@ -18,6 +19,10 @@ type chaintracksHeader struct {
 	Hash       string `json:"hash"`
 	MerkleRoot string `json:"merkleRoot"`
 }
+
+// DefaultChaintracksTimeout bounds one header or height request when NewChaintracks builds its own client. The engine
+// passes the submit's context to IsValidRootForHeight, and this caps each call within it (S10).
+const DefaultChaintracksTimeout = 10 * time.Second
 
 // Chaintracks is a go-chaintracks-compatible HTTP client implementing
 // go-sdk's chaintracker.ChainTracker — the Go mirror of
@@ -33,10 +38,10 @@ var _ chaintracker.ChainTracker = (*Chaintracks)(nil)
 // (e.g. baseURL "https://arcade.example/chaintracks", prefix "/v2"). A
 // trailing slash on baseURL and a missing/trailing slash on prefix are
 // normalized the same way ChaintracksProvider.ts's trimUrl/trimPrefix do;
-// client defaults to http.DefaultClient when nil.
+// a nil client gets one with DefaultChaintracksTimeout.
 func NewChaintracks(baseURL, prefix string, client *http.Client) *Chaintracks {
 	if client == nil {
-		client = http.DefaultClient
+		client = &http.Client{Timeout: DefaultChaintracksTimeout}
 	}
 	return &Chaintracks{
 		baseURL: trimTrailingSlash(baseURL) + normalizePrefix(prefix),
