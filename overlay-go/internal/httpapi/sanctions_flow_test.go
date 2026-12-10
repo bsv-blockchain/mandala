@@ -2,8 +2,10 @@ package httpapi
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -51,6 +53,12 @@ func TestSubmitScreensAgainstTheSanctionsFile(t *testing.T) {
 	status, body = f.post(t, xfer, topic)
 	if status != http.StatusServiceUnavailable || body["code"] != CodeUnavailable || body["retryable"] != true {
 		t.Fatalf("malformed list: %d %v", status, body)
+	}
+
+	resp := doRequest(t, f.srv, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
+	if got := string(readRawBody(t, resp)); resp.StatusCode != http.StatusOK ||
+		!strings.Contains(got, `{"name":"mandala-sanctions-list","status":"degraded","message":"sanctions list malformed"}`) {
+		t.Fatalf("readiness with a malformed list: %d %s", resp.StatusCode, got)
 	}
 
 	writeSanctionsFile(t, path, `[]`, 3)

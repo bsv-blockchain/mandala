@@ -67,6 +67,8 @@ type App struct {
 	ReconcileLock *maintenance.Gate
 	// OwnerIndex runs the boot and interval refold + reconcile and answers the readiness check.
 	OwnerIndex *OwnerIndexMaintenance
+	// Sanctions is the SANCTIONS_LIST_FILE screen (nil when none is configured); it answers a readiness check.
+	Sanctions *SanctionsList
 
 	ArcadeEnabled       bool
 	ArcadeCallbackToken string
@@ -157,12 +159,13 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 
 	// The sanctions list is read before Mongo, so a bad file stops the boot naming the variable.
 	var screening mandala.ScreeningProvider = mandala.NoSanctions{}
+	var sanctions *SanctionsList
 	if cfg.SanctionsListFile != "" {
 		list, err := NewSanctionsList(cfg.SanctionsListFile)
 		if err != nil {
 			return nil, fmt.Errorf("wiring: %w", err)
 		}
-		screening = list
+		screening, sanctions = list, list
 	}
 
 	client, err := mongo.Connect(options.Client().ApplyURI(cfg.MongoURL))
@@ -276,6 +279,7 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		Gate:                      gate,
 		ReconcileLock:             reconcileLock,
 		OwnerIndex:                ownerIndex,
+		Sanctions:                 sanctions,
 		ArcadeEnabled:             cfg.ArcadeURL != "",
 		ArcadeCallbackToken:       cfg.ArcadeCallbackToken,
 		PrepareSubmitCompensation: prepareSubmitCompensation(es, store),
