@@ -656,6 +656,58 @@ func (s *Store) FindOutputsByTxid(ctx context.Context, txid string) ([]*transact
 	return ops, cur.Err()
 }
 
+// SpendersOf lists, sorted and once each, the transactions that spent any of
+// txid's outputs on any topic: the spendTxid MarkUTXOsAsSpent recorded, and
+// the txid of every outpoint in consumedBy (set when the spender admitted
+// outputs that retain the coin). Not part of engine.Storage — terminal-status
+// eviction walks it to find the admitted descendants of the transaction it
+// evicts. consumedBy matters there: evicting a spender clears its spendTxid
+// marks first, so a spender whose eviction failed part-way is still named by
+// consumedBy until the parent's own outputs are deleted. An output marked
+// spent with neither is an error: its spender cannot be named, so the caller
+// cannot know whether something still stands on that output.
+func (s *Store) SpendersOf(ctx context.Context, txid string) ([]string, error) {
+	cur, err := s.outputs.Find(ctx,
+		bson.D{{Key: "txid", Value: txid}},
+		options.Find().SetProjection(bson.D{
+			{Key: "topic", Value: 1},
+			{Key: "outputIndex", Value: 1},
+			{Key: "spent", Value: 1},
+			{Key: "spendTxid", Value: 1},
+			{Key: "consumedBy", Value: 1},
+		}))
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(ctx)
+	var out []string
+	add := func(t string) {
+		if !slices.Contains(out, t) {
+			out = append(out, t)
+		}
+	}
+	for cur.Next(ctx) {
+		var doc outputDoc
+		if err := cur.Decode(&doc); err != nil {
+			return nil, err
+		}
+		if doc.Spent && doc.SpendTxid == "" && len(doc.ConsumedBy) == 0 {
+			return nil, fmt.Errorf("enginestore: %s.%d on %s is spent by an unrecorded transaction", txid, doc.OutputIndex, doc.Topic)
+		}
+		if doc.Spent && doc.SpendTxid != "" {
+			add(doc.SpendTxid)
+		}
+		for _, c := range doc.ConsumedBy {
+			add(c.Txid)
+		}
+	}
+	if err := cur.Err(); err != nil {
+		return nil, err
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
 // DeleteOutputsByTxid removes every output document of txid across all
 // topics (terminal-status eviction). Deleting an unknown txid is a no-op.
 func (s *Store) DeleteOutputsByTxid(ctx context.Context, txid string) error {

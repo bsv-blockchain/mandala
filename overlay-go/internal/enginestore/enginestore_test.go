@@ -11,6 +11,7 @@ package enginestore
 import (
 	"bytes"
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -783,6 +784,60 @@ func TestUnmarkSpentBySpendTxid(t *testing.T) {
 	n, err = st.UnmarkSpentBySpendTxid(ctx, spendA.String())
 	if err != nil || n != 0 {
 		t.Fatalf("second unmark = %d, %v; want 0, nil", n, err)
+	}
+}
+
+// SpendersOf names every transaction that spent one of txid's outputs, on any topic, once each, sorted: by its spend
+// mark, or by consumedBy once the mark is gone (an eviction of the spender that failed part-way). A live output names
+// nobody, and a spend no transaction is recorded for is an error (its spender is unknowable).
+func TestSpendersOf(t *testing.T) {
+	ctx := context.Background()
+	st := mustNew(t, testDB(t))
+	const other = "tm_other"
+
+	parent := newTx(0x31, 3)
+	parentID := parent.TxID()
+	for _, tp := range []string{topic, other} {
+		if err := st.InsertOutputs(ctx, tp, parentID, []uint32{0, 1, 2}, nil, beefFor(t, parent), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := st.SpendersOf(ctx, parentID.String()); err != nil || len(got) != 0 {
+		t.Fatalf("SpendersOf all-live = %v, %v; want none", got, err)
+	}
+
+	spendA, spendB := newTx(0x32, 1).TxID(), newTx(0x33, 1).TxID()
+	if err := st.MarkUTXOsAsSpent(ctx, []*transaction.Outpoint{op(parentID, 0)}, topic, spendA); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkUTXOsAsSpent(ctx, []*transaction.Outpoint{op(parentID, 0)}, other, spendA); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkUTXOsAsSpent(ctx, []*transaction.Outpoint{op(parentID, 1)}, other, spendB); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{spendA.String(), spendB.String()}
+	slices.Sort(want)
+	if got, err := st.SpendersOf(ctx, parentID.String()); err != nil || !slices.Equal(got, want) {
+		t.Fatalf("SpendersOf = %v, %v; want %v", got, err, want)
+	}
+
+	// spendB's mark is released, but the output it admitted still records the coin it consumed.
+	if err := st.UpdateConsumedBy(ctx, op(parentID, 1), other, []*transaction.Outpoint{op(spendB, 0)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UnmarkSpentBySpendTxid(ctx, spendB.String()); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.SpendersOf(ctx, parentID.String()); err != nil || !slices.Equal(got, want) {
+		t.Fatalf("SpendersOf after spendB's mark is released = %v, %v; want %v", got, err, want)
+	}
+
+	if err := st.MarkUTXOsAsSpent(ctx, []*transaction.Outpoint{op(parentID, 2)}, topic, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.SpendersOf(ctx, parentID.String()); err == nil {
+		t.Fatalf("SpendersOf with an unattributed spend = %v, want an error", got)
 	}
 }
 

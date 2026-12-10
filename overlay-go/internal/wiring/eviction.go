@@ -28,8 +28,9 @@ type evictError struct {
 func (e *evictError) Error() string { return e.msg }
 func (e *evictError) Unwrap() error { return e.cause }
 
-// evictTx is the /arc-ingest terminal-status eviction (TT §6.5): the exact inverse of admission for inputs, per topic.
-// The whole run holds the reconcile lock and then the submit gate exclusively. Order:
+// evictTx is the /arc-ingest terminal-status eviction (TT §6.5): the exact inverse of admission for inputs, per topic,
+// taking the transaction's admitted descendants with it (evictWithDescendants). The whole run holds the reconcile lock
+// and then the submit gate exclusively; this is the only place eviction takes them. Per transaction (evictOnce):
 //  1. read the admission record (fails closed: an unreadable record means we do not know what to restore);
 //  2. unless already evicted, unmark every engine-side spend by this txid (all topics) and restore the owner rows of
 //     its inputs from the owner journal, per journal row and only where the engine shows the coin live again on that
@@ -47,7 +48,7 @@ func evictTx(d evictDeps) func(ctx context.Context, txid string) (mandala.Evicti
 	return func(ctx context.Context, txid string) (mandala.EvictionOutcome, error) {
 		var out mandala.EvictionOutcome
 		run := func(ctx context.Context) error {
-			o, err := evictOnce(ctx, d, txid)
+			o, err := evictWithDescendants(ctx, d, txid)
 			out = o
 			return err
 		}
@@ -62,6 +63,78 @@ func evictTx(d evictDeps) func(ctx context.Context, txid string) (mandala.Evicti
 		}
 		return out, err
 	}
+}
+
+// evictWithDescendants evicts every transaction that stands on txid's outputs, children before parents, and then txid
+// itself; the outcome is txid's own.
+//
+// Why cascade rather than refuse: eviction runs only for a final rejection Arcade has confirmed, so txid can never be
+// mined, and neither can anything spending its outputs. Leaving such a descendant admitted keeps its outputs live on
+// top of outputs that no longer exist while txid's inputs are handed back, so the same value is live twice (the
+// descendant's outputs, and whatever spends the restored inputs next). Refusing the eviction instead would keep txid's
+// outputs live forever, an overlay state no chain can match. Evicting the descendants the same way (inputs restored,
+// stamped, rows retired, outputs and applied records deleted, history purged) leaves the live set equal to what can be
+// on chain. Descendants are not confirmed with Arcade one by one: none can be mined while txid is finally rejected.
+//
+// Order is what makes a retry converge: txid's outputs are deleted only after every descendant is fully evicted, and
+// as long as they exist their spend marks and consumedBy name the descendants (enginestore.SpendersOf), even one whose
+// eviction failed after releasing its own marks. A descendant that fails stops the run before txid is touched, and the
+// 503 brings the callback back.
+func evictWithDescendants(ctx context.Context, d evictDeps, txid string) (mandala.EvictionOutcome, error) {
+	descendants, err := descendantsChildrenFirst(ctx, d, txid)
+	if err != nil {
+		return mandala.EvictionOutcome{}, &evictError{msg: fmt.Sprintf("could not find the transactions spending the outputs of %s; retry", txid), cause: err}
+	}
+	for _, desc := range descendants {
+		o, err := evictOnce(ctx, d, desc)
+		if err != nil {
+			return mandala.EvictionOutcome{}, &evictError{msg: fmt.Sprintf("could not evict %s, which descends from %s: %v", desc, txid, err), cause: err}
+		}
+		if !o.AlreadyEvicted {
+			log.Printf("wiring: evicted %s with %s, whose outputs it spends (outpoints=%d tokenRows=%d)", desc, txid, o.RestoredOutpoints, o.RestoredTokenRows)
+		}
+	}
+	return evictOnce(ctx, d, txid)
+}
+
+// descendantsChildrenFirst walks the spenders of root's outputs, and of theirs, depth first, and lists them in post
+// order (each transaction after every transaction spending its outputs); root itself is not listed. Transactions form
+// a DAG, so a spender reached twice (a diamond) is listed once, after all of its own spenders.
+func descendantsChildrenFirst(ctx context.Context, d evictDeps, root string) ([]string, error) {
+	type frame struct {
+		txid     string
+		spenders []string
+		next     int
+	}
+	rootSpenders, err := d.es.SpendersOf(ctx, root)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{root: true}
+	stack := []frame{{txid: root, spenders: rootSpenders}}
+	var order []string
+	for len(stack) > 0 {
+		top := &stack[len(stack)-1]
+		if top.next == len(top.spenders) {
+			if top.txid != root {
+				order = append(order, top.txid)
+			}
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		child := top.spenders[top.next]
+		top.next++
+		if seen[child] {
+			continue
+		}
+		seen[child] = true
+		spenders, err := d.es.SpendersOf(ctx, child)
+		if err != nil {
+			return nil, err
+		}
+		stack = append(stack, frame{txid: child, spenders: spenders})
+	}
+	return order, nil
 }
 
 func evictOnce(ctx context.Context, d evictDeps, txid string) (mandala.EvictionOutcome, error) {
