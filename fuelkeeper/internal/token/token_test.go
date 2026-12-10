@@ -22,15 +22,18 @@ type vectors struct {
 
 func loadVectors(t *testing.T) vectors {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "overlay-go", "testdata", "vectors.json"))
-	require.NoError(t, err, "overlay-go/testdata/vectors.json must exist (shared golden fixtures)")
+	// The shared overlay-go/testdata/vectors.json was deleted with the v2
+	// quarantine (a4f96d7); its tokenScripts section is vendored here with a
+	// provenance note. They pin the pre-1Color script this package emits.
+	raw, err := os.ReadFile(filepath.Join("testdata", "token_scripts.json"))
+	require.NoError(t, err, "testdata/token_scripts.json must exist (vendored golden fixtures)")
 	var v vectors
 	require.NoError(t, json.Unmarshal(raw, &v))
 	require.NotEmpty(t, v.TokenScripts)
 	return v
 }
 
-func TestLockToken_ParityWithOverlayVectors(t *testing.T) {
+func TestLockToken_ParityWithPre1ColorVectors(t *testing.T) {
 	for _, tc := range loadVectors(t).TokenScripts {
 		s, err := LockToken(tc.AssetID, tc.Amount, tc.PubKeyHash)
 		require.NoError(t, err, tc.AssetID)
