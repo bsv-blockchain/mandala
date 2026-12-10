@@ -209,6 +209,11 @@ func rReissue(tokenID, detail string) *RejectError {
 	return newReject(CodeShape, "token %s: reissue %s", tokenID, detail)
 }
 
+// rFreezeReissued is Live: a refold after the reissue's eviction frees the outpoint again.
+func rFreezeReissued(tokenID, outpoint string) *RejectError {
+	return asLive(newReject(CodeShape, "token %s: freezeOutput target %s was already reissued", tokenID, outpoint))
+}
+
 func rFrozenInput(i uint32, outpoint string) *RejectError {
 	return newReject(CodeFrozen, "input %d: coin %s is frozen", i, outpoint)
 }

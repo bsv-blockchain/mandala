@@ -90,7 +90,9 @@ spends a frozen outpoint as an input is rejected — **for all tx types**, inclu
 issuer `recover` and `redeem`. This is intentional: the only valid resolutions
 for a frozen coin are `unfreezeOutput` (restore normal access) or `reissue`
 (evict the frozen coin and mint a replacement). Attempting to spend a frozen coin
-via recover/redeem is blocked.
+via recover/redeem is blocked. A `freezeOutput` of an outpoint a reissue already
+evicted is refused (`ERR_SHAPE`, not persisted), so a reissued coin cannot be
+frozen and reissued a second time.
 
 **Holder experience.** The holder's `AssetAccount` view shows an alert banner
 ("$X.XX of your balance has been frozen") computed by intersecting their wallet

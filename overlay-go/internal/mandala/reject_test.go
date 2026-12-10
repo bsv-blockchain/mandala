@@ -50,6 +50,7 @@ func TestRejectCatalogue(t *testing.T) {
 		{"deltaRule", rDeltaRule(id, "redeem", "< 0", big.NewInt(40)), CodeConservation, "token " + id + ": redeem requires delta < 0 but delta is 40"},
 		{"deltaRule negative", rDeltaRule(id, "plain authority", "= 0", big.NewInt(-40)), CodeConservation, "token " + id + ": plain authority requires delta = 0 but delta is -40"},
 		{"reissue", rReissue(id, "target is not frozen"), CodeShape, "token " + id + ": reissue target is not frozen"},
+		{"freezeReissued", rFreezeReissued(id, op), CodeShape, "token " + id + ": freezeOutput target " + op + " was already reissued"},
 		{"frozenInput", rFrozenInput(0, op), CodeFrozen, "input 0: coin " + op + " is frozen"},
 		{"evictedInput", rEvictedInput(0, op), CodeFrozen, "input 0: coin " + op + " was evicted by a reissue"},
 		{"paused", rPaused(id), CodePaused, "token " + id + " is paused"},
@@ -61,8 +62,8 @@ func TestRejectCatalogue(t *testing.T) {
 		{"registryValue", rRegistryValue(1), CodeShape, "output 1: tm_mandala_registry does not admit value outputs"},
 		{"inputSpent", rInputSpent(op, strings.Repeat("ef", 32)), CodeInputSpent, "input " + op + ": already spent by " + strings.Repeat("ef", 32)},
 	}
-	if len(cases) != 39 {
-		t.Fatalf("catalogue table has %d rows, want 39 (38 constructors, deltaRule twice)", len(cases))
+	if len(cases) != 40 {
+		t.Fatalf("catalogue table has %d rows, want 40 (39 constructors, deltaRule twice)", len(cases))
 	}
 	for _, c := range cases {
 		if c.err.Code != c.code || c.err.Reason != c.reason || c.err.Error() != c.reason || c.err.Topic != "" {
@@ -89,6 +90,7 @@ func TestLiveRefusalsAreMarked(t *testing.T) {
 		"deltaRule":             rDeltaRule(id, "issue", "> 0", big.NewInt(0)),
 		"authorityWithoutInput": rAuthorityWithoutInput(0, id),
 		"aggregateRange":        rAggregateRange(id),
+		"freezeReissued":        rFreezeReissued(id, id),
 	}
 	for name, e := range live {
 		if !e.Live {

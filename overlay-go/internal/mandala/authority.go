@@ -318,6 +318,22 @@ func authRequireReissue(ctx context.Context, l *brc162.TokenLedger, a *Committed
 	return nil
 }
 
+// 10b. a freeze of an outpoint a reissue already evicted is refused: its token row survives the
+// reissue, so a second freeze and reissue would mint its amount again.
+func authRequireFreezable(ctx context.Context, a *CommittedAction, s StateStore) error {
+	st, err := ReadAssetState(ctx, s, a.TokenID)
+	if err != nil {
+		return err
+	}
+	target := strings.ToLower(a.Details.Outpoint)
+	for _, op := range st.EvictedOutpoints {
+		if strings.ToLower(op) == target {
+			return rFreezeReissued(a.TokenID, a.Details.Outpoint)
+		}
+	}
+	return nil
+}
+
 func authLowered(keys map[string]bool) map[string]bool {
 	out := make(map[string]bool, len(keys))
 	for k, v := range keys {
@@ -330,7 +346,7 @@ func authLowered(keys map[string]bool) map[string]bool {
 
 // CheckAuthority is layer C for one transaction, steps 1-11 of F/ts-layers §3 in order: deploys,
 // trusted outputs, the Mandala deploy shape (1Color, contract §4 steps 2-3), trusted authority inputs, authority inputs, continuity, commitments, registry
-// value outputs, delta rule, storage range, reissues, result.
+// value outputs, delta rule, storage range, reissues, freezes of reissued outpoints, result.
 func CheckAuthority(ctx context.Context, txid string, l *brc162.Ledger, outputs []brc162.Output, owners []VerifiedOwner,
 	inputOwners map[uint32]string, env *Envelope, d AuthorityDeps) (*AuthorityResult, error) {
 	ledgers := l.Tokens()
@@ -380,6 +396,13 @@ func CheckAuthority(ctx context.Context, txid string, l *brc162.Ledger, outputs 
 	for _, t := range ledgers {
 		if a := authActionOf(actions, t.TokenID); a != nil && a.Details.Kind == "reissue" {
 			if err := authRequireReissue(ctx, t, a, owners, d.Store); err != nil {
+				return nil, err
+			}
+		}
+	}
+	for _, t := range ledgers {
+		if a := authActionOf(actions, t.TokenID); a != nil && a.Details.Kind == "freezeOutput" {
+			if err := authRequireFreezable(ctx, a, d.Store); err != nil {
 				return nil, err
 			}
 		}
