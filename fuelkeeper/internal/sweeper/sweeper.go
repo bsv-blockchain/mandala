@@ -344,8 +344,11 @@ func (s *Sweeper) rule1(ctx context.Context) error {
 // (a concurrent /settle repair wins the race and nobody is denied) and the
 // row carries no txid. A txid means the row was released by an eviction or
 // by rule 4 after the requester's tx was consumed: the chain spend is most
-// likely that very tx having mined anyway, so the keeper alerts (a /settle
-// repairs the row) but does not punish the requester.
+// likely that very tx having mined anyway, so the keeper alerts but does not
+// punish the requester. /settle repairs the row only if the overlay now
+// answers 200 for the txid (a rule-4 404 release the overlay later admitted);
+// after an eviction (410) or a final refusal (400) it never does, and the fee
+// is recovered by hand (README, "Evicted transactions that mined").
 func (s *Sweeper) rule2(ctx context.Context) error {
 	rows, err := s.st.RecheckPending(ctx, s.recheckBatch)
 	if err != nil {
@@ -413,7 +416,8 @@ func (s *Sweeper) rule2(ctx context.Context) error {
 			log.Info("sweeper: released fuel is unspent on chain; cleared (its last holder may still submit late)")
 		case r.Txid != "":
 			log.Error("sweeper: fuel released after its tx was consumed (eviction or rule 4) is spent on chain; "+
-				"the tx most likely mined anyway, so the requester is not denied; /settle repairs the row",
+				"the tx most likely mined anyway, so the requester is not denied; /settle repairs the row only if the overlay "+
+				"now admits the tx, otherwise recover the fee by hand (README, \"Evicted transactions that mined\")",
 				"alert", AlertSpentExternal, "firstReading", first.UTC().Format(time.RFC3339))
 		case r.FeeScript == "":
 			// The draft never reached Commit (a short draft's survivors or a

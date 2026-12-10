@@ -45,8 +45,10 @@ One binary, one replica (see "Single replica" below):
   `POST /release` (by `requestId`, or eviction by `{txid, outpoints}`),
   `POST /settle` (internalizes the fee outputs of a tx only after the
   overlay's admission record answers 200 for it, else
-  `409 ERR_SETTLE_NOT_ADMITTED`; a request that can never settle is a final
-  `400 ERR_SETTLE_INVALID`),
+  `409 ERR_SETTLE_NOT_ADMITTED`: retryable on a 404 or non-final 400, not
+  retryable on an eviction (410), a final 400 or with no overlay configured;
+  a failed lookup (401/403, 5xx, transport) is a retryable `503`; a request
+  that can never settle is a final `400 ERR_SETTLE_INVALID`),
   `DELETE /deny/{requester}`.
 - **Sweeper** (every `FK_SWEEPER_INTERVAL_SECONDS`) — spec §4.7 rules 0–4
   (expired reservations, chain rechecks of released fuel, unsettled consumed
@@ -178,6 +180,24 @@ relative sqlite `connection_string` in the infra yaml resolve there. The
 image's user is uid/gid 65532, so the pod spec needs `securityContext.fsGroup: 65532`
 (or a pre-chowned volume) for `/data` to be writable. Point
 Kubernetes liveness at `/livez` and readiness at `/health`.
+
+## Evicted transactions that mined
+
+`/settle` credits only a tx the overlay admits (200). If the overlay evicted
+a tx (`410`) or finally refused it (`400`) after `/consume`, the keeper
+released its fuel; should that tx mine anyway, sweeper rule 2 finds the fuel
+spent, moves the rows to `spent_external` with a `spent_external` alert
+naming the txid, and does not deny the requester. Every `/settle` for that
+txid answers `409 ERR_SETTLE_NOT_ADMITTED` (not retryable), so the mined fee
+outputs are never credited and the rows stay `spent_external`. That is the
+policy: the keeper never settles without an admission. The fee is still
+spendable by the fuel wallet; to recover it, internalize the mined tx into
+the fuel wallet by hand, as `/settle` would: for each row of the txid, the
+output at the index of the input that spends the row's fuel outpoint
+(SIGHASH_SINGLE pairs them), as a basket insertion into `mandala-tokens`
+whose custom instructions name `FTProtocol`, the row's `key_id`
+(`fee-<fuel outpoint>`) and the row's requester as counterparty. There is no
+tool for this yet. Leave the rows `spent_external`.
 
 ## Single replica
 

@@ -862,7 +862,9 @@ func (s *Store) ByRequest(ctx context.Context, requestID string) ([]Reservation,
 
 // MarkSettled records a successful settle (§4.6): a consumed, released or
 // spent_external row carrying this txid → consumed with settled_at. The
-// released/spent_external cases repair a wrongful release.
+// released/spent_external cases repair a wrongful release, which /settle
+// reaches only when the overlay admits the txid after the release (rule 4's
+// 404 path); a tx the overlay evicted (410) or finally refused never settles.
 func (s *Store) MarkSettled(ctx context.Context, outpoint, txid string) (bool, error) {
 	if txid == "" {
 		return false, errors.New("store: MarkSettled needs txid")
