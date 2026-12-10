@@ -41,7 +41,10 @@ const mandala = createMandalaClient({
 point for endpoints and the journal storage adapter. The lib has no
 environment defaults. Without an overlay identity key, every path that
 submits to the overlay or verifies against it throws
-`OVERLAY_IDENTITY_KEY_UNSET` before any wallet call.
+`OVERLAY_IDENTITY_KEY_UNSET` before any wallet call. `overlayUrl` and
+`messageBoxUrl` must be `https://`; plain `http://` is accepted only for
+`localhost`, `127.0.0.1` and `[::1]`, and anything else throws before any
+setting is applied.
 
 ## Issuer console
 
@@ -49,6 +52,7 @@ submits to the overlay or verifies against it throws
 const { assetId } = await mandala.register({ label: 'Test Dollar', ticker: 'TUSD', decimals: 2 })
 const [asset] = await mandala.assets()
 
+const depositHash = await bankRefDigest(wallet, asset.assetId, 'BR-1042') // issuer-keyed HMAC of the bank reference
 await mandala.issue({ asset, amount: 100_000n, depositHash })          // mint into the treasury
 const paid = await mandala.payout({ asset, amount: 2_500n, recipientKey }) // treasury → holder p color output + BRC-207 receipt
 if (!paid.notified) { /* committed; the receipt is journaled and reconcileNotifications redelivers it */ }
@@ -95,8 +99,21 @@ verified σ covering its output. Only a transport failure takes the offline
 path: COVER over `admissions[]` with the S1 hop checks (scripts verify,
 conservation or a valid authority transition, 1 sat, one asset, envelope for
 K, no duplicate spend). An offline credit is `pending` (`color_offline`)
-until `settleReceipts` admits it. A typed verdict, retryable or not, is never
-credited offline.
+until `settleReceipts` admits it. A typed verdict, retryable or not (a typed
+503 `ERR_UNAVAILABLE` included), is never credited offline; only a network
+fault or an untyped 5xx is. COVER cannot see a double spend in another
+evidence graph, so a sender can credit the same unadmitted coin to two
+recipients offline, and one of the two credits is refused at settlement. By
+design (B7 offline parity) the provider still vouches for `pending` ledger
+records, so a pending coin can fund an onward offline hand-over, and a
+refusal takes those down with it. Hosts should show pending balances as
+unconfirmed and not treat them as final payment.
+
+Blinding (`blind`, the default) hides the sender's identity key A behind A′ in
+the on-chain output and the receipt. It does not hide the sender from the
+MessageBox relay or the recipient: MessageBox requests are authenticated, so
+both learn the sender's MessageBox identity (the message's `sender`) when the
+hand-over is delivered.
 
 A delivery failure returns `notified: false`; the notification is journaled
 and `reconcileNotifications` redelivers it. An undelivered hand-over is
@@ -136,6 +153,17 @@ entry exists. A host that manages its own noSend actions passes
 `{ sweep: false }`. `reconcileNotifications(messageBoxClient)` redelivers
 journaled hand-over and receipt notifications.
 
+The overlay-accepted journal entry is read back before the broadcast. When
+the store cannot hold it (a full localStorage quota), the broadcast runs
+before the call resolves; if the wallet does not post it, the call throws
+`AcceptedNotDurableError` (`committed: true`). The transaction is admitted:
+never re-run the operation, broadcast it with `broadcastAcceptedTx` once
+storage has room.
+
+Wallet listings of the treasury basket and of the `mandala` actions are
+paged (`listAllOutputs`, `listAllActions` in `walletPaging`), so baskets
+past 1000 outputs are read whole.
+
 ## Subpaths
 
 Retained building blocks also resolve as subpaths through the `./*` export
@@ -144,6 +172,11 @@ map, for example `@bsv/mandala/history` (`loadHistory(wallet, { scope })`),
 `submitGuards`, `singleFlight`, `adminAuthGate`, `contacts`,
 `contactsStore`, `registry`, `reconcile`, `notifyJournal`, `feeRate`,
 `assetRecover` and `assets`.
+
+`contactsStore` encrypts each contact record to self (`wallet.encrypt`,
+`[2, 'mandala contact records']`) before it goes into the broadcast PushDrop
+output and into customInstructions; records written in plaintext by earlier
+versions are still read.
 
 ## Vendored dependencies
 

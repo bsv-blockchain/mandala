@@ -2,8 +2,8 @@
 
 A **regulated stablecoin platform** on BSV: a self-hosted overlay that polices
 token registration, issuance, transfer, redemption, and regulatory controls,
-paired with a React frontend for the **issuer console** (admin) and a
-**holder wallet** (neobank-style) UI.
+paired with a React **issuer console** (admin). Holders send and receive in a
+BRC-207 wallet (BSV Desktop or the BSV wallet app), not in this app.
 
 Every state change is a real on-chain BSV transaction. The overlay indexes and
 enforces admissible transactions; MessageBox handles peer-to-peer handoff so
@@ -33,8 +33,8 @@ as the wire-parity reference for the Go port; it is not deployed.
     balance, send/receive), **Operations** (issue/redeem + regulatory
     controls), **Activity** (overlay-wide transaction feed), **Banking**
     (simulated bank transfers + reserve reconciliation).
-  - **Holder wallet** — accounts overview, per-asset account with send/receive/
-    history, contacts, QR receive.
+  - Any other identity sees a notice pointing to a BRC-207 wallet; the console
+    has no holder views.
 - **Token client** (`lib/`): `@bsv/mandala` — send, receive, and administer
   assets with overlay-first commit and journaled recovery.
 - **Token Flows**: Register asset (genesis outpoint = assetId) → Issue →
@@ -101,7 +101,8 @@ Open http://localhost:5173 in your browser.
 
 The app requires a **BRC-100 (MetaNet) wallet** running locally. When the
 wallet's identity key matches `VITE_OVERLAY_IDENTITY_KEY`, the app renders the
-**issuer console**; any other wallet gets the **holder wallet** UI.
+**issuer console**; any other wallet sees a notice that the console is for
+the issuer only.
 
 ---
 
@@ -120,13 +121,16 @@ assetId).
 
 ### Treasury
 
-The issuer's own holdings of the selected asset: balance card and
-Send / Receive tabs (the same flows a holder uses, locked to the asset).
+The issuer's treasury balance of the selected asset (the `mandala treasury`
+basket) and the **payout** form, which pays treasury units to a holder's
+identity key with a BRC-207 receipt delivered over MessageBox.
 
 ### Operations
 
-- **Issue tokens** — mint new units into circulation (optionally referencing a
-  bank deposit ref from the Banking page).
+- **Issue tokens** — mint new units into circulation, optionally referencing a
+  bank deposit. The reference is committed on chain as `bankRef`, an HMAC
+  under the issuer's wallet key (`bankRefDigest`), so a short reference cannot
+  be guessed from the chain; an auditor asks the issuer to recompute it.
 - **Redeem tokens** — burn units out of circulation.
 - **Regulatory controls** — pause/unpause transfers, block/allow identities,
   set access mode (denylist/allowlist), freeze/unfreeze outputs, and **reissue**
@@ -145,36 +149,22 @@ and virtualized — it stays snappy at thousands of transactions.
 
 ### Banking
 
-A bank feed for reserve reconciliation: add incoming/outgoing transfers per
-asset (persisted locally, deletable), and a reconciliation view comparing the
-bank balance to net on-chain supply, flagging drift with guidance to issue or
-redeem.
+A **simulated** bank feed for reserve reconciliation: add demo
+incoming/outgoing transfers per asset (persisted in this browser only,
+deletable), and a reconciliation view comparing that demo balance to net
+on-chain supply and flagging drift. It is not connected to a bank: never issue
+or redeem real tokens to match it.
 
 ---
 
-## Holder Operations
+## Holders
 
-### Receive a Transfer
-
-1. **Receive** shows your identity key as a QR code, plus pending inbound
-   transfers from the message box.
-2. **Accept** internalizes the tokens into your wallet basket; balance updates
-   immediately.
-
-### Send Tokens
-
-1. **Send** — search recipients by name/@handle/email, pick a recent contact,
-   paste an identity key (one field handles all three), or use the
-   **Return to issuer** shortcut.
-2. Amount keypad → review → send. The overlay validates conservation,
-   key linkage, sanctions, pause state and access mode before admitting.
-3. The recipient is notified via MessageBox.
-
-### History
-
-Per-asset transaction table (type, counterparty, amount, txid) with CSV
-export. Counterparty identity keys resolve to names/avatars where the identity
-network knows them.
+This app has no holder UI. Holders use a BRC-207 wallet (BSV Desktop or the
+BSV wallet app), which hosts the color permission module and the host ledger
+that `@bsv/mandala` needs for hand-overs (`lib/README.md`, "Holder send and
+receive"). The wallet submits each hand-over to the overlay, which validates
+conservation, key linkage, sanctions, pause state and access mode before
+admitting it, and notifies the recipient over MessageBox.
 
 ---
 
@@ -213,12 +203,12 @@ Mongo indexes backing the hot paths (`linkage.createdAt`,
 
 ### Transfer & Receive
 
-- [ ] Connect a **second wallet** (different identity) — it gets the holder UI, no issuer console.
-- [ ] Issuer: Treasury → Send 40 to the second wallet's identity.
-- [ ] Second wallet: Receive shows 40 pending → Accept → balance 40.
+- [ ] Connect a **second wallet** (different identity) to the console — it gets the "issuer only" notice, no issuer console.
+- [ ] Issuer: Treasury → pay out 40 to the second wallet's identity.
+- [ ] Second wallet (a BRC-207 wallet): the payout arrives over MessageBox → balance 40.
 - [ ] Issuer Treasury balance 60 (change).
 - [ ] Activity page shows the transfer as `Transfer 40` from issuer to recipient (change output not shown — it's a technical detail).
-- [ ] Second wallet sends 10 back → issuer accepts → balances 30 / 70.
+- [ ] Second wallet sends 10 back from the BRC-207 wallet → Activity shows it.
 
 ### Redeem
 
@@ -226,14 +216,14 @@ Mongo indexes backing the hot paths (`linkage.createdAt`,
 
 ### Regulatory Controls
 
-- [ ] Operations → Pause → second wallet's send is rejected by the overlay (frontend guard bypassable via the Dev toggle to prove server-side enforcement).
+- [ ] Operations → Pause → the second wallet's send (from its BRC-207 wallet) is rejected by the overlay.
 - [ ] Freeze one of the second wallet's outpoints → that coin cannot be spent.
 - [ ] Reissue from the frozen outpoint to the same identity → replacement units arrive; audit log records `freezeOutput` then `reissue`.
 
 ### Banking Reconciliation
 
-- [ ] Banking → add incoming transfer 50 → reconciliation shows drift (bank 50 vs supply) with guidance.
-- [ ] Issue 50 from Operations → reconciliation shows "Reconciled — 100%".
+- [ ] Banking → add a simulated incoming transfer equal to the current supply → reconciliation shows "Reconciled — 100%".
+- [ ] Add another simulated transfer → reconciliation shows drift and says the feed is demo data (no instruction to issue or redeem).
 
 ---
 
@@ -277,6 +267,10 @@ VITE_OVERLAY_URL=http://localhost:8081
 VITE_OVERLAY_IDENTITY_KEY=<identity= key from the overlay-go boot log>
 VITE_MESSAGEBOX_URL=https://messagebox.babbage.systems
 ```
+
+`VITE_OVERLAY_URL` and `VITE_MESSAGEBOX_URL` must be `https://` URLs; plain
+`http://` is accepted only for `localhost`, `127.0.0.1` and `[::1]`. The app
+refuses to start otherwise, and `configureMandala` throws on the same rule.
 
 ---
 
@@ -332,8 +326,8 @@ VITE_MESSAGEBOX_URL=https://messagebox.babbage.systems
 ### Role Gating
 
 The issuer console appears **only when** the connected wallet's identity key
-equals the overlay's identity key. Everyone else gets the holder wallet. Only
-the token authority can mint, redeem, pause, freeze or reissue.
+equals the overlay's identity key. Everyone else gets an "issuer only" notice.
+Only the token authority can mint, redeem, pause, freeze or reissue.
 
 ### Transfer Linkage & Operator Oversight
 
@@ -356,7 +350,9 @@ from the overlay's balance view, keeping net supply constant.
 
 Pending transfers are delivered as MessageBox entries. The recipient's wallet
 calls `internalizeAction` to accept, which inserts the output into its basket
-and updates the balance.
+and updates the balance. MessageBox messages are authenticated, so the relay
+and the recipient learn the sender's identity key even when the on-chain
+output is blinded (see `lib/README.md`).
 
 ---
 

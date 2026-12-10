@@ -112,10 +112,14 @@ must have zero FT inputs of this asset (`in == 0`), preventing inflation via
 minting on top of moved inputs. The `+amount` authorized issuance satisfies the
 standard conservation check (`out == in + authorized`).
 
-**Optional `bankRef`.** A banking reference string (e.g. `BR-1042`) can be
-included in `actionDetails.bankRef`. It is committed into the auth key derivation
-and appears in the audit log. It is not in the public on-chain script but is
-visible to the overlay operator in plaintext.
+**Optional `bankRef`.** An issue can carry `actionDetails.bankRef`, 32 bytes
+committed into the auth key derivation and shown in the audit log. The console
+never commits the banking reference itself (e.g. `BR-1042`): it commits
+`bankRefDigest`, an HMAC-SHA256 of the reference under the issuer's wallet key
+(protocol `[2, 'mandala bank reference']`, keyID = the asset id). A bare hash
+of a short reference could be brute-forced by anyone who reads the chain; the
+HMAC can only be recomputed by the issuer's wallet, so an auditor matches a
+bank record by asking the issuer to recompute its digest.
 
 **Off-chain-only conservation note.** A reissue increases the on-chain FT token
 count by `amount`. Net supply is unchanged **only in the overlay's derived
@@ -232,6 +236,8 @@ A redemption reduces `netSupply` without reducing `bankBalance` (the bank leg of
 a redemption — the return of fiat to the holder — is modeled as a withdrawal and
 must be accounted for in the bank-balance sum). The reconciliation view flags
 genuine drift only when these two figures diverge after correct accounting.
+The feed is demo data, not a bank connection: the view never tells the
+operator to issue or redeem tokens to match it.
 
 ---
 
