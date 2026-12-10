@@ -84,7 +84,7 @@ start_mongo() {
 		docker update --cpuset-cpus "$MONGO_CPUS" "$MONGO_CONTAINER" >/dev/null # environment.txt records MONGO_CPUS
 		return
 	fi
-	docker rm -f "$MONGO_CONTAINER" >/dev/null 2>&1 || true
+	docker rm -fv "$MONGO_CONTAINER" >/dev/null 2>&1 || true # -v: the image declares data volumes
 	log "starting $MONGO_CONTAINER on 127.0.0.1:$MONGO_PORT (cpus $MONGO_CPUS)"
 	docker run -d --name "$MONGO_CONTAINER" --cpuset-cpus "$MONGO_CPUS" -p "127.0.0.1:$MONGO_PORT:27017" "$MONGO_IMAGE" >/dev/null
 	for _ in $(seq 60); do

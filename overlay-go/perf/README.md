@@ -21,7 +21,8 @@ Requires Docker, Go 1.26, `taskset`, `bc` and `python3`.
 
 ## What runs
 
-- **Mongo**: a dedicated `mongo:7` container (`mandala-perf-mongo`, `127.0.0.1:27117`, pinned to `MONGO_CPUS`).
+- **Mongo**: a dedicated `mongo:7` container (`mandala-perf-mongo`, `127.0.0.1:27117`, pinned to `MONGO_CPUS`). It stays
+  up between runs; remove it with its data volume (`docker rm -fv mandala-perf-mongo`): a run writes tens of GB.
 - **Overlay**: the real `cmd/overlay` binary, a fresh `NODE_NAME` per scenario, pinned to `OVERLAY_CPUS`
   (default 8 cores, `GOMAXPROCS` to match). `PPROF_ADDR` turns on its pprof listener; `run.sh` sets it
   only for scenarios that take profiles (`-pprof`), since it also turns on block and mutex profiling.
