@@ -657,3 +657,49 @@ func TestEvictCascadeConvergesAfterADescendantFailsPartWay(t *testing.T) {
 		t.Fatalf("balances holder %d receiver %d, want 100 / 0", h, r)
 	}
 }
+
+// Finding F6: a closure member whose record has no restore snapshot (legacy data) names only the topics it was
+// admitted on, but a resubmit of it naming another topic can mark its inputs spent there. Its keys therefore include
+// the topics holding its inputs' outputs, read from the engine. Here x spends issB.1 (on B) but was admitted on A only.
+func TestEvictionKeysCoverTheInputsOfAMemberWithoutASnapshot(t *testing.T) {
+	app := evictionApp(t, "mandala3_test_eviction_nosnapshot")
+	ctx := context.Background()
+	depA, topicA := hostDeploy(t, app, "AAA")
+	depB, topicB := hostDeploy(t, app, "BBB")
+	issA := mandalatest.Issue(t, depA, 0, mandalatest.Issuer, mandalatest.Holder, 100)
+	admitAsHost(t, app, issA, topicA)
+	issB := mandalatest.Issue(t, depB, 0, mandalatest.Issuer, mandalatest.Holder, 70)
+	admitAsHost(t, app, issB, topicB)
+	x := mandalatest.TwoTokenTransfer(t, issA, 1, issB, 1, mandalatest.Receiver)
+	admitAsHost(t, app, x, topicA)
+	if _, err := app.Mongo.Collection(mandala.AdmissionsCollection).UpdateOne(ctx, bson.D{{Key: "txid", Value: x.Txid}},
+		bson.D{{Key: "$unset", Value: bson.D{{Key: "restore", Value: ""}}}}); err != nil {
+		t.Fatal(err)
+	}
+	d := evictDeps{es: app.EngineStore, store: app.Store}
+	keys, quiesce, err := evictionKeys(ctx, d, []string{x.Txid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if quiesce || !slices.Contains(keys, topicA) || !slices.Contains(keys, topicB) {
+		t.Fatalf("keys %v, quiesce %v; want %s and %s, no quiesce", keys, quiesce, topicA, topicB)
+	}
+
+	// With its outputs gone too, nothing stored names its inputs: the eviction must quiesce the whole overlay.
+	if err := app.EngineStore.DeleteOutputsByTxid(ctx, x.Txid); err != nil {
+		t.Fatal(err)
+	}
+	if _, quiesce, err = evictionKeys(ctx, d, []string{x.Txid}); err != nil || !quiesce {
+		t.Fatalf("quiesce %v (%v); want true for a member whose inputs cannot be read", quiesce, err)
+	}
+	var whole bool
+	locks := maintenance.NewLocks(5 * time.Second)
+	evict := directEvict(evictTx(evictDeps{es: app.EngineStore, store: app.Store, locks: locks,
+		locked: func([]string) { whole = locks.Quiescing() }}))
+	if _, err := evict(ctx, x.Txid); err != nil {
+		t.Fatalf("evict: %v", err)
+	}
+	if !whole {
+		t.Fatal("the eviction of a member with unknown inputs did not run quiesced")
+	}
+}

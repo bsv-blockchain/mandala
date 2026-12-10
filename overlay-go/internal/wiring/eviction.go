@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 
 	"github.com/sirdeggen/mandala/overlay-go/internal/enginestore"
@@ -59,7 +60,8 @@ const evictLockAttempts = 3
 // grown the closure, so the run releases and starts over with the larger set (at most evictLockAttempts times, then a
 // retryable error). A submit on a held topic waits; one that could grow the closure must name a held topic (it spends
 // an output of a closure member, which exists only on topics that member was admitted to), so the confirmed set stays
-// complete while it is held. The locks are held across the confirmed closure, the plan and the evictions, so no
+// complete while it is held. A closure whose keys cannot be listed (evictionKeys' quiesce) runs inside the overlay-wide
+// quiesce instead. The locks are held across the confirmed closure, the plan and the evictions, so no
 // submit can add a descendant in between. Before the plan, a closure holding a transaction with a stored merkle proof
 // is refused (errOnChainEvidence). recorded is a closure decided earlier (nil for a first run); see evictionClosure.
 // evictClosure checks each member again right before evicting it, since proof ingest does not take these locks.
@@ -98,14 +100,19 @@ func evictTx(d evictDeps) func(ctx context.Context, root string, recorded []stri
 			if err != nil {
 				return mandala.EvictionOutcome{}, closureError(root, err)
 			}
-			keys, err := evictionKeys(ctx, d, closure)
+			keys, whole, err := evictionKeys(ctx, d, closure)
 			if err != nil {
 				return mandala.EvictionOutcome{}, keysError(root, err)
 			}
 			if d.beforeLock != nil {
 				d.beforeLock(keys)
 			}
-			release, err := d.locks.Exclusive(ctx, keys)
+			var release func()
+			if whole {
+				release, err = d.locks.Quiesce(ctx)
+			} else {
+				release, err = d.locks.Exclusive(ctx, keys)
+			}
 			var busy *maintenance.BusyError
 			var wait *maintenance.WaitError
 			if errors.As(err, &busy) || errors.As(err, &wait) {
@@ -122,11 +129,11 @@ func evictTx(d evictDeps) func(ctx context.Context, root string, recorded []stri
 				if err != nil {
 					return mandala.EvictionOutcome{}, true, closureError(root, err)
 				}
-				now, err := evictionKeys(sctx, d, closure)
+				now, nowWhole, err := evictionKeys(sctx, d, closure)
 				if err != nil {
 					return mandala.EvictionOutcome{}, true, keysError(root, err)
 				}
-				if !subset(now, keys) {
+				if !whole && (nowWhole || !subset(now, keys)) {
 					return mandala.EvictionOutcome{}, false, nil
 				}
 				if d.locked != nil {
@@ -170,23 +177,28 @@ func evictPlanned(ctx context.Context, d evictDeps, closure []string, plan evict
 // with no admission scheme, so KYC; the topics of the journal rows of the inputs it spent (rows restored there); the
 // token topics its history touched (refolded); and its own tm_color_<txid>_0 (at vout 0 a deploy's metadata and
 // registry record go).
-func evictionKeys(ctx context.Context, d evictDeps, closure []string) ([]string, error) {
+//
+// A member with no restore snapshot (no record, or a legacy one) is covered differently (finding F6): a resubmit of
+// it naming a topic it was not admitted on could mark its inputs spent there beside the eviction, so its keys also
+// hold every topic holding an output it spends (inputTopics). When its transaction cannot be read (no stored output
+// carries it), quiesce is true: the caller takes the overlay-wide quiesce instead of the keys.
+func evictionKeys(ctx context.Context, d evictDeps, closure []string) (keys []string, quiesce bool, err error) {
 	set := map[string]bool{}
 	for _, tx := range closure {
 		outputs, err := d.es.OutputTopics(ctx, tx)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		applied, err := d.es.AppliedTopics(ctx, tx)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		for _, topic := range append(outputs, applied...) {
 			set[topic] = true
 		}
 		rec, err := d.store.GetAdmission(ctx, tx)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if rec == nil {
 			set[mandala.KYCTopic] = true
@@ -194,25 +206,36 @@ func evictionKeys(ctx context.Context, d evictDeps, closure []string) ([]string,
 			for _, topic := range rec.Topics {
 				set[topic] = true
 			}
-			if rec.Restore != nil {
-				for _, op := range rec.Restore.SpentOutpoints {
-					in, vout, ok := parseOutpoint(op)
-					if !ok {
-						continue
-					}
-					topics, err := d.store.OwnerJournalTopics(ctx, in, vout)
-					if err != nil {
-						return nil, err
-					}
-					for _, topic := range topics {
-						set[topic] = true
-					}
+		}
+		if rec == nil || rec.Restore == nil {
+			topics, known, err := inputTopics(ctx, d.es, tx)
+			if err != nil {
+				return nil, false, err
+			}
+			if !known {
+				quiesce = true
+			}
+			for _, topic := range topics {
+				set[topic] = true
+			}
+		} else {
+			for _, op := range rec.Restore.SpentOutpoints {
+				in, vout, ok := parseOutpoint(op)
+				if !ok {
+					continue
+				}
+				topics, err := d.store.OwnerJournalTopics(ctx, in, vout)
+				if err != nil {
+					return nil, false, err
+				}
+				for _, topic := range topics {
+					set[topic] = true
 				}
 			}
 		}
 		tokens, err := d.store.TokensTouchedBy(ctx, tx)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		for _, id := range tokens {
 			if topic, err := mandala.TokenTopic(id); err == nil {
@@ -223,7 +246,34 @@ func evictionKeys(ctx context.Context, d evictDeps, closure []string) ([]string,
 			set[own] = true
 		}
 	}
-	return slices.Sorted(maps.Keys(set)), nil
+	return slices.Sorted(maps.Keys(set)), quiesce, nil
+}
+
+// inputTopics lists every topic holding an output of a transaction txid spends (a superset of the topics a resubmit
+// of txid could mark its inputs spent on), read from txid's own transaction in the engine. known is false when no
+// stored output of txid carries it.
+func inputTopics(ctx context.Context, es *enginestore.Store, txid string) (topics []string, known bool, err error) {
+	raw, found, err := es.RawTxHexByTxid(ctx, txid)
+	if err != nil || !found {
+		return nil, false, err
+	}
+	tx, err := transaction.NewTransactionFromHex(raw)
+	if err != nil {
+		return nil, false, err
+	}
+	seen := map[string]bool{}
+	for _, in := range tx.Inputs {
+		if in.SourceTXID == nil || seen[in.SourceTXID.String()] {
+			continue
+		}
+		seen[in.SourceTXID.String()] = true
+		got, err := es.OutputTopics(ctx, in.SourceTXID.String())
+		if err != nil {
+			return nil, false, err
+		}
+		topics = append(topics, got...)
+	}
+	return topics, true, nil
 }
 
 // subset reports whether every key of a is in b (b sorted).
