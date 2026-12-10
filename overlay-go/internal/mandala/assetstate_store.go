@@ -51,6 +51,32 @@ func scalarsOf(st AssetAdminState) assetStateScalars {
 		LastProcessedHeight: st.LastProcessedHeight, LastProcessedOffset: st.LastProcessedOffset, LastAdmitSeq: st.LastAdmitSeq}
 }
 
+// scalarDelta splits next's scalars into the ones a fold from prev changed, plus the fold position ($set), and the
+// rest ($setOnInsert: written only when the token has no state document yet). Two folds that read the same state
+// then never overwrite each other's scalar: a block folded beside a pause leaves isPaused alone.
+func scalarDelta(prev, next AssetAdminState) (set, onInsert bson.D) {
+	same := func(a, b *int64) bool { return (a == nil && b == nil) || (a != nil && b != nil && *a == *b) }
+	for _, f := range []struct {
+		key     string
+		value   any
+		changed bool
+	}{
+		{"isPaused", next.IsPaused, prev.IsPaused != next.IsPaused},
+		{"accessMode", next.AccessMode, prev.AccessMode != next.AccessMode},
+		{"feeRatePerKb", next.FeeRatePerKb, !same(prev.FeeRatePerKb, next.FeeRatePerKb)},
+		{"lastProcessedHeight", next.LastProcessedHeight, true},
+		{"lastProcessedOffset", next.LastProcessedOffset, true},
+		{"lastAdmitSeq", next.LastAdmitSeq, true},
+	} {
+		if f.changed {
+			set = append(set, bson.E{Key: f.key, Value: f.value})
+		} else {
+			onInsert = append(onInsert, bson.E{Key: f.key, Value: f.value})
+		}
+	}
+	return set, onInsert
+}
+
 // assetEntry is one mandalaAssetStateEntries document. Key is the lowercased value every membership test compares;
 // Value keeps the spelling the state was written with. Amount and Owner are a frozen entry's fold context.
 type assetEntry struct {
@@ -169,18 +195,19 @@ func (s *Store) readAssetEntries(ctx context.Context, filter bson.D) ([]assetEnt
 }
 
 // readAssetState reads the token's scalars and the entries entryFilter selects (nil: none); a token with no state
-// document reads DefaultAssetState(tokenID, nil), which is not persisted.
+// document reads the scalars of DefaultAssetState(tokenID, nil), which is not persisted, with its stored entries.
 func (s *Store) readAssetState(ctx context.Context, tokenID string, entryFilter bson.D) (AssetAdminState, error) {
 	var sc assetStateScalars
 	found, err := storeFindOne(ctx, s.states, bson.D{{Key: "tokenId", Value: tokenID}}, &sc)
 	if err != nil {
 		return AssetAdminState{}, err
 	}
-	if !found {
-		return DefaultAssetState(tokenID, nil), nil
+	// No state document: the default scalars, but the stored entries still count (a frozen coin stays frozen).
+	st := DefaultAssetState(tokenID, nil)
+	if found {
+		st = AssetAdminState{TokenID: sc.TokenID, IsPaused: sc.IsPaused, AccessMode: sc.AccessMode, FeeRatePerKb: sc.FeeRatePerKb,
+			LastProcessedHeight: sc.LastProcessedHeight, LastProcessedOffset: sc.LastProcessedOffset, LastAdmitSeq: sc.LastAdmitSeq}
 	}
-	st := AssetAdminState{TokenID: sc.TokenID, IsPaused: sc.IsPaused, AccessMode: sc.AccessMode, FeeRatePerKb: sc.FeeRatePerKb,
-		LastProcessedHeight: sc.LastProcessedHeight, LastProcessedOffset: sc.LastProcessedOffset, LastAdmitSeq: sc.LastAdmitSeq}
 	var entries []assetEntry
 	if entryFilter != nil {
 		if entries, err = s.readAssetEntries(ctx, entryFilter); err != nil {
@@ -216,24 +243,33 @@ func foldKeys(d AdminDetails) (outpoints, identities []string) {
 	return outpoints, identities
 }
 
-// ApplyAssetState writes next over prev: the scalars, and per list only the change from prev's entries to next's
-// (removed keys deleted, changed entries rewritten in place, new keys appended after every stored entry). prev must
-// hold every stored entry of the keys next lists or drops (GetAssetState, or GetAssetStateFor over the fold's keys);
-// entries prev does not hold are left as they are.
+// ApplyAssetState writes next over prev: only the scalars that differ from prev plus the fold position (scalarDelta),
+// and per list only the change from prev's entries to next's (removed keys deleted, changed entries rewritten in
+// place, new keys appended after every stored entry). prev must hold every stored entry of the keys next lists or
+// drops (GetAssetState, or GetAssetStateFor over the fold's keys); entries prev does not hold are left as they are.
 func (s *Store) ApplyAssetState(ctx context.Context, prev, next AssetAdminState) error {
 	if err := s.syncAssetEntries(ctx, next.TokenID, prev, next); err != nil {
 		return err
 	}
-	return storeUpsertSet(ctx, s.states, bson.D{{Key: "tokenId", Value: next.TokenID}}, scalarsOf(next))
+	set, onInsert := scalarDelta(prev, next)
+	update := bson.D{{Key: "$set", Value: set}}
+	if len(onInsert) > 0 {
+		update = append(update, bson.E{Key: "$setOnInsert", Value: onInsert})
+	}
+	_, err := s.states.UpdateOne(ctx, bson.D{{Key: "tokenId", Value: next.TokenID}}, update, options.UpdateOne().SetUpsert(true))
+	return err
 }
 
-// PutAssetState replaces the token's state: the scalars ($set upsert by tokenId) and every list.
+// PutAssetState replaces the token's state: every scalar ($set upsert by tokenId) and every list.
 func (s *Store) PutAssetState(ctx context.Context, st AssetAdminState) error {
 	prev, err := s.storedEntriesState(ctx, st.TokenID)
 	if err != nil {
 		return err
 	}
-	return s.ApplyAssetState(ctx, prev, st)
+	if err := s.syncAssetEntries(ctx, st.TokenID, prev, st); err != nil {
+		return err
+	}
+	return storeUpsertSet(ctx, s.states, bson.D{{Key: "tokenId", Value: st.TokenID}}, scalarsOf(st))
 }
 
 // PutAssetStateIfAbsent stores the state unless the token has one: true iff this call inserted.

@@ -190,3 +190,70 @@ func TestNewStoreMovesLegacyAssetStateLists(t *testing.T) {
 		t.Fatalf("second boot:\n got %+v\nwant %+v", got, want)
 	}
 }
+
+// Review P2-2: two folds of one token that read the same state each write only the scalars they changed (plus the
+// fold position), so a block folded beside a pause never undoes the pause.
+func TestConcurrentFoldsKeepEachOthersScalars(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newTestStore(t)
+	tok := stHex(0xaa) + "_0"
+	base := DefaultAssetState(tok, nil)
+	if err := s.PutAssetState(ctx, base); err != nil {
+		t.Fatal(err)
+	}
+	read := stGetState(t, s, tok) // both folds read this state
+
+	paused := read
+	paused.IsPaused, paused.LastProcessedHeight, paused.LastAdmitSeq = true, 10, 1
+	if err := s.ApplyAssetState(ctx, read, paused); err != nil {
+		t.Fatal(err)
+	}
+	fee := int64(3)
+	blocked := read
+	blocked.BlockedIdentities, blocked.AccessMode, blocked.FeeRatePerKb = []string{stKeyA}, "allowlist", &fee
+	blocked.LastProcessedHeight, blocked.LastAdmitSeq = 10, 2
+	if err := s.ApplyAssetState(ctx, read, blocked); err != nil {
+		t.Fatal(err)
+	}
+	got := stGetState(t, s, tok)
+	if !got.IsPaused || got.AccessMode != "allowlist" || got.FeeRatePerKb == nil || *got.FeeRatePerKb != 3 ||
+		len(got.BlockedIdentities) != 1 || got.LastAdmitSeq != 2 {
+		t.Fatalf("state = %+v, want the pause kept beside the block's changes and its fold position", got)
+	}
+
+	// Applied with no state document, the unchanged scalars are written from next.
+	other := stHex(0xbb) + "_0"
+	def := DefaultAssetState(other, nil)
+	next := def
+	next.IsPaused = true
+	if err := s.ApplyAssetState(ctx, def, next); err != nil {
+		t.Fatal(err)
+	}
+	if got := stGetState(t, s, other); !got.IsPaused || got.AccessMode != "denylist" {
+		t.Fatalf("state without a document = %+v", got)
+	}
+}
+
+// Review P2-3: the entries are read whether or not the token has a scalar document, so a frozen coin stays frozen.
+func TestEntriesReadWithoutTheStateDocument(t *testing.T) {
+	ctx := context.Background()
+	s, db := newTestStore(t)
+	tok := stHex(0xaa) + "_0"
+	want := stFullState(tok)
+	if err := s.PutAssetState(ctx, want); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Collection(AssetStatesCollection).DeleteOne(ctx, bson.D{{Key: "tokenId", Value: tok}}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetAssetStateFor(ctx, tok, []string{want.FrozenOutpoints[0].Outpoint}, []string{stKeyA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.FrozenOutpoints) != 1 || len(got.BlockedIdentities) != 1 || len(got.AllowedIdentities) != 1 || got.AccessMode != "denylist" {
+		t.Fatalf("state = %+v, want the default scalars with the stored entries", got)
+	}
+	if all := stGetState(t, s, tok); len(all.EvictedOutpoints) != 2 || len(all.BlockedIdentities) != 2 {
+		t.Fatalf("GetAssetState = %+v, want every stored entry", all)
+	}
+}
