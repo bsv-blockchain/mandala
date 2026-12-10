@@ -69,7 +69,7 @@ silent 0 or a truncated value.
 | `NODE_NAME` | yes | Database `<NODE_NAME>_lookup_services`. Use a fresh name (e.g. `mandala_1color`); never reuse `mandala`, `mandala162` or `mandala_q3`, and never drop an existing database. An old-format database fails closed on every amount read. |
 | `SERVER_PRIVATE_KEY` | yes | The overlay key: decrypts linkage, signs the attested (`tm_color_*`) and σI v3 (`tm_mandala`) admission signatures; its identity key is the K every deploy `req` must name. |
 | `HOSTING_URL`, `MONGO_URL`, `NETWORK` | yes | `NETWORK` is `main` or `test`; the `MONGO_URL` path is ignored. |
-| `MONGO_INITDB_ROOT_USERNAME`, `MONGO_INITDB_ROOT_PASSWORD` | compose | `docker-compose.yml` requires both: it runs MongoDB with authentication and no host port, and builds `MONGO_URL` from them. |
+| `MONGO_INITDB_ROOT_*`, `MONGO_OVERLAY_*` | compose | `docker-compose.yml` requires all four: MongoDB runs with authentication and no host port; root is for administration, and `MONGO_URL` is built from the overlay user (readWrite on `<NODE_NAME>_lookup_services`). |
 | `MANDALA_ISSUER_KEYS` | yes | JSON array of trusted issuer identity keys. |
 | `MANDALA_TOKEN_ALLOWLIST` | no | JSON array of deploy txids to host; unset follows every token, `[]` hosts none. |
 | `PORT` | no | Listen port, default `8080`. |

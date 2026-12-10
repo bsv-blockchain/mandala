@@ -55,11 +55,15 @@ cd overlay-go
 cp .env.example .env
 openssl rand -hex 32   # -> SERVER_PRIVATE_KEY
 openssl rand -hex 24   # -> MONGO_INITDB_ROOT_PASSWORD
+openssl rand -hex 24   # -> MONGO_OVERLAY_PASSWORD
 ```
 
-Paste the outputs into `.env` as `SERVER_PRIVATE_KEY` and
-`MONGO_INITDB_ROOT_PASSWORD` (compose refuses to start without the password).
-Then start the overlay and MongoDB:
+Paste the outputs into `.env` as `SERVER_PRIVATE_KEY`,
+`MONGO_INITDB_ROOT_PASSWORD` and `MONGO_OVERLAY_PASSWORD`. Do this before any
+other `docker compose` command: until `NODE_NAME` and the four `MONGO_*`
+credentials are set, every compose command (`up`, `down`, `logs`, `ps`,
+`exec`) aborts with `required variable ... is missing a value`. Then start the
+overlay and MongoDB:
 
 ```bash
 docker compose up --build
@@ -69,8 +73,9 @@ The boot log line `mandala overlay-go: ... identity=<pubkey>` prints the
 overlay's identity public key; save it for step 2.
 
 MongoDB runs with authentication and is not published on any host port; only
-the overlay reaches it over the compose network. Inspect it with
-`docker compose exec mongodb mongosh -u mandala -p`.
+the overlay reaches it over the compose network, as `MONGO_OVERLAY_USERNAME`
+(readWrite on `<NODE_NAME>_lookup_services` only). The root user is for
+administration: `docker compose exec mongodb mongosh -u mandala_root -p`.
 
 Verify it's running:
 
@@ -273,8 +278,10 @@ See `overlay-go/.env.example` for every option. Required:
 NODE_NAME=mandala
 SERVER_PRIVATE_KEY=<openssl rand -hex 32>
 HOSTING_URL=http://localhost:8081
-MONGO_INITDB_ROOT_USERNAME=mandala
-MONGO_INITDB_ROOT_PASSWORD=<openssl rand -hex 24>   # compose builds MONGO_URL from these two
+MONGO_INITDB_ROOT_USERNAME=mandala_root
+MONGO_INITDB_ROOT_PASSWORD=<openssl rand -hex 24>   # admin only
+MONGO_OVERLAY_USERNAME=mandala                      # compose builds MONGO_URL from these two;
+MONGO_OVERLAY_PASSWORD=<openssl rand -hex 24>       # only A-Z a-z 0-9 . _ ~ - allowed
 MONGO_URL=mongodb://mongodb:27017/mandala           # read only outside compose
 NETWORK=test                # or main
 # Optional — makes the overlay a full network participant (broadcast + SPV):
@@ -318,11 +325,25 @@ VITE_MESSAGEBOX_URL=https://messagebox.babbage.systems
 - Check `docker compose logs mongodb` for MongoDB errors.
 - Verify `.env` has the correct `SERVER_PRIVATE_KEY` (no leading/trailing whitespace).
 - Clear volumes: `docker compose down -v && docker compose up --build`.
-- `Authentication failed` / `requires authentication` from MongoDB: the root
-  user is created only when the `mongo-data` volume is first initialised, so a
-  volume from before authentication was enabled (or created with another
-  password) does not match `.env`. Remove it with `docker compose down -v`
-  (this deletes its data).
+- `dependency failed to start: container ... mongodb ... is unhealthy`, or
+  `Authentication failed` from the overlay: the MongoDB users are created only
+  when the `mongo-data` volume is first initialised. A volume from before
+  authentication was enabled has no users; add them in place, keeping its data
+  (MongoDB's localhost exception allows creating the first user):
+
+  ```bash
+  docker compose up -d mongodb
+  docker compose exec mongodb mongosh --quiet /docker-entrypoint-initdb.d/10-overlay-user.js
+  docker compose up -d
+  ```
+
+  The script is idempotent and leaves existing users unchanged, so it cannot
+  fix a password that differs from `.env`; change that one with
+  `db.getSiblingDB("admin").changeUserPassword(...)` as root. For a throwaway
+  local stack, `docker compose down -v` deletes the volume and all its data
+  instead.
+- `mongodb` exits with `MONGO_OVERLAY_... must be non-empty and use only ...`:
+  the overlay credentials are embedded in `MONGO_URL`; use `openssl rand -hex 24`.
 
 ### App won't connect to overlay
 

@@ -1,6 +1,6 @@
 # Mandala demo runbook (agent pickup)
 
-> **Stack decision (2026-10-03):** the overlay is `overlay-go/` (Go, MongoDB only — no SQLite/MySQL/Postgres), started with `cd overlay-go && docker compose up` on `:8081`. The TS `overlay/` notes below describe the earlier live setup and the parity reference only.
+> **Stack decision (2026-10-03):** the overlay is `overlay-go/` (Go, MongoDB only — no SQLite/MySQL/Postgres), started with `cd overlay-go && docker compose up` on `:8081` (set `NODE_NAME`, `MONGO_INITDB_ROOT_*` and `MONGO_OVERLAY_*` in `overlay-go/.env` first: MongoDB runs with authentication and no host port; an older unauthenticated `mongo-data` volume needs its users added in place, see the compose file's header). The TS `overlay/` notes below describe the earlier live setup and the parity reference only.
 
 Last updated: 2026-10-03. TS overlay (`:8080`) runs the **BRC-162 P2 build** (feat/brc162: @bsv/overlay-topics/templates 2.0.0 from vendored tarballs in overlay/vendor) on a **fresh node**: `NODE_NAME=mandala162` → Mongo db `mandala162_lookup_services`, `SQLITE_FILE=/tmp/mandala162-overlay.sqlite`. Started via `.claude/launch.json` `mandala-overlay`; boot log shows `engine migrations`, `owner index refold`, and `owner index tm_mandala: scanned …` lines, then ready. The old-format state (`mandala_lookup_services`, `/tmp/mandala-overlay.sqlite`) is untouched and obsolete. Never point the P2 build at it; there is no boot guard. `overlay/.env` pre-P2 backup: `overlay/.env.bak-premandala162`.
 

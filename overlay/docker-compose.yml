@@ -5,26 +5,54 @@
 # name (`${NODE_NAME}_lookup_services`), so against a shared Mongo never run
 # app traffic through both.
 #
-# MongoDB runs with authentication (MONGO_INITDB_ROOT_* from .env) and
-# publishes no host port; MONGO_URL below is built from those credentials and
-# overrides the one in .env. Docker-published ports bypass host firewalls such
-# as ufw, so never add a 27017 mapping here. The credentials take effect only
-# when the mongo-data volume is first created.
+# MongoDB runs with authentication and publishes no host port, exactly as in
+# overlay-go/docker-compose.yml (whose header explains the users, the required
+# .env variables and the in-place migration of an unauthenticated volume); it
+# reuses overlay-go/mongo for the entrypoint check and the user init. Docker-
+# published ports bypass host firewalls such as ufw, so never add a 27017
+# mapping here.
 services:
   mongodb:
     image: mongo:7@sha256:9cd8fe3671ece58fce719a18daf16aab516a971f5f5ba59bed330ae10778c20f
+    # check-env.sh refuses overlay credentials that MONGO_URL would need to
+    # escape, then hands over to the image's own entrypoint.
+    entrypoint: ["sh", "/mandala/check-env.sh"]
+    command: ["mongod"]
     environment:
       MONGO_INITDB_ROOT_USERNAME: ${MONGO_INITDB_ROOT_USERNAME:?set MONGO_INITDB_ROOT_USERNAME in .env}
       MONGO_INITDB_ROOT_PASSWORD: ${MONGO_INITDB_ROOT_PASSWORD:?set MONGO_INITDB_ROOT_PASSWORD in .env}
-    volumes: ["mongo-data:/data/db"]
+      MONGO_OVERLAY_USERNAME: ${MONGO_OVERLAY_USERNAME:?set MONGO_OVERLAY_USERNAME in .env}
+      MONGO_OVERLAY_PASSWORD: ${MONGO_OVERLAY_PASSWORD:?set MONGO_OVERLAY_PASSWORD in .env}
+      NODE_NAME: ${NODE_NAME:?set NODE_NAME in .env}
+    volumes:
+      - mongo-data:/data/db
+      - ../overlay-go/mongo/check-env.sh:/mandala/check-env.sh:ro
+      - ../overlay-go/mongo/initdb:/docker-entrypoint-initdb.d:ro
+    # Healthy once the overlay user can log in on the container's network
+    # address. The image's first-boot init runs a temporary mongod on
+    # 127.0.0.1 only, so this cannot pass before init has finished.
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet --host \"$$(hostname -i | cut -d ' ' -f1)\" --eval 'db.getSiblingDB(\"admin\").auth(process.env.MONGO_OVERLAY_USERNAME, process.env.MONGO_OVERLAY_PASSWORD).ok' | grep -qx 1"]
+      interval: 5s
+      timeout: 10s
+      retries: 12
+      start_period: 30s
   overlay:
     build: .
     env_file: .env
     environment:
-      MONGO_URL: mongodb://${MONGO_INITDB_ROOT_USERNAME}:${MONGO_INITDB_ROOT_PASSWORD}@mongodb:27017/mandala?authSource=admin
+      # The overlay logs in as the readWrite user created by
+      # ../overlay-go/mongo/initdb/10-overlay-user.js, never as root; the root
+      # credentials that env_file would pass in are blanked.
+      MONGO_URL: mongodb://${MONGO_OVERLAY_USERNAME}:${MONGO_OVERLAY_PASSWORD}@mongodb:27017/mandala?authSource=admin
+      MONGO_INITDB_ROOT_USERNAME: ""
+      MONGO_INITDB_ROOT_PASSWORD: ""
     ports: ["8080:8080"]
     volumes: ["overlay-data:/data"]
-    depends_on: ["mongodb"]
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    restart: unless-stopped
     # SIGTERM drains through OverlayExpress.close() with a 25s deadline
     # (src/shutdown.ts); compose must not SIGKILL before that deadline.
     stop_grace_period: 30s
