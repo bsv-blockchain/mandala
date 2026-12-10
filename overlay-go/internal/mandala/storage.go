@@ -688,14 +688,89 @@ func (s *Store) AppendAdminHistory(ctx context.Context, e AdminHistoryEntry) (bo
 	}, e)
 }
 
+// adminFoldSort is the fold order, served by the {tokenId, height, offset, admitSeq} index.
+var adminFoldSort = storeAsc("height", "offset", "admitSeq")
+
 // FindAdminHistory lists the token's history in fold order (height, offset, admitSeq); limit 0 = all.
 func (s *Store) FindAdminHistory(ctx context.Context, tokenID string, limit, skip int64) ([]AdminHistoryEntry, error) {
-	opts := options.Find().SetSort(storeAsc("height", "offset", "admitSeq")).SetSkip(skip).SetProjection(bson.D{{Key: "_id", Value: 0}})
+	opts := options.Find().SetSort(adminFoldSort).SetSkip(skip).SetProjection(bson.D{{Key: "_id", Value: 0}})
 	if limit > 0 {
 		opts = opts.SetLimit(limit)
 	}
 	cur, err := s.history.Find(ctx, bson.D{{Key: "tokenId", Value: tokenID}}, opts)
 	return storeAll[AdminHistoryEntry](ctx, cur, err)
+}
+
+// EachAdminHistory calls fn with every history row of the token in fold order, read through a cursor so the whole
+// history is never held at once (the /admin/admin-history route encodes as it reads). An error from fn stops the
+// walk and is returned.
+func (s *Store) EachAdminHistory(ctx context.Context, tokenID string, fn func(AdminHistoryEntry) error) error {
+	cur, err := s.history.Find(ctx, bson.D{{Key: "tokenId", Value: tokenID}}, options.Find().SetSort(adminFoldSort).SetProjection(bson.D{{Key: "_id", Value: 0}}))
+	if err != nil {
+		return err
+	}
+	defer cur.Close(ctx)
+	for cur.Next(ctx) {
+		var e AdminHistoryEntry
+		if err := cur.Decode(&e); err != nil {
+			return err
+		}
+		if err := fn(e); err != nil {
+			return err
+		}
+	}
+	return cur.Err()
+}
+
+// AdminHistorySummary is the /admin/admin-summary body: the totals are exact decimal strings in JSON, actionCount a
+// number (contract §0, §6).
+type AdminHistorySummary struct {
+	TotalIssued   Amount `json:"totalIssued"`
+	TotalRedeemed Amount `json:"totalRedeemed"`
+	ActionCount   int64  `json:"actionCount"`
+}
+
+func adminSummaryPipeline(tokenID string) mongo.Pipeline {
+	zero := zeroAmount() // a Decimal128 0, so a sum of only zero deltas still reads as an Amount
+	return mongo.Pipeline{
+		{{Key: "$match", Value: bson.D{{Key: "tokenId", Value: tokenID}}}},
+		{{Key: "$group", Value: bson.D{
+			{Key: "_id", Value: nil},
+			{Key: "issued", Value: bson.D{{Key: "$sum", Value: bson.D{{Key: "$cond", Value: bson.A{bson.D{{Key: "$gt", Value: bson.A{"$delta", zero}}}, "$delta", zero}}}}}},
+			{Key: "redeemed", Value: bson.D{{Key: "$sum", Value: bson.D{{Key: "$cond", Value: bson.A{bson.D{{Key: "$lt", Value: bson.A{"$delta", zero}}},
+				bson.D{{Key: "$subtract", Value: bson.A{zero, "$delta"}}}, zero}}}}}},
+			{Key: "count", Value: bson.D{{Key: "$sum", Value: 1}}},
+		}}},
+	}
+}
+
+// SummarizeAdminHistory is TS summarizeHistory as one aggregate: Σ positive delta issued, Σ |negative delta|
+// redeemed, one action per row. TS dedupes per (txid, outputIndex) because its re-admits append duplicates; here the
+// unique (tokenId, txid, outputIndex) index means a token's rows are already one per outpoint. Decimal128 sums of
+// integers are exact below 10^34; a total beyond the storage range comes back rounded, does not decode, and is an
+// error, never a clamp.
+func (s *Store) SummarizeAdminHistory(ctx context.Context, tokenID string) (AdminHistorySummary, error) {
+	cur, err := s.history.Aggregate(ctx, adminSummaryPipeline(tokenID))
+	rows, err := storeAll[struct {
+		Issued   bson.RawValue `bson:"issued"`
+		Redeemed bson.RawValue `bson:"redeemed"`
+		Count    int64         `bson:"count"`
+	}](ctx, cur, err)
+	if err != nil {
+		return AdminHistorySummary{}, err
+	}
+	sum := AdminHistorySummary{TotalIssued: zeroAmount(), TotalRedeemed: zeroAmount()}
+	if len(rows) == 0 {
+		return sum, nil
+	}
+	if err := sum.TotalIssued.UnmarshalBSONValue(byte(rows[0].Issued.Type), rows[0].Issued.Value); err != nil {
+		return AdminHistorySummary{}, fmt.Errorf("admin summary: total issued: %w", err)
+	}
+	if err := sum.TotalRedeemed.UnmarshalBSONValue(byte(rows[0].Redeemed.Type), rows[0].Redeemed.Value); err != nil {
+		return AdminHistorySummary{}, fmt.Errorf("admin summary: total redeemed: %w", err)
+	}
+	sum.ActionCount = rows[0].Count
+	return sum, nil
 }
 
 // PageAdminHistoryNewestFirst lists a page of the token's history by admitSeq descending. The
