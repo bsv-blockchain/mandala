@@ -12,8 +12,9 @@ import { readMandalaConfig } from './lib/mandala/config'
 import './globals.css'
 
 // The library reads no environment (it must stay Metro/Hermes-safe), so the
-// app hands Vite's env over before anything renders. VITE_ADMIN_API_TOKEN is
-// optional and only travels on the identity-bearing /admin routes.
+// app hands Vite's env over before anything renders. No admin credential is
+// configured here: the identity-bearing /admin routes are signed per request
+// by the connected wallet (S4, @bsv/mandala adminRequest).
 //
 // S5 fail closed: a missing or malformed overlay identity key (or overlay /
 // MessageBox URL) configures nothing and hands the reason to WalletProvider,
@@ -31,8 +32,7 @@ const env = import.meta.env
 const mandalaConfig = readMandalaConfig({
   VITE_OVERLAY_URL: env.VITE_OVERLAY_URL,
   VITE_OVERLAY_IDENTITY_KEY: env.VITE_OVERLAY_IDENTITY_KEY,
-  VITE_MESSAGEBOX_URL: env.VITE_MESSAGEBOX_URL,
-  VITE_ADMIN_API_TOKEN: env.VITE_ADMIN_API_TOKEN
+  VITE_MESSAGEBOX_URL: env.VITE_MESSAGEBOX_URL
 })
 if (mandalaConfig.ok) {
   configureMandala(mandalaConfig.config)
