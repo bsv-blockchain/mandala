@@ -333,4 +333,8 @@ func TestOutputSpendStatesIsOneIndexedReadWithoutBEEF(t *testing.T) {
 	}
 	plan := testmongo.WinningPlan(t, db, testmongo.FindCmd("engineOutputs", outputSpendStatesFilter(tokenTopicA, ask), nil, 0, 0))
 	testmongo.RequireIndexServed(t, "OutputSpendStates", plan, "topic_1_txid_1_outputIndex_1")
+	// Review P2-6: the filter matches the asked pairs only, never the cross pairs of their txids and vouts (b.1).
+	if n, err := db.Collection("engineOutputs").CountDocuments(ctx, outputSpendStatesFilter(tokenTopicA, ask)); err != nil || n != 3 {
+		t.Fatalf("filter matches %d documents, %v; want the 3 asked that exist", n, err)
+	}
 }

@@ -1058,8 +1058,8 @@ func (s *Store) AdmittedOutputState(ctx context.Context, txid string, vout uint3
 
 // OutputSpendStates reads, in one query and without the BEEF, whether each of ops has an output document on topic
 // (a key of the result) and whether it is marked spent (its value); outpoints with no document are absent. The
-// query is one range of the unique {topic, txid, outputIndex} index (txid $in, outputIndex $in); the cross pairs it
-// also matches are dropped here. It backs the color-* lookups, which need no script. Not part of engine.Storage.
+// query reads the unique {topic, txid, outputIndex} index at the asked outpoints only (outputSpendStatesFilter). It
+// backs the color-* lookups, which need no script. Not part of engine.Storage.
 func (s *Store) OutputSpendStates(ctx context.Context, topic string, ops []transaction.Outpoint) (map[transaction.Outpoint]bool, error) {
 	out := make(map[transaction.Outpoint]bool, len(ops))
 	if len(ops) == 0 {
@@ -1095,21 +1095,29 @@ func (s *Store) OutputSpendStates(ctx context.Context, topic string, ops []trans
 	return out, cur.Err()
 }
 
+// outputSpendStatesFilter is an $or with one arm per asked txid, each {topic, txid, outputIndex $in that txid's asked
+// vouts}, so it matches exactly the asked outpoints (never the cross pairs of their txids and vouts) and every arm is
+// one range of the unique {topic, txid, outputIndex} index (topic sits in each arm, so no topic-only index wins).
 func outputSpendStatesFilter(topic string, ops []transaction.Outpoint) bson.D {
-	txids, vouts := bson.A{}, bson.A{}
-	seenTxid, seenVout := map[string]bool{}, map[uint32]bool{}
+	var txids []string
+	vouts := map[string]bson.A{}
+	seen := map[transaction.Outpoint]bool{}
 	for _, op := range ops {
-		if t := op.Txid.String(); !seenTxid[t] {
-			seenTxid[t] = true
+		if seen[op] {
+			continue
+		}
+		seen[op] = true
+		t := op.Txid.String()
+		if _, ok := vouts[t]; !ok {
 			txids = append(txids, t)
 		}
-		if !seenVout[op.Index] {
-			seenVout[op.Index] = true
-			vouts = append(vouts, op.Index)
-		}
+		vouts[t] = append(vouts[t], op.Index)
 	}
-	return bson.D{{Key: "topic", Value: topic}, {Key: "txid", Value: bson.D{{Key: "$in", Value: txids}}},
-		{Key: "outputIndex", Value: bson.D{{Key: "$in", Value: vouts}}}}
+	or := make(bson.A, 0, len(txids))
+	for _, t := range txids {
+		or = append(or, bson.D{{Key: "topic", Value: topic}, {Key: "txid", Value: t}, {Key: "outputIndex", Value: bson.D{{Key: "$in", Value: vouts[t]}}}})
+	}
+	return bson.D{{Key: "$or", Value: or}}
 }
 
 // storedOutputScript decodes output vout of txid from an output document's stored BEEF (fail closed on any fault).
