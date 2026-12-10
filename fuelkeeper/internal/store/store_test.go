@@ -128,7 +128,7 @@ func TestReleaseExpiryRecheckAndDeny(t *testing.T) {
 			require.EqualValues(t, 1, n)
 			pend, _ := s.RecheckPending(ctx, 10)
 			require.Len(t, pend, 1)
-			ok, err = s.SetRechecked(ctx, "aa.0", true)
+			ok, err = s.SetRechecked(ctx, "aa.0", true, 0)
 			require.NoError(t, err)
 			require.True(t, ok)
 			c, _ := s.ReleasedCandidates(ctx, 10)
@@ -142,7 +142,7 @@ func TestReleaseExpiryRecheckAndDeny(t *testing.T) {
 			// Eviction release puts it back to recheck; a chain "spent" verdict denies the requester.
 			n, _ = s.ReleaseEvicted(ctx, "tx9", []string{"aa.0"})
 			require.EqualValues(t, 1, n)
-			ok, err = s.SetRechecked(ctx, "aa.0", false)
+			ok, err = s.SetRechecked(ctx, "aa.0", false, 0)
 			require.NoError(t, err)
 			require.True(t, ok)
 			rows, _ := s.ByTxid(ctx, "tx9")

@@ -145,3 +145,42 @@ INSERT INTO fuel_requests VALUES ('old', '02aa', 1, 1);`)
 	require.NoError(t, err)
 	require.Equal(t, VerdictOK, v)
 }
+
+// A cleared row with a watch gap stays in rule 2's queue: due again only at
+// recheck_at, and a spent verdict on it is still a CAS hit.
+func TestRecheckWatch(t *testing.T) {
+	for _, e := range openAll(t) {
+		t.Run(e.name, func(t *testing.T) {
+			ctx := context.Background()
+			s := e.s
+			_, _ = s.Claim(ctx, cand("ww.0"), "w1", "02aa", "a.0", 0, 60)
+			_, err := s.Commit(ctx, "w1", []CommitPair{{Outpoint: "ww.0", FeeScript: "fee"}}, 600)
+			require.NoError(t, err)
+			_, err = s.ReleaseRequest(ctx, "w1")
+			require.NoError(t, err)
+
+			ok, err := s.SetRechecked(ctx, "ww.0", true, 600)
+			require.NoError(t, err)
+			require.True(t, ok)
+			rows, _ := s.ByRequest(ctx, "w1")
+			require.False(t, rows[0].NeedsRecheck)
+			require.Equal(t, e.c.t.Unix()+600, rows[0].RecheckAt)
+			require.EqualValues(t, 600, rows[0].RecheckGap)
+			pend, err := s.RecheckPending(ctx, 10)
+			require.NoError(t, err)
+			require.Empty(t, pend, "not due yet")
+
+			e.c.t = e.c.t.Add(600e9)
+			pend, err = s.RecheckPending(ctx, 10)
+			require.NoError(t, err)
+			require.Len(t, pend, 1, "due at recheck_at")
+
+			ok, err = s.SetRechecked(ctx, "ww.0", false, 0)
+			require.NoError(t, err)
+			require.True(t, ok, "a watched row can still be found spent")
+			rows, _ = s.ByRequest(ctx, "w1")
+			require.Equal(t, StatusSpentExternal, rows[0].Status)
+			require.Zero(t, rows[0].RecheckAt)
+		})
+	}
+}

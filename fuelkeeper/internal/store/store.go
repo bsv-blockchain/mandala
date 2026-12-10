@@ -100,6 +100,11 @@ type Reservation struct {
 	SettledAt        *int64
 	CreatedAt        int64
 	UpdatedAt        int64
+	// RecheckAt and RecheckGap (unix seconds, seconds) schedule rule 2's
+	// watch of a cleared released row: the next chain re-check is due at
+	// RecheckAt; RecheckGap is the gap that produced it. 0 = not watched.
+	RecheckAt  int64
+	RecheckGap int64
 }
 
 // Quotas are the per-requester and global draft limits (spec §4.3 step 2).
@@ -326,7 +331,7 @@ func b2i(b bool) int {
 
 const reservationCols = `outpoint, satoshis, fuel_script, fuel_beef, derivation_prefix, derivation_suffix,
   request_id, requester, asset_id, pair_index, fee_script, key_id, fee_amount,
-  status, needs_recheck, txid, expires_at, settled_at, created_at, updated_at`
+  status, needs_recheck, txid, expires_at, settled_at, created_at, updated_at, recheck_at, recheck_gap`
 
 func scanReservations(rows *sql.Rows) ([]Reservation, error) {
 	defer rows.Close()
@@ -343,7 +348,7 @@ func scanReservations(rows *sql.Rows) ([]Reservation, error) {
 		)
 		if err := rows.Scan(&r.Outpoint, &sats, &r.FuelScript, &r.FuelBeef, &r.DerivationPrefix, &r.DerivationSuffix,
 			&reqID, &requester, &assetID, &r.PairIndex, &feeScript, &keyID, &feeAmount,
-			&status, &needsRecheck, &txid, &r.ExpiresAt, &settledAt, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			&status, &needsRecheck, &txid, &r.ExpiresAt, &settledAt, &r.CreatedAt, &r.UpdatedAt, &r.RecheckAt, &r.RecheckGap); err != nil {
 			return nil, fmt.Errorf("store: scan reservation: %w", err)
 		}
 		if sats < 0 {
@@ -853,44 +858,63 @@ func (s *Store) ExpireReserved(ctx context.Context) (int64, error) {
   WHERE status='reserved' AND expires_at<?`, now, now)
 }
 
-// RecheckPending lists released rows awaiting a chain check (rule 2), oldest
-// first.
+// inRecheck is the condition for a released row rule 2 still looks at:
+// awaiting its first chain check (needs_recheck=1) or cleared but watched
+// (recheck_at > 0).
+const inRecheck = `status='released' AND (needs_recheck=1 OR recheck_at>0)`
+
+// RecheckPending lists released rows due for a chain check (rule 2), oldest
+// update first: rows awaiting their first check, and watched rows whose
+// recheck_at has come.
 func (s *Store) RecheckPending(ctx context.Context, limit int) ([]Reservation, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
-	return s.selectReservations(ctx, `status='released' AND needs_recheck=1 ORDER BY updated_at, outpoint LIMIT ?`, limit)
+	return s.selectReservations(ctx, `status='released' AND (needs_recheck=1 OR (recheck_at>0 AND recheck_at<=?))
+  ORDER BY updated_at, outpoint LIMIT ?`, s.unix(), limit)
 }
 
-// SetRechecked records a rule-2 verdict: unspent → needs_recheck=0 (claimable
-// again); spent → spent_external (terminal). CAS on released,
-// needs_recheck=1. The bool is true only when this call made the transition;
-// false means the row moved on meanwhile (e.g. /settle repaired it to
-// consumed), so the caller must not deny the requester on a stale verdict.
-func (s *Store) SetRechecked(ctx context.Context, outpoint string, unspent bool) (bool, error) {
-	query := `UPDATE fuel_reservations SET status='spent_external', needs_recheck=0, updated_at=?
-  WHERE outpoint=? AND status='released' AND needs_recheck=1`
+// SetRechecked records a rule-2 verdict: unspent → needs_recheck=0 (its last
+// holder may submit late), and with watchGap > 0 the row stays watched: the
+// next re-check is due watchGap seconds from now (watchGap ≤ 0 ends the
+// watch); spent → spent_external (terminal, never watched). CAS on a released
+// row rule 2 still looks at. The bool is true only when this call made the
+// transition; false means the row moved on meanwhile (e.g. /settle repaired
+// it to consumed), so the caller must not deny the requester on a stale
+// verdict.
+func (s *Store) SetRechecked(ctx context.Context, outpoint string, unspent bool, watchGap int64) (bool, error) {
+	now := s.unix()
+	query := `UPDATE fuel_reservations SET status='spent_external', needs_recheck=0, recheck_at=0, updated_at=?
+  WHERE outpoint=? AND ` + inRecheck
+	args := []any{now, outpoint}
 	if unspent {
-		query = `UPDATE fuel_reservations SET needs_recheck=0, updated_at=?
-  WHERE outpoint=? AND status='released' AND needs_recheck=1`
+		at := int64(0)
+		if watchGap > 0 {
+			at = now + watchGap
+		} else {
+			watchGap = 0
+		}
+		query = `UPDATE fuel_reservations SET needs_recheck=0, recheck_at=?, recheck_gap=?, updated_at=?
+  WHERE outpoint=? AND ` + inRecheck
+		args = []any{at, watchGap, now, outpoint}
 	}
-	n, err := s.exec(ctx, query, s.unix(), outpoint)
+	n, err := s.exec(ctx, query, args...)
 	if err != nil {
 		return false, err
 	}
 	return n == 1, nil
 }
 
-// TouchRecheck moves a released, needs_recheck=1 row to the back of the
+// TouchRecheck moves a row rule 2 still looks at to the back of the
 // RecheckPending queue (updated_at = now) without changing anything else, so
 // a row whose chain check keeps failing cannot starve the rows behind it.
-// CAS on released, needs_recheck=1: a row that moved on is left alone.
+// CAS on the same condition: a row that moved on is left alone.
 func (s *Store) TouchRecheck(ctx context.Context, outpoint string) error {
 	if outpoint == "" {
 		return errors.New("store: TouchRecheck needs outpoint")
 	}
 	_, err := s.exec(ctx, `UPDATE fuel_reservations SET updated_at=?
-  WHERE outpoint=? AND status='released' AND needs_recheck=1`, s.unix(), outpoint)
+  WHERE outpoint=? AND `+inRecheck, s.unix(), outpoint)
 	return err
 }
 

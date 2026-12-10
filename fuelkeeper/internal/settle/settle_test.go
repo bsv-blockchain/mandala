@@ -144,7 +144,7 @@ func TestSettle_InternalizesEveryRowAndMarksSettled(t *testing.T) {
 	// its last holder in the same tx, and wrongly released by an eviction.
 	_, err := e.st.ReleaseRequest(e.ctx, "req2")
 	require.NoError(t, err)
-	ok, err := e.st.SetRechecked(e.ctx, b[0].fuel.Outpoint, true)
+	ok, err := e.st.SetRechecked(e.ctx, b[0].fuel.Outpoint, true, 0)
 	require.NoError(t, err)
 	require.True(t, ok)
 
@@ -269,7 +269,7 @@ func TestSettle_RepairsSpentExternal(t *testing.T) {
 	e.consume(t, txid, store.ConsumeItem{Outpoint: op, RequestID: "req1"})
 	_, err := e.st.ReleaseEvicted(e.ctx, txid, []string{op})
 	require.NoError(t, err)
-	ok, err := e.st.SetRechecked(e.ctx, op, false)
+	ok, err := e.st.SetRechecked(e.ctx, op, false, 0)
 	require.NoError(t, err)
 	require.True(t, ok)
 

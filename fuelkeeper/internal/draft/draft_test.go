@@ -408,7 +408,7 @@ func TestDraft_NeverReissuesAReleasedRow(t *testing.T) {
 	n, err := h.st.ReleaseRequest(ctx, res.RequestID)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, n)
-	ok, err := h.st.SetRechecked(ctx, first, true)
+	ok, err := h.st.SetRechecked(ctx, first, true, 0)
 	require.NoError(t, err)
 	require.True(t, ok)
 
@@ -427,7 +427,7 @@ func TestDraft_NeverReissuesAReleasedRow(t *testing.T) {
 	only := res.Pairs[0].FuelOutpoint
 	_, err = h1.st.ReleaseRequest(ctx, res.RequestID)
 	require.NoError(t, err)
-	ok, err = h1.st.SetRechecked(ctx, only, true)
+	ok, err = h1.st.SetRechecked(ctx, only, true, 0)
 	require.NoError(t, err)
 	require.True(t, ok)
 	h1.useSource(&relistSource{Fake: h1.src, extra: h1.src.Row(only)})

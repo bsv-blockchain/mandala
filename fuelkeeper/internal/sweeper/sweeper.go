@@ -10,8 +10,12 @@
 //	   service must first call a proven pool row (one the wallet lists as
 //	   spendable) unspent, or rule 2 is skipped for the tick (an error or a
 //	   "spent" canary answer also raises alert=chain_check_untrusted).
-//	   unspent → needs_recheck=0; spent → acted on only after a second "spent"
-//	   reading at least 10 min after the first (in-process memory; a later
+//	   unspent → needs_recheck=0, and a row whose draft committed stays
+//	   watched: re-checked again after a gap that doubles from 10 min to
+//	   24 h, until its fuel is spent or the row leaves released (its signed
+//	   draft is spendable for as long as the fuel is); spent → acted on only
+//	   after a second "spent" reading at least 10 min after the first
+//	   (in-process memory; a later
 //	   unspent reading clears it): spent_external + alert, and deny the last
 //	   requester only when that CAS actually moved the row and the row carries
 //	   no txid (a row with a txid came from an eviction or a rule-4 release:
@@ -65,6 +69,14 @@ const (
 	// Rule2ConfirmGap is the minimum spacing of the two "spent" readings
 	// rule 2 needs before it marks a row spent_external (or denies anyone).
 	Rule2ConfirmGap = 10 * time.Minute
+	// Rule2WatchMinGap and Rule2WatchMaxGap bound how often rule 2 re-checks
+	// a released row it has already cleared: a signed draft stays spendable
+	// for as long as its fuel is, so a cleared row is watched until the fuel
+	// is spent or the row leaves `released`. The gap doubles after every
+	// unspent reading, from the minimum up to the maximum, so a watched row
+	// costs at most one chain lookup per Rule2WatchMaxGap once it settles.
+	Rule2WatchMinGap = 10 * time.Minute
+	Rule2WatchMaxGap = 24 * time.Hour
 	// spentMemoryTTL bounds how long a first "spent" reading is kept for a
 	// row rule 2 has not come back to (only reachable with a recheck queue
 	// longer than one batch). Forgetting a reading only delays a verdict.
@@ -379,7 +391,7 @@ func (s *Sweeper) rule2(ctx context.Context) error {
 			}
 			continue
 		}
-		moved, err := s.st.SetRechecked(ctx, r.Outpoint, unspent)
+		moved, err := s.st.SetRechecked(ctx, r.Outpoint, unspent, watchGap(r))
 		if err != nil {
 			errs = append(errs, fmt.Errorf("recheck %s: %w", r.Outpoint, err))
 			continue // a confirmed spent reading is kept for the next tick
@@ -423,6 +435,19 @@ func (s *Sweeper) rule2(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// watchGap is the next re-check gap for r after an unspent reading. A row
+// whose draft committed handed a signature out that stays spendable while the
+// fuel is, so it is watched: the gap doubles from Rule2WatchMinGap up to
+// Rule2WatchMaxGap. A row released before its draft committed never had a
+// signature issued and is not watched (0).
+func watchGap(r store.Reservation) int64 {
+	if r.FeeScript == "" {
+		return 0
+	}
+	minGap, maxGap := int64(Rule2WatchMinGap/time.Second), int64(Rule2WatchMaxGap/time.Second)
+	return min(max(2*r.RecheckGap, minGap), maxGap)
 }
 
 // chainTrusted is rule 2's canary. Before any verdict is taken from the chain
