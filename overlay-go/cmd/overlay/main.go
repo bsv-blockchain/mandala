@@ -7,12 +7,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"os/signal"
 	"regexp"
+	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -42,6 +45,14 @@ func run() error {
 	port, err := parsePort(os.Getenv("PORT"))
 	if err != nil {
 		return err
+	}
+	// S1: the overlay key must not also be a trusted issuer. Refused on main; on test, one loud warning.
+	warn, err := checkKeySplit(cfg.Network, cfg.ServerPrivKeyHex, cfg.IssuerKeys)
+	if err != nil {
+		return err
+	}
+	if warn != "" {
+		log.Print(warn)
 	}
 
 	// A13: an unset ADMIN_API_TOKEN is a supported dev default (the identity-bearing admin routes stay open), but it
@@ -138,8 +149,8 @@ func requireEnv(getenv envLookup, name string) (string, error) {
 	return v, nil
 }
 
-// loadConfig builds a wiring.Config from the environment. Order: the required NODE_NAME, SERVER_PRIVATE_KEY,
-// HOSTING_URL, MONGO_URL, NETWORK (first missing wins), the NETWORK value, MANDALA_ISSUER_KEYS (required; TS
+// loadConfig builds a wiring.Config from the environment. Order: the required NODE_NAME, SERVER_PRIVATE_KEY (or
+// SERVER_PRIVATE_KEY_FILE, see serverPrivateKey), HOSTING_URL, MONGO_URL, NETWORK (first missing wins), the NETWORK value, MANDALA_ISSUER_KEYS (required; TS
 // parseIssuerKeys errors byte for byte), MANDALA_TOKEN_ALLOWLIST (optional; unset or blank follows every token,
 // [] hosts none), then the optional Arcade, Chaintracks and admin variables (wiring.Build applies their defaults).
 func loadConfig(getenv envLookup) (wiring.Config, error) {
@@ -156,7 +167,13 @@ func loadConfig(getenv envLookup) (wiring.Config, error) {
 		{"NETWORK", &cfg.Network},
 	}
 	for _, r := range required {
-		v, err := requireEnv(getenv, r.name)
+		var v string
+		var err error
+		if r.name == "SERVER_PRIVATE_KEY" {
+			v, err = serverPrivateKey(getenv)
+		} else {
+			v, err = requireEnv(getenv, r.name)
+		}
 		if err != nil {
 			return wiring.Config{}, err
 		}
@@ -189,6 +206,53 @@ func loadConfig(getenv envLookup) (wiring.Config, error) {
 	cfg.AdminCORSOrigins = httpapi.ParseAdminCORSOrigins(getenv("ADMIN_CORS_ORIGINS"), cfg.HostingURL)
 
 	return cfg, nil
+}
+
+// serverPrivateKey reads the overlay key from SERVER_PRIVATE_KEY or, for a mounted secret that keeps the key out of
+// the process environment, from the file SERVER_PRIVATE_KEY_FILE names (S1). Exactly one of the two may be set. The
+// file holds the hex key; surrounding whitespace (a trailing newline) is stripped, and an empty file is an error.
+func serverPrivateKey(getenv envLookup) (string, error) {
+	inline, path := getenv("SERVER_PRIVATE_KEY"), getenv("SERVER_PRIVATE_KEY_FILE")
+	switch {
+	case inline != "" && path != "":
+		return "", errors.New("set only one of SERVER_PRIVATE_KEY and SERVER_PRIVATE_KEY_FILE")
+	case inline != "":
+		return inline, nil
+	case path == "":
+		return "", errors.New("missing required environment variable: SERVER_PRIVATE_KEY (or SERVER_PRIVATE_KEY_FILE)")
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("SERVER_PRIVATE_KEY_FILE: %w", err)
+	}
+	key := strings.TrimSpace(string(b))
+	if key == "" {
+		return "", errors.New("SERVER_PRIVATE_KEY_FILE: file is empty")
+	}
+	return key, nil
+}
+
+// checkKeySplit enforces S1: the overlay key (decrypts every linkage, signs every admission) must not also be a
+// trusted issuer, or one compromised overlay pod holds both the admission signature and the issuer's authority
+// (mint, freeze, reissue, new deploys). On NETWORK=main a shared key is a boot error; on test it returns one warning
+// for the caller to log and the boot continues, so a shared-key testnet keeps running until it migrates. Moving the
+// overlay to a new key changes K, which every deploy's req names, so it needs new deploys (runbook.md).
+func checkKeySplit(network, serverPrivHex string, issuerKeys []string) (string, error) {
+	priv, err := ec.PrivateKeyFromHex(serverPrivHex)
+	if err != nil {
+		return "", fmt.Errorf("SERVER_PRIVATE_KEY: %w", err)
+	}
+	k := priv.PubKey().ToDERHex()
+	if !slices.Contains(issuerKeys, k) {
+		return "", nil
+	}
+	if network == "main" {
+		return "", fmt.Errorf("the overlay identity key %s (SERVER_PRIVATE_KEY) is in MANDALA_ISSUER_KEYS: the overlay "+
+			"key must not be a trusted issuer on NETWORK=main. Give the overlay its own key (see runbook.md)", k)
+	}
+	return fmt.Sprintf("mandala overlay-go: WARNING the overlay identity key %s (SERVER_PRIVATE_KEY) is in "+
+		"MANDALA_ISSUER_KEYS — a compromised overlay holds the issuer's authority. Refused on NETWORK=main; "+
+		"give the overlay its own key (see runbook.md).", k), nil
 }
 
 // portPattern admits a decimal port with no sign, spaces or leading zeros, so the accepted string is canonical.

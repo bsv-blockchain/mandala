@@ -212,6 +212,7 @@ func TestRunBootsBeforeItListensAndClosesAfterShutdown(t *testing.T) {
 	for _, s := range []string{
 		"loadConfig(os.Getenv)",
 		`parsePort(os.Getenv("PORT"))`,
+		"checkKeySplit(",
 		"wiring.Build(",
 		"app.Start(",
 		"len(app.Tokens.Registered())",
@@ -228,5 +229,101 @@ func TestRunBootsBeforeItListensAndClosesAfterShutdown(t *testing.T) {
 			t.Fatalf("%q is out of boot order", s)
 		}
 		prev = i
+	}
+}
+
+// SERVER_PRIVATE_KEY_FILE is the mounted-secret alternative to SERVER_PRIVATE_KEY: the file holds the hex key, and
+// surrounding whitespace (a trailing newline from echo or a k8s secret) is stripped. Exactly one of the two is set.
+func TestLoadConfigServerPrivateKeyFile(t *testing.T) {
+	keyHex := strings.Repeat("0a", 32)
+	write := func(t *testing.T, body string) string {
+		t.Helper()
+		path := t.TempDir() + "/overlay.key"
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	t.Run("file read and trimmed", func(t *testing.T) {
+		vars := requiredEnv()
+		delete(vars, "SERVER_PRIVATE_KEY")
+		vars["SERVER_PRIVATE_KEY_FILE"] = write(t, keyHex+"\n")
+		cfg, err := loadConfig(envMap(vars))
+		if err != nil || cfg.ServerPrivKeyHex != keyHex {
+			t.Fatalf("ServerPrivKeyHex = %q, err %v", cfg.ServerPrivKeyHex, err)
+		}
+	})
+	t.Run("both set", func(t *testing.T) {
+		vars := requiredEnv()
+		vars["SERVER_PRIVATE_KEY_FILE"] = write(t, keyHex)
+		want := "set only one of SERVER_PRIVATE_KEY and SERVER_PRIVATE_KEY_FILE"
+		if _, err := loadConfig(envMap(vars)); err == nil || err.Error() != want {
+			t.Fatalf("err = %v, want %q", err, want)
+		}
+	})
+	t.Run("neither set", func(t *testing.T) {
+		vars := requiredEnv()
+		delete(vars, "SERVER_PRIVATE_KEY")
+		want := "missing required environment variable: SERVER_PRIVATE_KEY (or SERVER_PRIVATE_KEY_FILE)"
+		if _, err := loadConfig(envMap(vars)); err == nil || err.Error() != want {
+			t.Fatalf("err = %v, want %q", err, want)
+		}
+	})
+	t.Run("missing file", func(t *testing.T) {
+		vars := requiredEnv()
+		delete(vars, "SERVER_PRIVATE_KEY")
+		vars["SERVER_PRIVATE_KEY_FILE"] = t.TempDir() + "/absent"
+		if _, err := loadConfig(envMap(vars)); err == nil || !strings.HasPrefix(err.Error(), "SERVER_PRIVATE_KEY_FILE: ") {
+			t.Fatalf("err = %v, want a SERVER_PRIVATE_KEY_FILE read error", err)
+		}
+	})
+	t.Run("empty file", func(t *testing.T) {
+		vars := requiredEnv()
+		delete(vars, "SERVER_PRIVATE_KEY")
+		vars["SERVER_PRIVATE_KEY_FILE"] = write(t, " \n")
+		want := "SERVER_PRIVATE_KEY_FILE: file is empty"
+		if _, err := loadConfig(envMap(vars)); err == nil || err.Error() != want {
+			t.Fatalf("err = %v, want %q", err, want)
+		}
+	})
+	// The key slot keeps its place in the first-missing order: NODE_NAME is still reported before it.
+	t.Run("order kept", func(t *testing.T) {
+		vars := requiredEnv()
+		delete(vars, "SERVER_PRIVATE_KEY")
+		delete(vars, "HOSTING_URL")
+		want := "missing required environment variable: SERVER_PRIVATE_KEY (or SERVER_PRIVATE_KEY_FILE)"
+		if _, err := loadConfig(envMap(vars)); err == nil || err.Error() != want {
+			t.Fatalf("err = %v, want %q", err, want)
+		}
+	})
+}
+
+// S1: the overlay key must not be a trusted issuer. On main that is a boot error; on test it is one loud warning and
+// the boot continues (the shared-key testnet keeps running until it migrates).
+func TestCheckKeySplit(t *testing.T) {
+	gPriv := "0000000000000000000000000000000000000000000000000000000000000001"    // pub = keyG
+	twoGPriv := "0000000000000000000000000000000000000000000000000000000000000002" // pub = key2G
+
+	if warn, err := checkKeySplit("main", twoGPriv, []string{keyG}); err != nil || warn != "" {
+		t.Fatalf("distinct keys on main: warn %q, err %v", warn, err)
+	}
+	if warn, err := checkKeySplit("test", twoGPriv, []string{keyG}); err != nil || warn != "" {
+		t.Fatalf("distinct keys on test: warn %q, err %v", warn, err)
+	}
+
+	_, err := checkKeySplit("main", gPriv, []string{key2G, keyG})
+	if err == nil || !strings.Contains(err.Error(), keyG) || !strings.Contains(err.Error(), "MANDALA_ISSUER_KEYS") ||
+		!strings.Contains(err.Error(), "NETWORK=main") {
+		t.Fatalf("shared key on main: err = %v, want a boot error naming the key, MANDALA_ISSUER_KEYS and NETWORK=main", err)
+	}
+
+	warn, err := checkKeySplit("test", gPriv, []string{keyG})
+	if err != nil || !strings.Contains(warn, keyG) || !strings.Contains(warn, "MANDALA_ISSUER_KEYS") {
+		t.Fatalf("shared key on test: warn %q, err %v; want a warning naming the key and MANDALA_ISSUER_KEYS", warn, err)
+	}
+
+	if _, err := checkKeySplit("test", "not-hex", []string{keyG}); err == nil || !strings.HasPrefix(err.Error(), "SERVER_PRIVATE_KEY: ") {
+		t.Fatalf("bad key: err = %v, want a SERVER_PRIVATE_KEY error", err)
 	}
 }
