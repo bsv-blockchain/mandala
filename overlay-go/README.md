@@ -93,7 +93,8 @@ Maintenance of one token otherwise never holds submits on another.
 
 At boot `App.Start` registers the token topics (registry and journal reads) before the listener starts, so a known
 token never answers `unknown-topic`. The first maintenance run starts in the background. Until a token with admin
-history has been refolded, a submit naming it answers a retryable 503.
+history has been refolded, a submit naming it, its `ls_color_<assetId>` lookups and its `:tokenId` reads answer a
+retryable 503 (its stored state may be one a crash left stale).
 
 | Variable | Required | Meaning |
 |---|---|---|

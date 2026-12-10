@@ -304,11 +304,12 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 
 // Start runs the boot union (TT §6.2.1) and the registry's boot repair (D-21), marks every token with admin history
 // pending, and starts the owner-index maintenance in the background: its first run (refold, sweep, balances,
-// reconcile; O(history) and O(outputs)) begins at once, and the 30-minute interval follows; with Arcade, the eviction worker starts too. It returns without waiting
-// for that run (finding P2): the caller listens at once, readiness reads degraded until the run ends, and a submit
-// naming a pending token gets a retryable 503 until that token's refold has run. What Start does before it returns is
-// a read of the registry, the journal topics, the metadata and the history's token ids, so a known token never answers
-// unknown-topic (Review Focus 4). A fault in any of those fails boot; an owner-index fault only degrades readiness.
+// reconcile; O(history) and O(outputs)) begins at once, and the 30-minute interval follows; with Arcade, the eviction
+// worker starts too. It returns without waiting for that run (finding P2): the caller listens at once, readiness reads
+// degraded until the run ends, and a submit naming a pending token, or a read of it (httpapi.WithTokenPending), gets a
+// retryable 503 until that token's refold has run. What Start does before it returns is a read of the registry, the
+// journal topics, the metadata and the history's token ids, so a known token never answers unknown-topic (Review
+// Focus 4). A fault in any of those fails boot; an owner-index fault only degrades readiness.
 func (a *App) Start(ctx context.Context) error {
 	if _, err := a.Tokens.Boot(ctx, a.Store.AllRegistryTokenIDs, journalTokenIDs(a.Store)); err != nil {
 		return fmt.Errorf("wiring: start: %w", err)

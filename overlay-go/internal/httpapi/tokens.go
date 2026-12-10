@@ -29,17 +29,30 @@ func WithTokenHosting(h TokenHosting) ServerOption {
 	return func(o *serverOptions) { o.tokenHosting = h }
 }
 
+// TokenPending reports whether a hosted token still waits for its first owner-index refold since boot (finding F2):
+// its stored state may be one a crash left stale, so its reads answer a retryable 503 meanwhile.
+type TokenPending func(tokenID string) bool
+
+// WithTokenPending holds the reads of a pending token (its lookups and :tokenId routes). Unset, nothing is held.
+func WithTokenPending(p TokenPending) ServerOption {
+	return func(o *serverOptions) { o.tokenPending = p }
+}
+
+func pendingMessage(tokenID string) string {
+	return fmt.Sprintf("token %s is still being checked after a restart; retry", tokenID)
+}
+
 const authorityTxNotFound = "admin tx not in overlay storage"
 
-func registerTokenRoutes(f *fiber.App, store AdminStore, hosting TokenHosting, beefWhere OutputBeefWhereFunc) {
+func registerTokenRoutes(f *fiber.App, store AdminStore, hosting TokenHosting, pending TokenPending, beefWhere OutputBeefWhereFunc) {
 	f.Get("/admin/tokens", tokenListHandler(store, hosting))
 	// Before /:tokenId, so the literal "beef" segment is never read as a token id.
 	f.Get("/admin/authorities/beef/:txid", authoritiesBeefHandler(beefWhere))
-	f.Get("/admin/authorities/:tokenId", hostedToken(store, hosting, authoritiesHandler))
-	f.Get("/admin/asset-state/:tokenId", hostedToken(store, hosting, tokenAssetStateHandler))
-	f.Get("/admin/admin-history/:tokenId", hostedToken(store, hosting, tokenAdminHistoryHandler))
-	f.Get("/admin/admin-history-page/:tokenId", hostedToken(store, hosting, tokenAdminHistoryPageHandler))
-	f.Get("/admin/admin-summary/:tokenId", hostedToken(store, hosting, tokenAdminSummaryHandler))
+	f.Get("/admin/authorities/:tokenId", hostedToken(store, hosting, pending, authoritiesHandler))
+	f.Get("/admin/asset-state/:tokenId", hostedToken(store, hosting, pending, tokenAssetStateHandler))
+	f.Get("/admin/admin-history/:tokenId", hostedToken(store, hosting, pending, tokenAdminHistoryHandler))
+	f.Get("/admin/admin-history-page/:tokenId", hostedToken(store, hosting, pending, tokenAdminHistoryPageHandler))
+	f.Get("/admin/admin-summary/:tokenId", hostedToken(store, hosting, pending, tokenAdminSummaryHandler))
 }
 
 func tokenRouteFailure(c *fiber.Ctx, err error) error {
@@ -50,8 +63,9 @@ func tokenRouteFailure(c *fiber.Ctx, err error) error {
 type tokenRoute func(c *fiber.Ctx, store AdminStore, tokenID string) error
 
 // hostedToken runs the checks every :tokenId route shares, in order: malformed → 400 {"error":"invalid tokenId"};
-// not hosted → 404 {"error":"token not hosted"}; then the route.
-func hostedToken(store AdminStore, hosting TokenHosting, route tokenRoute) fiber.Handler {
+// not hosted → 404 {"error":"token not hosted"}; pending its first refold since boot → 503 {"error":"…; retry"};
+// then the route.
+func hostedToken(store AdminStore, hosting TokenHosting, pending TokenPending, route tokenRoute) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		id, err := url.PathUnescape(c.Params("tokenId"))
 		if err != nil || !mandala.IsTokenID(id) {
@@ -59,6 +73,9 @@ func hostedToken(store AdminStore, hosting TokenHosting, route tokenRoute) fiber
 		}
 		if hosting == nil || !hosting(id) {
 			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "token not hosted"})
+		}
+		if pending != nil && pending(id) {
+			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": pendingMessage(id)})
 		}
 		if store == nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "store unavailable"})

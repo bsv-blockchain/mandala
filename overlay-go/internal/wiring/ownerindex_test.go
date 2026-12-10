@@ -679,8 +679,8 @@ func TestAppStartReconcilesTheBootUnionThenArmsTheInterval(t *testing.T) {
 
 // Finding P2: Start returns once the token topics are registered, without waiting for the boot run, so the listener
 // starts at once. Until the run ends readiness is degraded, and a submit naming a token with admin history is refused
-// (retryable) until that token's refold has run; a submit on a token with no history, and every token's lookup, is
-// served meanwhile. Here the boot run is held up by an eviction holding A's topic.
+// (retryable) until that token's refold has run (so are its reads, httpapi's WithTokenPending); a submit on a token with
+// no history is served meanwhile. Here the boot run is held up by an eviction holding A's topic.
 func TestAppStartReturnsBeforeTheBootRunAndHoldsPendingTokens(t *testing.T) {
 	app := buildV3App(t, v3Config("mandala3_test_wiring_boot_async"))
 	ctx := context.Background()

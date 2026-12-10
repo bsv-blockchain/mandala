@@ -38,6 +38,12 @@ func New(app *wiring.App) *fiber.App {
 		WithActivity(app.Store, app.FindRawTxs),
 		WithTokenHosting(app.Tokens.Hosted),
 	}
+	if app.OwnerIndex != nil {
+		opts = append(opts, WithTokenPending(func(tokenID string) bool {
+			topic, err := mandala.TokenTopic(tokenID)
+			return err == nil && app.OwnerIndex.Pending(topic)
+		}))
+	}
 	if app.ServerPrivKeyHex != "" {
 		if s, err := mandala.NewECAdmissionSigner(app.ServerPrivKeyHex); err == nil {
 			opts = append(opts, WithAdmissionSigner(s))
@@ -80,6 +86,7 @@ type serverOptions struct {
 	activityLinkage     ActivityLinkage // WithActivity (Task 24)
 	activityFindRawTxs  FindRawTxsFunc  // WithActivity (Task 24)
 	tokenHosting        TokenHosting    // WithTokenHosting (Task 24)
+	tokenPending        TokenPending    // WithTokenPending
 }
 
 // ServerOption customizes newServer without changing its required parameters.
@@ -174,10 +181,10 @@ func newServer(submitter Submitter, lookuper Lookuper, store AdminStore, ping Pi
 		recorder:  o.admissionRecorder,
 		proof:     o.appliedProof,
 	})
-	registerLookupRoutes(f, lookuper)
+	registerLookupRoutes(f, lookuper, o.tokenPending)
 	registerAdminRoutes(f, store, o.outputBeefWhere, o.adminAPIToken)
 	registerAdmissionRoute(f, o.admissionRecorder, o.appliedProof, o.admissionSigner, o.adminAPIToken)
-	registerTokenRoutes(f, store, o.tokenHosting, o.outputBeefWhere) // o.outputBeefWhere: the field WithOutputBeefWhere sets
+	registerTokenRoutes(f, store, o.tokenHosting, o.tokenPending, o.outputBeefWhere) // o.outputBeefWhere: the field WithOutputBeefWhere sets
 	if o.activityLinkage != nil {
 		registerActivityRoute(f, o.activityLinkage, o.activityFindRawTxs, o.adminAPIToken)
 	}
