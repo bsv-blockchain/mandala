@@ -700,8 +700,8 @@ func (s *Store) FindAdminHistory(ctx context.Context, tokenID string, limit, ski
 }
 
 // EachAdminHistory calls fn with every history row of the token in fold order, read through a cursor so the whole
-// history is never held at once (the /admin/admin-history route encodes as it reads). An error from fn stops the
-// walk and is returned.
+// history is never held decoded at once (the /admin/admin-history route encodes each row into its buffered body as it
+// reads). An error from fn stops the walk and is returned.
 func (s *Store) EachAdminHistory(ctx context.Context, tokenID string, fn func(AdminHistoryEntry) error) error {
 	cur, err := s.history.Find(ctx, bson.D{{Key: "tokenId", Value: tokenID}}, options.Find().SetSort(adminFoldSort).SetProjection(bson.D{{Key: "_id", Value: 0}}))
 	if err != nil {

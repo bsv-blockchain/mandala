@@ -83,7 +83,7 @@ func TestSummarizeAdminHistoryFailsOnANonDecimalDelta(t *testing.T) {
 	}
 }
 
-// The full-history route streams the rows in fold order from a cursor; a callback error stops the walk.
+// The full-history route reads the rows in fold order from a cursor; a callback error stops the walk.
 func TestEachAdminHistoryWalksInFoldOrder(t *testing.T) {
 	ctx := context.Background()
 	s, db := newTestStore(t)

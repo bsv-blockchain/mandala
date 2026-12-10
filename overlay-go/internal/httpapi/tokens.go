@@ -240,9 +240,10 @@ func splitTokenOutpoint(op string) (string, uint32, bool) {
 
 // ---- GET /admin/admin-history/:tokenId, /admin/admin-history-page/:tokenId, /admin/admin-summary/:tokenId ------
 
-// tokenAdminHistoryHandler serves every history row in fold order (the console's CSV export). The rows are encoded as
-// the store's cursor yields them, so the history is never held decoded in full; the body is the same JSON array
-// c.JSON would write. A read fault before the end is a 500, since nothing is sent until the walk completes.
+// tokenAdminHistoryHandler serves every history row in fold order (the console's CSV export). Each row is encoded into
+// a buffered body as the store's cursor yields it, so the history is never held as a decoded slice; the encoded body
+// is still buffered in full (it is not streamed) and is the same JSON array c.JSON would write. A read fault before
+// the end is a 500, since nothing is sent until the walk completes.
 func tokenAdminHistoryHandler(c *fiber.Ctx, store AdminStore, tokenID string) error {
 	var body bytes.Buffer
 	body.WriteByte('[')
