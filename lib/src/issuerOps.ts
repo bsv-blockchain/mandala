@@ -145,8 +145,9 @@ export interface IssueParams {
   /** Exact base units, 1..2^64-1. */
   amount: bigint
   /**
-   * sha256 hex of the off-chain deposit record backing this issuance,
-   * committed on-chain as `bankRef` (32 bytes). Omitted when empty.
+   * Digest of the off-chain deposit record backing this issuance
+   * (`bankRefDigest`: an issuer-keyed HMAC, 64 hex), committed on-chain as
+   * `bankRef` (32 bytes). Omitted when empty.
    */
   depositHash?: string
 }

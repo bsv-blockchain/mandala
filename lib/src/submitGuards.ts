@@ -67,9 +67,9 @@ export interface IssueRedeemSubmitInput {
   balance?: bigint
   walletReady: boolean
   /**
-   * Issue only — sha256 hex of the off-chain deposit record, committed on-chain
-   * as `bankRef` (R12). Must be a 64-hex digest when given: the raw bank
-   * reference itself must never reach the chain.
+   * Issue only — digest of the off-chain deposit record (`bankRefDigest`),
+   * committed on-chain as `bankRef` (R12). Must be a 64-hex digest when given:
+   * the raw bank reference itself must never reach the chain.
    */
   bankRef?: string
   /** Issue only — refuse a ref-less issue when the deployment mandates a deposit ref. */

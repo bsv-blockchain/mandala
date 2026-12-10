@@ -110,7 +110,7 @@ export interface MandalaClient {
   admin: (args: AdminArgs) => Promise<SubmitAdminActionResult>
   /** Issuer treasury ops. */
   register: (args: { label: string, ticker: string, decimals: number }) => Promise<RegisterResult>
-  /** `depositHash`: sha256 hex of the deposit record, committed on-chain as bankRef. */
+  /** `depositHash`: `bankRefDigest` of the deposit reference, committed on-chain as bankRef. */
   issue: (args: { asset: AdminAsset, amount: bigint, depositHash?: string }) => Promise<IssuerOpResult>
   redeem: (args: { asset: AdminAsset, amount: bigint, balance?: bigint }) => Promise<IssuerOpResult>
   assets: () => Promise<AdminAsset[]>

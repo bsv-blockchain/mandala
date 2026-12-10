@@ -138,13 +138,14 @@ describe('robustness wiring (shipped source)', () => {
     for (const f of listSrc()) expect(src(f), f).not.toContain('mandala.app.handover.')
   })
 
-  it('A14: IssuerPanel hashes the deposit ref client-side and the issue mutation passes depositHash through the guard + issueTokens', () => {
+  it('A14/S15: the issue mutation digests the deposit ref with the issuer-keyed bankRefDigest (never a bare sha256) and passes it through the guard + issueTokens', () => {
     const panel = src('components/IssuerPanel.tsx')
     const mut = src('hooks/useIssuerMutations.ts')
-    expect(panel).toContain('sha256')
-    expect(panel).toContain('depositHash')
+    expect(panel).not.toContain('sha256')
+    expect(panel).toContain('depositRef')
     expect(panel).not.toMatch(/issueRef[^\n]*UI-only/)
-    expect(mut).toMatch(/guardIssueSubmit\(\{[\s\S]*bankRef/)
+    expect(mut).toMatch(/bankRefDigest\(wallet[\s\S]*asset\.assetId/)
+    expect(mut).toMatch(/guardIssueSubmit\(\{[\s\S]*bankRef: depositHash/)
     expect(mut).toMatch(/issueTokens\(\{[\s\S]*depositHash/)
   })
 
