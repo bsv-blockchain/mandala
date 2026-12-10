@@ -4,7 +4,7 @@ name: Build and Push Docker Images
 #   ghcr.io/<owner>/mandala-overlay-go  — overlay-go/Dockerfile
 #   ghcr.io/<owner>/mandala-app         — app/Dockerfile (repo-root context)
 # Actions are pinned to commit SHAs (the tag each one resolved from is the
-# trailing comment); bump the SHA and the comment together.
+# trailing comment); Dependabot (.github/dependabot.yml) bumps both together.
 # The console bakes its VITE_* config in at build time. Override the defaults
 # below with repository variables of the same name (Settings → Variables).
 
@@ -33,10 +33,10 @@ jobs:
           - image: mandala-app
             context: .
             dockerfile: app/Dockerfile
-          # mandala-fuelkeeper is deliberately NOT published: nothing calls
-          # it yet, it still speaks the pre-1Color wire format, and the
-          # overlay gates it depends on do not exist (see fuelkeeper/README.md).
-          # Add it back only once it is ported.
+          # mandala-fuelkeeper is deliberately NOT published: it is not
+          # wired into the overlay (nothing calls it) and it still emits the
+          # pre-1Color script, so an image would invite a deploy that cannot
+          # work. Add it back only once it is ported to 1Color.
 
     steps:
       - name: Checkout
