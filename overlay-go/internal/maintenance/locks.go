@@ -14,6 +14,15 @@ import (
 // long; every step is sized (a page, a batch, a write) to finish well inside it.
 const SectionTimeout = 5 * time.Minute
 
+// QuiesceTry is the longest one Quiesce try holds new acquisitions back (less when the Locks timeout is shorter);
+// quiesceBackoff is the pause between tries, in which everything queued gets in; after quiesceAttempts tries Quiesce
+// gives up (finding F5: one hung submit must not stall every token for a whole lock timeout).
+const (
+	QuiesceTry      = time.Second
+	quiesceBackoff  = 2 * time.Second
+	quiesceAttempts = 3
+)
+
 // WaitError is a shared acquisition that gave up: Key was held or claimed exclusively (an eviction or a maintenance
 // step on that token) for longer than the Locks timeout. Nothing is held when it is returned; the caller retries.
 type WaitError struct{ Key string }
@@ -35,8 +44,9 @@ const quiesceKey = "the whole overlay"
 // never calls Shared, Exclusive or Quiesce again until it has released (Locks are not re-entrant). A submit takes the
 // TokenTopics registrar mutex while holding its shared keys, never the reverse.
 //
-// Every wait is bounded by the timeout given to NewLocks: a shared wait returns *WaitError, an exclusive or quiesce
-// wait *BusyError; either way whatever the call had already taken is released. Per-key state lives only while some
+// Every wait is bounded by the timeout given to NewLocks: a shared wait returns *WaitError, an exclusive wait
+// *BusyError; either way whatever the call had already taken is released. While it waits for a later key, a call keeps
+// the earlier keys it holds. Quiesce makes short tries instead (see Quiesce). Per-key state lives only while some
 // call holds or waits for the key, so arbitrary topic names cannot grow it.
 type Locks struct {
 	mu      sync.Mutex
@@ -141,14 +151,32 @@ func waitError(err error, key string) error {
 }
 
 // Quiesce waits until nothing holds any key and holds every new Shared or Exclusive back until release. It is the
-// overlay-wide stop: only a repair that must see every writer at rest uses it, and only briefly.
+// overlay-wide stop: only a repair that must see every writer at rest uses it, and only briefly. It never holds new
+// acquisitions back for long (finding F5): each try waits at most min(QuiesceTry, the Locks timeout), then lets
+// everything queued in and backs off; after quiesceAttempts tries it returns *BusyError. A holder that does not
+// drain (a hung submit) therefore stalls other topics for a try at a time, and the caller retries on its next run.
 func (l *Locks) Quiesce(ctx context.Context) (release func(), err error) {
-	expired, stop := deadline(l.timeout)
-	defer stop()
-	if err := l.quiesce.acquireExclusive(ctx, expired); err != nil {
-		return nil, err
+	try := min(QuiesceTry, l.timeout)
+	for attempt := range quiesceAttempts {
+		if attempt > 0 {
+			select {
+			case <-time.After(quiesceBackoff):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		expired, stop := deadline(try)
+		err = l.quiesce.acquireExclusive(ctx, expired)
+		stop()
+		if err == nil {
+			return onceFunc(l.quiesce.releaseExclusive), nil
+		}
+		var busy *BusyError
+		if !errors.As(err, &busy) {
+			return nil, err
+		}
 	}
-	return onceFunc(l.quiesce.releaseExclusive), nil
+	return nil, err
 }
 
 // WithShared runs fn holding keys shared, with a SectionTimeout deadline.

@@ -2,6 +2,7 @@ package maintenance
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -187,4 +188,43 @@ func TestBackToBackSectionsDoNotStarveSubmits(t *testing.T) {
 	}
 	release()
 	<-finished
+}
+
+// Finding F5: a hung submit on A must not hold every other submit for the quiesce's whole wait. The quiesce tries
+// briefly, lets everything queued in, backs off and tries again; after a few tries it gives up (BusyError).
+func TestQuiesceAgainstAHungSubmitStallsOthersOnlyBriefly(t *testing.T) {
+	l := NewLocks(30 * time.Second)
+	ctx := context.Background()
+	hung, err := l.Shared(ctx, []string{"A"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hung()
+	quiesced := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		release, err := l.Quiesce(ctx)
+		if err == nil {
+			release()
+		}
+		quiesced <- err
+	}()
+	waitFor(t, "the quiesce to wait", l.Quiescing)
+	t0 := time.Now()
+	release, err := l.Shared(ctx, []string{"B"})
+	if err != nil {
+		t.Fatalf("a submit on B behind the quiesce: %v", err)
+	}
+	release()
+	if waited := time.Since(t0); waited > 2*QuiesceTry {
+		t.Fatalf("a submit on B waited %v behind a quiesce that cannot start, want at most %v", waited, 2*QuiesceTry)
+	}
+	err = <-quiesced
+	var busy *BusyError
+	if !errors.As(err, &busy) {
+		t.Fatalf("Quiesce = %v, want *BusyError", err)
+	}
+	if took := time.Since(start); took > quiesceAttempts*(QuiesceTry+quiesceBackoff)+time.Second {
+		t.Fatalf("Quiesce gave up after %v", took)
+	}
 }

@@ -79,8 +79,17 @@ overlay:
   brief overlay-wide quiesce. Any token's submit can credit any identity, so only a quiesce can make that rewrite
   exact. A run with no real drift never quiesces.
 
-Every lock wait gives up after 60 s, and a held section is cut off after 5 minutes. A hung submit therefore delays
-maintenance of its own token only, and maintenance of one token never blocks submits on another.
+Every lock wait gives up after 60 s (then a retryable 503), and a held section is cut off after 5 minutes. A section
+ending hands off to the submits queued behind it, so back-to-back batches do not starve them. What a hung submit (one
+whose broadcast never returns) holds up:
+
+- its own topics: maintenance and evictions of them wait up to 60 s and fail, to be retried;
+- other topics, through a call that names one of its topics and waits there: an eviction or a submit takes its topics
+  in order and keeps those it has while it waits for the next;
+- every topic, briefly, when the balance rebuild needs its quiesce: each try holds new submits back for at most 1 s,
+  then lets them in; after 3 tries 2 s apart the rebuild gives up until the next run.
+
+Maintenance of one token otherwise never holds submits on another.
 
 At boot `App.Start` registers the token topics (registry and journal reads) before the listener starts, so a known
 token never answers `unknown-topic`. The first maintenance run starts in the background. Until a token with admin
