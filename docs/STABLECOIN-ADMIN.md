@@ -52,6 +52,16 @@ recipients. Reject if any key is in `blockedIdentities`. The issuer's own
 identity key is always authorized. Admin actions (issue/recover/reissue) are
 exempt — the issuer can still reissue a frozen coin to a blocked rightful owner.
 
+**Denylist mode alone is advisory.** The identity keys come from each output's
+key linkage, and the counterparty there is **declared by the sender, not
+proven**: the overlay checks only that the sender knows a linkage L with
+C + L·G = output key (the SDK reveals specific linkage with ProofType 0). A
+sender can declare an unlisted C′ = K − L·G for a key K the blocked holder
+controls, so the holder still receives, and can later spend under C′. To make
+the block hold, run allowlist mode, or keep KYC membership on (an active
+`tm_mandala_kyc` registry; membership then refuses any declared identity the
+registry has not admitted). The same applies to the sanctions list (§5).
+
 ---
 
 ### allowIdentity / unallowIdentity
@@ -76,6 +86,12 @@ which list the overlay enforces for peer transfers.
 
 **Default.** `'denylist'` (open transfers, only explicitly blocked identities
 are rejected). Switching to `'allowlist'` inverts the model to closed-loop.
+
+**For enforceable controls** run `'allowlist'` mode, or keep the KYC registry
+active so membership applies. Allowlist mode and membership both require every
+declared counterparty to be an identity the issuer admitted, and a coin
+declared to an admitted identity is spendable only with that identity's key. A
+denylist without KYC membership is advisory (see blockIdentity above).
 
 ---
 

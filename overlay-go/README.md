@@ -45,6 +45,13 @@ refusal, persisted and replayed by payload hash. A non-deploy output carrying `r
 or `ext` is refused. A deploy payload is at most 65536 bytes and an admin details or authority payload at most 4096
 bytes, each nested at most 64 deep (the codec itself is strict DAG-CBOR with templates-parity depth 1024).
 
+Declared counterparties. An output's owner is the counterparty C its key linkage names; the overlay checks only that
+the submitter knows L with C + L·G = the output key (the SDK reveals specific linkage with ProofType 0, so nothing
+proves C). C is declared by the sender: one can declare C′ = K − L·G for a key K someone else controls. Sanctions,
+access mode, membership and `/admin/activity` all see the declared C. A denylist (blocked identities or
+`SANCTIONS_LIST_FILE`) is therefore advisory unless KYC membership is active or the token runs in allowlist mode;
+both require every declared identity to be admitted, which is what an operator needs for enforceable controls.
+
 Amounts. A token amount is `uint64` per output (`0..2^64-1`, 0 = authority). Sums, supply, deltas and balances are
 exact (`math/big`) with no 2^53 cap. Mongo stores every amount and aggregate as Decimal128 with exponent 0; an
 aggregate above `10^34-1` refuses the submit (`ERR_SHAPE`, `amount aggregate exceeds storage range`). Every JSON
