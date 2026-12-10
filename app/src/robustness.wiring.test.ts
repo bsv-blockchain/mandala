@@ -37,6 +37,15 @@ describe('robustness wiring (shipped source)', () => {
     expect(src('components/issuer/IdentityRegistry.tsx')).not.toContain('tm_mandala_registry')
   })
 
+  it('S1: the issuer console is gated on VITE_ISSUER_IDENTITY_KEY, not the overlay key', () => {
+    const m = src('main.tsx')
+    expect(m).toContain('VITE_ISSUER_IDENTITY_KEY: env.VITE_ISSUER_IDENTITY_KEY')
+    expect(m).toContain('issuerIdentityKey=')
+    const w = src('context/WalletContext.tsx')
+    expect(w).not.toMatch(/isIssuer:\s*identityKey\s*===\s*overlayIdentityKey/)
+    expect(w).toMatch(/isIssuer:\s*issuerIdentityKey != null && identityKey === issuerIdentityKey/)
+  })
+
   it('IssuerPanel and RegisterAssetStrip use sync re-entry refs + guards', () => {
     const panel = src('components/IssuerPanel.tsx')
     const reg = src('components/issuer/RegisterAssetStrip.tsx')

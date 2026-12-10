@@ -15,8 +15,8 @@ import './globals.css'
 // app hands Vite's env over before anything renders. VITE_ADMIN_API_TOKEN is
 // optional and only travels on the identity-bearing /admin routes.
 //
-// S5 fail closed: a missing or malformed overlay identity key (or overlay /
-// MessageBox URL) configures nothing and hands the reason to WalletProvider,
+// S5 fail closed: a missing or malformed overlay identity key, issuer identity
+// key (S1), overlay URL or MessageBox URL configures nothing and hands the reason to WalletProvider,
 // which then never constructs a wallet, so no wallet flow can start against an
 // unknown overlay.
 //
@@ -31,6 +31,7 @@ const env = import.meta.env
 const mandalaConfig = readMandalaConfig({
   VITE_OVERLAY_URL: env.VITE_OVERLAY_URL,
   VITE_OVERLAY_IDENTITY_KEY: env.VITE_OVERLAY_IDENTITY_KEY,
+  VITE_ISSUER_IDENTITY_KEY: env.VITE_ISSUER_IDENTITY_KEY,
   VITE_MESSAGEBOX_URL: env.VITE_MESSAGEBOX_URL,
   VITE_ADMIN_API_TOKEN: env.VITE_ADMIN_API_TOKEN
 })
@@ -44,7 +45,10 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <BrowserRouter>
       <QueryClientProvider client={queryClient}>
-        <WalletProvider configError={mandalaConfig.ok ? null : mandalaConfig.reason}>
+        <WalletProvider
+          configError={mandalaConfig.ok ? null : mandalaConfig.reason}
+          issuerIdentityKey={mandalaConfig.ok ? mandalaConfig.config.issuerIdentityKey : null}
+        >
           <App />
           <DevModeToggle />
           <Toaster richColors theme="system" position="top-right" />

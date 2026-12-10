@@ -45,7 +45,16 @@ const WalletContext = createContext<WalletState>({
 
 export const useWallet = (): WalletState => useContext(WalletContext)
 
-export function WalletProvider({ children, configError = null }: { children: ReactNode; configError?: string | null }) {
+/**
+ * `issuerIdentityKey` is the validated VITE_ISSUER_IDENTITY_KEY (S1): the
+ * issuer console shows only for that wallet. null (config failed) is never
+ * an issuer.
+ */
+export function WalletProvider({ children, configError = null, issuerIdentityKey = null }: {
+  children: ReactNode
+  configError?: string | null
+  issuerIdentityKey?: string | null
+}) {
   const [state, setState] = useState<WalletFields>({
     wallet: null, messageBoxClient: null, identityKey: null, overlayIdentityKey: null,
     isIssuer: false, isInitialized: false, error: null
@@ -120,7 +129,7 @@ export function WalletProvider({ children, configError = null }: { children: Rea
         if (cancelled) return
         setState({
           wallet, messageBoxClient, identityKey, overlayIdentityKey,
-          isIssuer: identityKey === overlayIdentityKey,
+          isIssuer: issuerIdentityKey != null && identityKey === issuerIdentityKey,
           isInitialized: true, error: null
         })
       } catch (e) {
@@ -131,7 +140,7 @@ export function WalletProvider({ children, configError = null }: { children: Rea
     }
     void init()
     return () => { cancelled = true }
-  }, [configError])
+  }, [configError, issuerIdentityKey])
 
   // Recovery triggers, once the wallet is ready. Recover half-finished work
   // from earlier sessions (redeliver 'signed' hand-overs, settle 'delivered'

@@ -8,11 +8,17 @@
  * compressed, lowercase hex. An uppercase or padded copy is refused rather
  * than normalized, so `identityKey === overlayIdentityKey` comparisons can
  * never silently disagree with the overlay's own key.
+ *
+ * S1: the issuer console is gated on VITE_ISSUER_IDENTITY_KEY, the issuer
+ * wallet's identity key, held to the same canonical form. It is never the
+ * overlay's key (on main the overlay refuses to boot when they match), and a
+ * missing or malformed value refuses start-up like the overlay key.
  */
 
 export interface AppMandalaConfig {
   overlayUrl: string
   overlayIdentityKey: string
+  issuerIdentityKey: string
   messageBoxUrl: string
   adminApiToken: string
 }
@@ -43,6 +49,13 @@ export function readMandalaConfig(env: Record<string, string | undefined>): Mand
       reason: "VITE_OVERLAY_IDENTITY_KEY must be the overlay's 66-hex compressed identity key (lowercase, 02/03 prefix)"
     }
   }
+  const issuerIdentityKey = env.VITE_ISSUER_IDENTITY_KEY
+  if (typeof issuerIdentityKey !== 'string' || !IDENTITY_KEY.test(issuerIdentityKey)) {
+    return {
+      ok: false,
+      reason: "VITE_ISSUER_IDENTITY_KEY must be the issuer wallet's 66-hex compressed identity key (lowercase, 02/03 prefix)"
+    }
+  }
   const overlayUrl = httpUrl(env.VITE_OVERLAY_URL)
   if (overlayUrl === null) {
     return { ok: false, reason: 'VITE_OVERLAY_URL must be an http(s) URL of the Mandala overlay' }
@@ -53,6 +66,6 @@ export function readMandalaConfig(env: Record<string, string | undefined>): Mand
   }
   return {
     ok: true,
-    config: { overlayUrl, overlayIdentityKey, messageBoxUrl, adminApiToken: env.VITE_ADMIN_API_TOKEN ?? '' }
+    config: { overlayUrl, overlayIdentityKey, issuerIdentityKey, messageBoxUrl, adminApiToken: env.VITE_ADMIN_API_TOKEN ?? '' }
   }
 }
