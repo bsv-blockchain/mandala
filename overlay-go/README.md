@@ -60,7 +60,7 @@ silent 0 or a truncated value.
 | `GET /admin/authorities/:tokenId`, `/admin/asset-state/:tokenId`, `/admin/admin-history/:tokenId`, `/admin/admin-history-page/:tokenId?limit&offset`, `/admin/admin-summary/:tokenId` | public | 400 `invalid tokenId`; 404 `token not hosted`. |
 | `GET /admin/authorities/beef/:txid?vout=` | public | Served only from a `tm_color_<assetId>` copy. |
 | `GET /admin/registry/beef/:txid?vout=` | public | KYC registry outputs. |
-| `GET /admin/registry`, `/admin/activity?tokenId&limit&before`, `/admin/admission/:txid?payloadHash=` | `ADMIN_API_TOKEN` | Narrowed CORS. |
+| `GET /admin/registry`, `/admin/activity?tokenId&limit&before`, `/admin/admission/:txid?payloadHash=` | issuer-signed request, or the `ADMIN_API_TOKEN` bearer when set | Fail closed: 401 `{"error":"unauthorized"}` otherwise, 503 if the nonce store is down. Headers `X-Mandala-Identity` (a `MANDALA_ISSUER_KEYS` key), `X-Mandala-Timestamp` (ms, within ±120 s), `X-Mandala-Nonce` (single use), `X-Mandala-Signature` (hex DER, BRC-100 `createSignature` over `mandala-admin-v1\n<METHOD>\n<path?query as sent>\n<timestamp>\n<nonce>`, protocol `[2,'mandala admin request']`, keyID = nonce, counterparty = the overlay identity key). Narrowed CORS, also on case and trailing-slash variants of the path. |
 | `POST /arc-ingest` | Arcade callback token | Mounted only with Arcade and a non-empty token. |
 | `GET /health`, `/health/live`, `/health/ready` | public | Readiness includes the `mandala-owner-index` check. |
 

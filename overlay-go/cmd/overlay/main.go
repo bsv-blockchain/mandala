@@ -44,10 +44,11 @@ func run() error {
 		return err
 	}
 
-	// A13: an unset ADMIN_API_TOKEN is a supported dev default (the identity-bearing admin routes stay open), but it
-	// must be loud: one startup warning, not a per-request log.
+	// S4: the identity-bearing admin routes fail closed. They take a wallet-signed request from a MANDALA_ISSUER_KEYS
+	// identity; ADMIN_API_TOKEN, when set, also admits that bearer (service callers such as fuelkeeper). Say once
+	// which.
 	if cfg.AdminAPIToken == "" {
-		log.Print("mandala overlay-go: ADMIN_API_TOKEN is not set — /admin/registry, /admin/activity and /admin/admission/:txid are UNAUTHENTICATED. Set ADMIN_API_TOKEN before any public demo.")
+		log.Print("mandala overlay-go: /admin/registry, /admin/activity and /admin/admission/:txid accept only issuer-signed requests (ADMIN_API_TOKEN is not set, so no service bearer is accepted).")
 	}
 	// FIX E: with Arcade on but no callback token, httpapi.New refuses to mount /arc-ingest. Say so once at boot.
 	if cfg.ArcadeURL != "" && cfg.ArcadeCallbackToken == "" {
@@ -183,8 +184,8 @@ func loadConfig(getenv envLookup) (wiring.Config, error) {
 	cfg.ChaintracksURL = getenv("CHAINTRACKS_URL")
 	cfg.ChaintracksPrefix = getenv("CHAINTRACKS_API_PREFIX")
 
-	// A13: ADMIN_API_TOKEN gates the identity-bearing admin routes; ADMIN_CORS_ORIGINS narrows their CORS
-	// (resolution lives in httpapi.ParseAdminCORSOrigins).
+	// A13/S4: ADMIN_API_TOKEN is the optional service bearer on the identity-bearing admin routes (beside issuer-signed
+	// requests); ADMIN_CORS_ORIGINS narrows their CORS (resolution lives in httpapi.ParseAdminCORSOrigins).
 	cfg.AdminAPIToken = getenv("ADMIN_API_TOKEN")
 	cfg.AdminCORSOrigins = httpapi.ParseAdminCORSOrigins(getenv("ADMIN_CORS_ORIGINS"), cfg.HostingURL)
 

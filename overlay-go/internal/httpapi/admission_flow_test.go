@@ -668,9 +668,9 @@ func TestAdmissionEndpoint_ReturnsThePerTopicMap(t *testing.T) {
 		},
 		AdmissionIdentityKey: ident, At: "2026-10-05T01:02:03.000Z",
 	}}
-	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithAdmissionSigner(signer), WithAdmissionStore(rec, nil))
+	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithAdmissionSigner(signer), WithAdmissionStore(rec, nil), withTestAdmin())
 
-	resp := doRequest(t, app, admissionReq(vectorTxid, ""))
+	resp := doRequest(t, app, admissionReq(vectorTxid, testAdminToken))
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d", resp.StatusCode)
 	}
@@ -692,9 +692,9 @@ func TestAdmissionEndpoint_ReturnsThePerTopicMap(t *testing.T) {
 
 func TestAdmissionEndpoint_ReSignsFromTheAppliedProof(t *testing.T) {
 	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithAdmissionSigner(testSigner(t)),
-		WithAdmissionStore(&stubAdmissionStore{}, proofOf(map[string][]uint32{testTopicA: {2, 0}, mandala.KYCTopic: {0}, mandala.MandalaTopic: {}})))
+		WithAdmissionStore(&stubAdmissionStore{}, proofOf(map[string][]uint32{testTopicA: {2, 0}, mandala.KYCTopic: {0}, mandala.MandalaTopic: {}})), withTestAdmin())
 
-	resp := doRequest(t, app, admissionReq(vectorTxid, ""))
+	resp := doRequest(t, app, admissionReq(vectorTxid, testAdminToken))
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d", resp.StatusCode)
 	}
@@ -716,8 +716,8 @@ func TestAdmissionEndpoint_ReSignsFromTheAppliedProof(t *testing.T) {
 
 func TestAdmissionEndpoint_410ForAnEvictedTxid(t *testing.T) {
 	rec := &stubAdmissionStore{record: &mandala.AdmissionRecord{Txid: vectorTxid, EvictedAt: "2026-10-05T00:00:00.000Z"}}
-	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithAdmissionStore(rec, proofOf(map[string][]uint32{testTopicA: {0}})))
-	resp := doRequest(t, app, admissionReq(vectorTxid, ""))
+	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithAdmissionStore(rec, proofOf(map[string][]uint32{testTopicA: {0}})), withTestAdmin())
+	resp := doRequest(t, app, admissionReq(vectorTxid, testAdminToken))
 	if body := decodeJSON(t, resp); resp.StatusCode != http.StatusGone || body["code"] != CodeEvicted {
 		t.Fatalf("%d %v", resp.StatusCode, body)
 	}
@@ -728,21 +728,21 @@ func TestAdmissionEndpoint_RefusalIsGatedOnThePayloadHash(t *testing.T) {
 		Txid: vectorTxid, RefusedCode: CodeConservation, RefusedDescription: "token x_0: value in 1 != value out 2 without an authority",
 		RefusedPayloadHash: emptyPayloadHash(), RefusedTopic: testTopicA,
 	}}
-	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithAdmissionStore(rec, proofOf(nil)))
+	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithAdmissionStore(rec, proofOf(nil)), withTestAdmin())
 
-	resp := doRequest(t, app, admissionReq(vectorTxid+"?payloadHash="+strings.ToUpper(emptyPayloadHash()), ""))
+	resp := doRequest(t, app, admissionReq(vectorTxid+"?payloadHash="+strings.ToUpper(emptyPayloadHash()), testAdminToken))
 	if body := decodeJSON(t, resp); resp.StatusCode != 400 || body["code"] != CodeConservation {
 		t.Fatalf("matching hash: %d %v", resp.StatusCode, body)
 	}
-	resp = doRequest(t, app, admissionReq(vectorTxid, ""))
+	resp = doRequest(t, app, admissionReq(vectorTxid, testAdminToken))
 	if body := decodeJSON(t, resp); resp.StatusCode != 404 || body["message"] != "no admission on record for "+vectorTxid {
 		t.Fatalf("no hash: %d %v", resp.StatusCode, body)
 	}
 }
 
 func TestAdmissionEndpoint_MalformedTxidIs400ErrShape(t *testing.T) {
-	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithAdmissionStore(&stubAdmissionStore{}, nil))
-	resp := doRequest(t, app, admissionReq("abc", ""))
+	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithAdmissionStore(&stubAdmissionStore{}, nil), withTestAdmin())
+	resp := doRequest(t, app, admissionReq("abc", testAdminToken))
 	body := decodeJSON(t, resp)
 	if resp.StatusCode != 400 || body["code"] != CodeShape || body["description"] != "invalid txid: expected 64 hex characters, got 3" {
 		t.Fatalf("%d %v", resp.StatusCode, body)
@@ -751,8 +751,8 @@ func TestAdmissionEndpoint_MalformedTxidIs400ErrShape(t *testing.T) {
 
 func TestAdmissionEndpoint_TxidIsLowercased(t *testing.T) {
 	rec := &stubAdmissionStore{}
-	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithAdmissionStore(rec, nil))
-	resp := doRequest(t, app, admissionReq(strings.ToUpper(vectorTxid), ""))
+	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithAdmissionStore(rec, nil), withTestAdmin())
+	resp := doRequest(t, app, admissionReq(strings.ToUpper(vectorTxid), testAdminToken))
 	if body := decodeJSON(t, resp); resp.StatusCode != 404 || body["message"] != "no admission on record for "+vectorTxid {
 		t.Fatalf("%d %v", resp.StatusCode, body)
 	}
@@ -763,8 +763,8 @@ func TestAdmissionEndpoint_TxidIsLowercased(t *testing.T) {
 
 func TestAdmissionEndpoint_EmptyAdmittedSetIs404NotA200(t *testing.T) {
 	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithAdmissionSigner(testSigner(t)),
-		WithAdmissionStore(&stubAdmissionStore{}, proofOf(map[string][]uint32{testTopicA: {}})))
-	if resp := doRequest(t, app, admissionReq(vectorTxid, "")); resp.StatusCode != http.StatusNotFound {
+		WithAdmissionStore(&stubAdmissionStore{}, proofOf(map[string][]uint32{testTopicA: {}})), withTestAdmin())
+	if resp := doRequest(t, app, admissionReq(vectorTxid, testAdminToken)); resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404", resp.StatusCode)
 	}
 }
