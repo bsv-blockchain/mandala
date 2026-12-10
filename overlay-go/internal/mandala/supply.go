@@ -120,13 +120,18 @@ func (s *Store) CirculatingSupply(ctx context.Context, tokenID string) (*big.Int
 // SupplyRebuild is what one RebuildSupply run did.
 type SupplyRebuild struct {
 	Changed int      // tokens whose counter was rewritten
-	Unsafe  []string // sorted token ids whose row sum exceeds amount.MaxStorable (10^34-1); their counters are left as they are
+	Unsafe  []string // sorted token ids whose row sum exceeds amount.MaxStorable (10^34-1); their counters are poisoned
 }
+
+// supplyPoison is the counter of a token whose row sum is beyond the storage range: a NaN stays NaN under every $inc
+// and never decodes, so CirculatingSupply fails closed for that token (a mint is refused) until a rebuild finds the
+// rows back in range.
+var supplyPoison, _ = bson.ParseDecimal128("NaN")
 
 // RebuildSupply recomputes every token's counter from mandalaTokens: shard 0 holds the token's row sum and its
 // other shards are removed; a token with counter documents and no rows reads 0. A token whose counter already sums
-// to its rows is not rewritten. A sum beyond the storage range is not written and never fails the run (Unsafe). A row
-// whose amount does not decode fails the run.
+// to its rows is not rewritten. A sum beyond the storage range never fails the run: the token's counter is poisoned
+// (supplyPoison) and listed in Unsafe. A row whose amount does not decode fails the run.
 //
 // It reads every row and then writes, so the caller must hold the maintenance gate's exclusive section: no row writer
 // may run beside it (boot, before the listener, or owner-index maintenance).
@@ -161,21 +166,22 @@ func (s *Store) RebuildSupply(ctx context.Context) (SupplyRebuild, error) {
 	}
 	slices.Sort(ids)
 	for _, id := range ids {
-		sum, err := amount.FromBig(want[id])
-		if err != nil {
+		var counter any
+		if sum, err := amount.FromBig(want[id]); err != nil {
 			res.Unsafe = append(res.Unsafe, id)
+			counter = supplyPoison
+		} else if h, ok := have[id]; ok && h != nil && h.Cmp(want[id]) == 0 {
 			continue
+		} else {
+			counter = sum
+			res.Changed++
 		}
-		if h, ok := have[id]; ok && h != nil && h.Cmp(want[id]) == 0 {
-			continue
-		}
-		if err := storeUpsertSet(ctx, s.supply, bson.D{{Key: "tokenId", Value: id}, {Key: "shard", Value: 0}}, bson.D{{Key: "supply", Value: sum}}); err != nil {
+		if err := storeUpsertSet(ctx, s.supply, bson.D{{Key: "tokenId", Value: id}, {Key: "shard", Value: 0}}, bson.D{{Key: "supply", Value: counter}}); err != nil {
 			return res, err
 		}
 		if _, err := s.supply.DeleteMany(ctx, bson.D{{Key: "tokenId", Value: id}, {Key: "shard", Value: bson.D{{Key: "$ne", Value: 0}}}}); err != nil {
 			return res, err
 		}
-		res.Changed++
 	}
 	return res, nil
 }
@@ -214,7 +220,9 @@ func sumByToken(ctx context.Context, cur *mongo.Cursor, field string, sums map[s
 }
 
 // EnsureSupplyCounters builds the counters from the rows once: when mandalaCounters has no built marker (a store
-// written before the counter) it runs RebuildSupply and then sets the marker. built reports whether it rebuilt. Boot
+// written before the counter) it runs RebuildSupply and then sets the marker, unless a token came out Unsafe (its
+// counter is poisoned, so its mints fail closed): then the marker stays unset and the next boot rebuilds again. built
+// reports whether it rebuilt. Boot
 // calls it before the listener and without the maintenance gate, so no row writer of this process runs beside the
 // rebuild. That holds only with one overlay process per database: a second process submitting against the same
 // database while this one boots could move a counter the rebuild then overwrites (the next maintenance run heals it).
@@ -223,8 +231,12 @@ func (s *Store) EnsureSupplyCounters(ctx context.Context) (bool, error) {
 	if err != nil || n > 0 {
 		return false, err
 	}
-	if _, err := s.RebuildSupply(ctx); err != nil {
+	res, err := s.RebuildSupply(ctx)
+	if err != nil {
 		return false, err
+	}
+	if len(res.Unsafe) > 0 {
+		return true, nil
 	}
 	return true, storeUpsertSet(ctx, s.counters, bson.D{{Key: "_id", Value: supplyBuiltID}}, bson.D{{Key: "built", Value: true}})
 }

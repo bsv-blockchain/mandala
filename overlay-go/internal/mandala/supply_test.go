@@ -9,6 +9,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
+	"github.com/sirdeggen/mandala/overlay-go/internal/amount"
 	"github.com/sirdeggen/mandala/overlay-go/internal/brc162"
 	"github.com/sirdeggen/mandala/overlay-go/internal/mandalatest"
 )
@@ -244,4 +245,72 @@ func TestACounterFaultNeverSuppressesTheBalance(t *testing.T) {
 		t.Fatal("a counter fault on the take-back was not returned")
 	}
 	requireBalance(t, st, holder, 0, "taken back")
+}
+
+// Review P2-1: a token whose row sum is beyond the storage range gets a counter that never reads (CirculatingSupply
+// fails closed, also after live adjustments of any shard), and the built marker is not set, so the next boot tries
+// again. Once the rows are back in range a rebuild makes the counter exact.
+func TestAnUnsafeRowSumFailsTheSupplyClosed(t *testing.T) {
+	ctx := context.Background()
+	s, db := newTestStore(t)
+	tok, other := stHex(0xaa)+"_0", stHex(0xbb)+"_0"
+	half, err := amount.FromBig(new(big.Int).Rsh(amount.MaxStorable(), 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []TokenRecord{
+		stToken(stHex(0x10), 0, tok, half, stKeyA),
+		stToken(stHex(0x20), 0, tok, half, stKeyA),
+		stToken(stHex(0x30), 0, tok, amt(5), stKeyB), // half+half+5 > MaxStorable
+		stToken(stHex(0x40), 0, other, amt(9), stKeyA),
+	} {
+		if _, err := s.StoreTokenIfAbsent(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []string{SupplyCollection, CountersCollection} {
+		if _, err := db.Collection(c).DeleteMany(ctx, bson.D{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 2 {
+		if built, err := s.EnsureSupplyCounters(ctx); err != nil || !built {
+			t.Fatalf("EnsureSupplyCounters #%d = %v, %v; want a rebuild every boot while a token is unsafe", i, built, err)
+		}
+	}
+	requireSupply(t, s, other, 9, "the safe token")
+	requireUnreadable := func(step string) {
+		t.Helper()
+		if v, err := s.CirculatingSupply(ctx, tok); err == nil {
+			t.Fatalf("%s: CirculatingSupply of the unsafe token = %v, want an error", step, v)
+		}
+	}
+	requireUnreadable("rebuilt")
+	// Live writes on its shards (a take, an insert) never make it readable.
+	if _, err := s.TakeToken(ctx, stHex(0x30), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.StoreTokenIfAbsent(ctx, stToken(stHex(0x31), 0, tok, amt(5), stKeyB)); err != nil {
+		t.Fatal(err)
+	}
+	requireUnreadable("after live writes")
+	res, err := s.RebuildSupply(ctx)
+	if err != nil || len(res.Unsafe) != 1 || res.Unsafe[0] != tok {
+		t.Fatalf("RebuildSupply = %+v, %v; want %s unsafe", res, err, tok)
+	}
+	requireUnreadable("rebuilt again")
+
+	// Back in range: the rebuild makes it exact and the marker is set.
+	if _, err := s.TakeToken(ctx, stHex(0x20), 0); err != nil {
+		t.Fatal(err)
+	}
+	if built, err := s.EnsureSupplyCounters(ctx); err != nil || !built {
+		t.Fatalf("EnsureSupplyCounters = %v, %v; want a rebuild", built, err)
+	}
+	if got, err := s.CirculatingSupply(ctx, tok); err != nil || got.Cmp(new(big.Int).Add(half.Big(), big.NewInt(5))) != 0 {
+		t.Fatalf("back in range: %v, %v", got, err)
+	}
+	if built, err := s.EnsureSupplyCounters(ctx); err != nil || built {
+		t.Fatalf("EnsureSupplyCounters = %v, %v; want the marker set", built, err)
+	}
 }
