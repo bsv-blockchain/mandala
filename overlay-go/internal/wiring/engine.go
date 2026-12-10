@@ -327,18 +327,12 @@ func tokenTopicFactory(deps mandala.TokenTopicDeps, v *mandala.Verifier, store *
 	}
 }
 
-// findRawTxs adapts enginestore.Store.RawTxHexByTxid to the batch shape activity uses; missing txids are absent.
+// findRawTxs is enginestore.Store.RawTxHexesByTxid: one read for the whole batch; missing txids are absent.
 func findRawTxs(es *enginestore.Store) func(context.Context, []string) (map[string]string, error) {
 	return func(ctx context.Context, txids []string) (map[string]string, error) {
-		out := make(map[string]string, len(txids))
-		for _, txid := range txids {
-			hexStr, ok, err := es.RawTxHexByTxid(ctx, txid)
-			if err != nil {
-				return nil, fmt.Errorf("wiring: raw tx %s: %w", txid, err)
-			}
-			if ok {
-				out[txid] = hexStr
-			}
+		out, err := es.RawTxHexesByTxid(ctx, txids)
+		if err != nil {
+			return nil, fmt.Errorf("wiring: raw txs: %w", err)
 		}
 		return out, nil
 	}

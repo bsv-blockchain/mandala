@@ -11,6 +11,7 @@ package enginestore
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -927,6 +928,43 @@ func TestRawTxHexByTxid(t *testing.T) {
 	if _, _, err := st.RawTxHexByTxid(ctx, "not-a-txid"); err == nil {
 		t.Fatal("bad txid: want an error, got nil")
 	}
+}
+
+// P8: the activity route's raw-tx read is one aggregate for every txid (one BEEF shipped per txid, not per output),
+// answering exactly what RawTxHexByTxid answers per txid.
+func TestRawTxHexesByTxidIsOneReadPerBatch(t *testing.T) {
+	ctx := context.Background()
+	db := testDB(t)
+	st := mustNew(t, db)
+	a, b, noBeef := newTx(0x51, 3), newTx(0x52, 1), newTx(0x53, 1)
+	for _, tx := range []*transaction.Transaction{a, b} {
+		if err := st.InsertOutputs(ctx, topic, tx.TxID(), []uint32{0}, nil, beefFor(t, tx), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.InsertOutputs(ctx, "tm_other", a.TxID(), []uint32{1, 2}, nil, beefFor(t, a), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertOutputs(ctx, topic, noBeef.TxID(), []uint32{0}, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	missing := newTx(0x54, 1).TxID().String()
+	got, err := st.RawTxHexesByTxid(ctx, []string{a.TxID().String(), b.TxID().String(), noBeef.TxID().String(), missing})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{a.TxID().String(): a.Hex(), b.TxID().String(): b.Hex()}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("hexes = %v, want %v", got, want)
+	}
+	if got, err := st.RawTxHexesByTxid(ctx, nil); err != nil || len(got) != 0 {
+		t.Fatalf("no txids = %v, %v", got, err)
+	}
+	if _, err := st.RawTxHexesByTxid(ctx, []string{"not-a-txid"}); err == nil {
+		t.Fatal("bad txid: want an error, got nil")
+	}
+	cmd := bson.D{{Key: "aggregate", Value: "engineOutputs"}, {Key: "pipeline", Value: rawTxPipeline([]string{a.TxID().String(), b.TxID().String()})}, {Key: "cursor", Value: bson.D{}}}
+	testmongo.RequireIndexServed(t, "RawTxHexesByTxid", testmongo.WinningPlan(t, db, cmd), "txid_1")
 }
 
 // OutputBeefBytes serves the stored BEEF of one (topic, txid, vout) for the

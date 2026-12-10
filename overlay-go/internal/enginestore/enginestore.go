@@ -703,6 +703,54 @@ func (s *Store) RawTxHexByTxid(ctx context.Context, txid string) (string, bool, 
 	return tx.Hex(), true, nil
 }
 
+// RawTxHexesByTxid is RawTxHexByTxid for many txids in one aggregate: the txid index selects their output
+// documents that carry a BEEF and one BEEF per txid comes back, so a txid with many outputs ships one BEEF, not one
+// per output. Txids with no such document, or whose BEEF lacks them, are absent. A malformed txid or an unparseable
+// BEEF is an error.
+func (s *Store) RawTxHexesByTxid(ctx context.Context, txids []string) (map[string]string, error) {
+	out := make(map[string]string, len(txids))
+	if len(txids) == 0 {
+		return out, nil
+	}
+	hashes := make(map[string]*chainhash.Hash, len(txids))
+	for _, txid := range txids {
+		h, err := chainhash.NewHashFromHex(txid)
+		if err != nil {
+			return nil, fmt.Errorf("enginestore: bad txid %q: %w", txid, err)
+		}
+		hashes[txid] = h
+	}
+	cur, err := s.outputs.Aggregate(ctx, rawTxPipeline(txids))
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(ctx)
+	for cur.Next(ctx) {
+		var doc struct {
+			Txid string `bson:"_id"`
+			Beef []byte `bson:"beef"`
+		}
+		if err := cur.Decode(&doc); err != nil {
+			return nil, err
+		}
+		beef, err := transaction.NewBeefFromBytes(doc.Beef)
+		if err != nil {
+			return nil, fmt.Errorf("enginestore: stored BEEF for %s unparseable: %w", doc.Txid, err)
+		}
+		if tx := beef.FindTransactionByHash(hashes[doc.Txid]); tx != nil {
+			out[doc.Txid] = tx.Hex()
+		}
+	}
+	return out, cur.Err()
+}
+
+func rawTxPipeline(txids []string) mongo.Pipeline {
+	return mongo.Pipeline{
+		{{Key: "$match", Value: bson.D{{Key: "txid", Value: bson.D{{Key: "$in", Value: txids}}}, {Key: "beef", Value: bson.D{{Key: "$exists", Value: true}}}}}},
+		{{Key: "$group", Value: bson.D{{Key: "_id", Value: "$txid"}, {Key: "beef", Value: bson.D{{Key: "$first", Value: "$beef"}}}}}},
+	}
+}
+
 // OutputBeefBytes returns the BEEF bytes stored for one (topic, txid, vout) —
 // exactly what InsertOutputs recorded, spent or not — or (nil, false, nil)
 // when the topic never admitted that outpoint. It backs the
