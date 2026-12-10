@@ -4,7 +4,8 @@
  * The overlay database is a cache of this chain.
  */
 import { WalletInterface } from '@bsv/sdk'
-import { adminAuthHeaders, TREASURY_BASKET, OVERLAY_URL, OVERLAY_URL_UNSET, REGISTRY_TOPIC } from './constants.js'
+import { TREASURY_BASKET, OVERLAY_URL, OVERLAY_URL_UNSET, REGISTRY_TOPIC } from './constants.js'
+import { AdminSigner, adminFetch } from './adminRequest.js'
 import { encodeStrictCbor } from '@bsv/templates'
 import { AdmissionReceipt, admissionReceipt } from './overlay.js'
 import { registryFlight } from './singleFlight.js'
@@ -66,7 +67,7 @@ export async function listRegistryAuth (wallet: WalletInterface): Promise<Regist
   }
   if (found.length === 0) return null
   try {
-    const rows = await fetchRegistry()
+    const rows = await fetchRegistry(wallet)
     const live = rows.find(r => r.txid !== '')
     if (live != null) {
       const op = `${live.txid}.${live.outputIndex}`
@@ -208,10 +209,10 @@ export function parseRegistryRows (body: unknown): OverlayRegistryRow[] {
   return out
 }
 
-export async function fetchRegistry (): Promise<OverlayRegistryRow[]> {
+export async function fetchRegistry (wallet: AdminSigner): Promise<OverlayRegistryRow[]> {
   if (OVERLAY_URL === '') throw new Error(OVERLAY_URL_UNSET)
-  // Identity-bearing route (A13): carries the admin bearer token when configured.
-  const res = await fetch(`${OVERLAY_URL}/admin/registry`, { headers: adminAuthHeaders() })
+  // Identity-bearing route (S4): signed by the issuer's wallet (adminRequest.ts).
+  const res = await adminFetch(wallet, `${OVERLAY_URL}/admin/registry`)
   if (!res.ok) throw new Error(`registry fetch failed: ${res.status}`)
   return parseRegistryRows(await res.json())
 }

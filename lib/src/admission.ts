@@ -35,7 +35,8 @@
  * storage, no Node built-ins.
  */
 import { BigNumber, ECDSA, Hash, PublicKey, Signature, Utils } from '@bsv/sdk'
-import { adminAuthHeaders, TOPIC } from './constants.js'
+import { TOPIC } from './constants.js'
+import { AdminSigner, signAdminRequest } from './adminRequest.js'
 import { verifyAttestation } from './attestation.js'
 import { isColorTopic } from './naming.js'
 
@@ -185,14 +186,21 @@ export interface FetchAdmissionOptions {
    * be read as a verdict on ours.
    */
   payloadHash?: string
+  /**
+   * The issuer wallet that signs the request (S4: the route is identity-bearing
+   * and the overlay answers an unsigned request 401, which this returns as
+   * `unavailable`). The signature's counterparty is the configured overlay
+   * identity key, so `overlayUrl` must be that overlay.
+   */
+  wallet?: AdminSigner
 }
 
 /**
  * GET `${overlayUrl}/admin/admission/${txid}` (wire contract v2 §3, amendment
  * §9.3) — the out-of-band way to learn an admission a payer never received on
  * the wire (e.g. after being offline, or when the sender's own submit
- * round-trip dropped the response). Identity-bearing (A13): sends
- * adminAuthHeaders().
+ * round-trip dropped the response). Identity-bearing (S4): signed with
+ * `opts.wallet` (adminRequest.ts).
  *
  * NEVER throws — a network fault, timeout, or any response the contract does
  * not define collapses to `{kind:'unavailable', retryable:true}` rather than
@@ -214,7 +222,10 @@ export async function fetchAdmission (
     const query = typeof opts?.payloadHash === 'string' && opts.payloadHash !== ''
       ? `?payloadHash=${encodeURIComponent(opts.payloadHash)}`
       : ''
-    const res = await fetch(`${overlayUrl}/admin/admission/${txid}${query}`, { headers: adminAuthHeaders() })
+    // Signed over the URL exactly as fetch sends it (href is the WHATWG serialization fetch uses).
+    const href = new URL(`${overlayUrl}/admin/admission/${txid}${query}`).href
+    const headers = opts?.wallet != null ? await signAdminRequest(opts.wallet, 'GET', href) : {}
+    const res = await fetch(href, { headers })
     if (res.status === 404) return undefined
     if (res.status === 410) return { kind: 'evicted' }
 

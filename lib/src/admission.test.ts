@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { Hash, PrivateKey, Utils } from '@bsv/sdk'
+import { Hash, PrivateKey, ProtoWallet, Utils } from '@bsv/sdk'
 import { configureMandala } from './constants.js'
 import {
   ADMISSION_PREFIX,
@@ -117,27 +117,28 @@ describe('fetchAdmission', () => {
 
   beforeEach(() => {
     mockFetch.mockReset()
-    configureMandala({ overlayUrl: 'http://test-overlay', adminApiToken: '' })
+    configureMandala({ overlayUrl: 'http://test-overlay', overlayIdentityKey: PrivateKey.fromHex('0a'.repeat(32)).toPublicKey().toString() })
   })
 
-  it('GETs /admin/admission/:txid with adminAuthHeaders()', async () => {
+  it('GETs /admin/admission/:txid signed by opts.wallet (identity-bearing route)', async () => {
     mockFetch.mockResolvedValueOnce({
       status: 200,
       ok: true,
       json: async () => ({ txid: TXID, admissions: { [T]: { outputsToAdmit: [0, 2, 3], admissionSignature: signature } }, admissionIdentityKey: KEY, at: 123 })
     })
-    await fetchAdmission('http://test-overlay', TXID)
-    expect(mockFetch).toHaveBeenCalledWith('http://test-overlay/admin/admission/' + TXID, { headers: {} })
+    const wallet = new ProtoWallet(PrivateKey.fromHex('66'.repeat(32)))
+    await fetchAdmission('http://test-overlay', TXID, { wallet })
+    const [url, init] = mockFetch.mock.calls[0]
+    expect(url).toBe('http://test-overlay/admin/admission/' + TXID)
+    expect(init.headers['X-Mandala-Identity']).toBe(PrivateKey.fromHex('66'.repeat(32)).toPublicKey().toString())
+    expect(init.headers['X-Mandala-Signature']).toMatch(/^30[0-9a-f]+$/)
+    expect(init.headers.Authorization).toBeUndefined()
   })
 
-  it('sends the admin bearer token once configured', async () => {
-    configureMandala({ adminApiToken: 'tok' })
-    mockFetch.mockResolvedValueOnce({ status: 404, ok: false, json: async () => ({}) })
-    await fetchAdmission('http://test-overlay', TXID)
-    expect(mockFetch).toHaveBeenCalledWith(
-      'http://test-overlay/admin/admission/' + TXID,
-      { headers: { Authorization: 'Bearer tok' } }
-    )
+  it('a wallet that cannot sign collapses to unavailable without fetching (never throws)', async () => {
+    const wallet = { getPublicKey: vi.fn().mockRejectedValue(new Error('locked')), createSignature: vi.fn() }
+    expect(await fetchAdmission('http://test-overlay', TXID, { wallet: wallet as any })).toEqual({ kind: 'unavailable', code: 'ERR_UNAVAILABLE', retryable: true })
+    expect(mockFetch).not.toHaveBeenCalled()
   })
 
   it('200 → admitted, carrying signature/signerKey under the AdmissionCheck field names', async () => {
@@ -340,7 +341,7 @@ describe('fetchAdmission default topic (^tm_color_<64hex>_0$ | ^tm_mandala$)', (
 
   beforeEach(() => {
     mockFetch.mockReset()
-    configureMandala({ overlayUrl: 'http://test-overlay', adminApiToken: '' })
+    configureMandala({ overlayUrl: 'http://test-overlay', overlayIdentityKey: PrivateKey.fromHex('0a'.repeat(32)).toPublicKey().toString() })
   })
 
   it('picks the tm_color_<id>_0 entry', async () => {
