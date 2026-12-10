@@ -1,5 +1,5 @@
 /**
- * @bsv/mandala 0.5.0: issuer console and holder client for Mandala assets on
+ * @bsv/mandala 0.6.0: issuer console and holder client for Mandala assets on
  * BRC-162 1Color, with holder value moving only through BRC-207 receipts.
  *
  * - Issuer / admin / registry flows (Mandala keys, `mandala treasury`

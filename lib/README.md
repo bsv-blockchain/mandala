@@ -199,6 +199,23 @@ dependencies with matching overrides. Once the packages are published, the
 `@bsv/message-box-client ^2.5.4`, optional
 `@bsv/color-permission-module ^0.2.0`) already carry the published ranges.
 
+## Breaking changes in 0.6.0
+
+- `contactsStore`: contact records are encrypted to self. `contactToFields`
+  (which produced the plaintext PushDrop field) is removed; use
+  `sealContact(wallet, contact)`. `buildSaveContactArgs(sealed,
+  lockingScriptHex, existing?)` takes the sealed bytes instead of the
+  contact. Plaintext records written by 0.5.x are still read.
+- `configureMandala` throws on an overlay or MessageBox URL that is not
+  https (plain http only to localhost, 127.0.0.1 or [::1]).
+- `bankRef`: compute it with `bankRefDigest(wallet, assetId, reference)`; a
+  bare sha256 of the reference is no longer what the console commits.
+- `receiveHandovers` reports wallet refusals and repeated wallet errors as
+  `exhausted` and leaves them in the box until `dismissHandover`.
+- Paged listings throw `WalletListingIncompleteError` instead of returning a
+  partial list; `submitAndBroadcast` can throw `AcceptedNotDurableError`
+  (committed).
+
 ## Breaking changes in 0.5.0
 
 - Tokens are BRC-162 1Color (`OneColor`). The topics are
