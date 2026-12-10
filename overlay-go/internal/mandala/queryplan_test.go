@@ -117,3 +117,23 @@ func TestListTokenRowsByTokenIDPagesByKeyset(t *testing.T) {
 		t.Fatalf("limit 0 = %d rows, %v; want all 5", len(all), err)
 	}
 }
+
+// P8: the color-* admission read is one $in over the unique txid index, reading txid and evictedAt only.
+func TestLiveAdmissionsIsOneIndexedRead(t *testing.T) {
+	ctx := context.Background()
+	s, db := newTestStore(t)
+	for i, evicted := range []string{"", "2026-10-22T00:00:00.000Z"} {
+		doc := bson.D{{Key: "txid", Value: stHex(byte(i + 1))}}
+		if evicted != "" {
+			doc = append(doc, bson.E{Key: "evictedAt", Value: evicted})
+		}
+		if _, err := db.Collection(AdmissionsCollection).InsertOne(ctx, doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.LiveAdmissions(ctx, []string{stHex(1), stHex(2), stHex(3)})
+	if err != nil || fmt.Sprint(got) != fmt.Sprint(map[string]bool{stHex(1): true, stHex(2): false}) {
+		t.Fatalf("LiveAdmissions = %v, %v", got, err)
+	}
+	requireIndexServed(t, "LiveAdmissions", winningPlan(t, db, findCmd(AdmissionsCollection, liveAdmissionsFilter([]string{stHex(1), stHex(2)}), nil, 0, 0)), "txid_1")
+}

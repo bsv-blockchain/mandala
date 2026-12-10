@@ -437,6 +437,8 @@ type memEngine struct {
 	coins   map[string][]byte // "<txid>.<vout>" -> locking script bytes
 	spentBy map[string]string // "<txid>.<vout>" -> the transaction that marked the coin spent (the document stays)
 	fail    error
+
+	stateCalls, batchCalls int // AdmittedOutputState calls, OutputSpendStates calls
 }
 
 var _ EngineOutputReader = (*memEngine)(nil)
@@ -489,9 +491,33 @@ func (e *memEngine) SpentBy(_ context.Context, topic, txid string, vout uint32) 
 	return e.spentBy[fmt.Sprintf("%s.%d", txid, vout)], nil
 }
 
+// OutputSpendStates mirrors enginestore.Store.OutputSpendStates: spent-or-not of every asked outpoint the engine
+// holds on topic; absent outpoints are left out.
+func (e *memEngine) OutputSpendStates(_ context.Context, topic string, ops []transaction.Outpoint) (map[transaction.Outpoint]bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.batchCalls++
+	if e.fail != nil {
+		return nil, e.fail
+	}
+	out := map[transaction.Outpoint]bool{}
+	if topic != e.topic {
+		return out, nil
+	}
+	for _, op := range ops {
+		key := fmt.Sprintf("%s.%d", op.Txid.String(), op.Index)
+		if _, ok := e.coins[key]; ok {
+			_, spent := e.spentBy[key]
+			out[op] = spent
+		}
+	}
+	return out, nil
+}
+
 func (e *memEngine) AdmittedOutputState(_ context.Context, txid string, vout uint32, topic string) ([]byte, bool, string, bool, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.stateCalls++
 	if e.fail != nil {
 		return nil, false, "", false, e.fail
 	}

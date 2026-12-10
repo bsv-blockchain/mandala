@@ -386,7 +386,7 @@ func TestTokenLookupNamesAndMetaData(t *testing.T) {
 		t.Fatalf("bad id = %v", err)
 	}
 	id := strings.Repeat("ab", 32) + "_0"
-	for name, eng := range map[string]EngineOutputReader{"no engine reader": nil, "no store": &memEngine{}} {
+	for name, eng := range map[string]ColorOutputReader{"no engine reader": nil, "no store": &memEngine{}} {
 		store := st
 		if eng != nil {
 			store = nil

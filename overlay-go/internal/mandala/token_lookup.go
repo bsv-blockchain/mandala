@@ -125,16 +125,16 @@ type TokenLookupService struct {
 	tokenID, topic, name string
 	verifier             LinkageVerifier
 	store                *Store
-	eng                  EngineOutputReader // the color-* reads (the engine's documents on topic)
-	admissions           AdmissionReader    // = store
-	states               assetStateReader   // = store
+	eng                  ColorOutputReader   // the color-* reads (the engine's documents on topic)
+	admissions           liveAdmissionReader // = store
+	states               assetStateReader    // = store
 }
 
 var _ engine.LookupService = (*TokenLookupService)(nil)
 
 // NewTokenLookupService builds ls_color_<tokenID> on the shared store and the engine's output reader;
 // a missing store or engine reader is refused (the color-* answers cannot fail open).
-func NewTokenLookupService(tokenID string, v LinkageVerifier, store *Store, eng EngineOutputReader) (*TokenLookupService, error) {
+func NewTokenLookupService(tokenID string, v LinkageVerifier, store *Store, eng ColorOutputReader) (*TokenLookupService, error) {
 	topic, err := TokenTopic(tokenID)
 	if err != nil {
 		return nil, err

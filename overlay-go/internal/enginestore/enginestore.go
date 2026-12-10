@@ -1011,6 +1011,62 @@ func (s *Store) AdmittedOutputState(ctx context.Context, txid string, vout uint3
 	return script, true, doc.SpendTxid, true, nil
 }
 
+// OutputSpendStates reads, in one query and without the BEEF, whether each of ops has an output document on topic
+// (a key of the result) and whether it is marked spent (its value); outpoints with no document are absent. The
+// query is one range of the unique {topic, txid, outputIndex} index (txid $in, outputIndex $in); the cross pairs it
+// also matches are dropped here. It backs the color-* lookups, which need no script. Not part of engine.Storage.
+func (s *Store) OutputSpendStates(ctx context.Context, topic string, ops []transaction.Outpoint) (map[transaction.Outpoint]bool, error) {
+	out := make(map[transaction.Outpoint]bool, len(ops))
+	if len(ops) == 0 {
+		return out, nil
+	}
+	asked := make(map[transaction.Outpoint]bool, len(ops))
+	for _, op := range ops {
+		asked[op] = true
+	}
+	cur, err := s.outputs.Find(ctx, outputSpendStatesFilter(topic, ops),
+		options.Find().SetProjection(bson.D{{Key: "_id", Value: 0}, {Key: "txid", Value: 1}, {Key: "outputIndex", Value: 1}, {Key: "spent", Value: 1}}))
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(ctx)
+	for cur.Next(ctx) {
+		var doc struct {
+			Txid        string `bson:"txid"`
+			OutputIndex uint32 `bson:"outputIndex"`
+			Spent       bool   `bson:"spent"`
+		}
+		if err := cur.Decode(&doc); err != nil {
+			return nil, err
+		}
+		h, err := chainhash.NewHashFromHex(doc.Txid)
+		if err != nil {
+			return nil, fmt.Errorf("enginestore: bad stored txid %q: %w", doc.Txid, err)
+		}
+		if op := (transaction.Outpoint{Txid: *h, Index: doc.OutputIndex}); asked[op] {
+			out[op] = doc.Spent
+		}
+	}
+	return out, cur.Err()
+}
+
+func outputSpendStatesFilter(topic string, ops []transaction.Outpoint) bson.D {
+	txids, vouts := bson.A{}, bson.A{}
+	seenTxid, seenVout := map[string]bool{}, map[uint32]bool{}
+	for _, op := range ops {
+		if t := op.Txid.String(); !seenTxid[t] {
+			seenTxid[t] = true
+			txids = append(txids, t)
+		}
+		if !seenVout[op.Index] {
+			seenVout[op.Index] = true
+			vouts = append(vouts, op.Index)
+		}
+	}
+	return bson.D{{Key: "topic", Value: topic}, {Key: "txid", Value: bson.D{{Key: "$in", Value: txids}}},
+		{Key: "outputIndex", Value: bson.D{{Key: "$in", Value: vouts}}}}
+}
+
 // storedOutputScript decodes output vout of txid from an output document's stored BEEF (fail closed on any fault).
 func storedOutputScript(beefBytes []byte, txid string, vout uint32, topic string) ([]byte, uint64, error) {
 	if len(beefBytes) == 0 {
