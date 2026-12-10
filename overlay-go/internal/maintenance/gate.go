@@ -2,7 +2,10 @@
 // built from (a port of overlay/src/maintenanceGate.ts; F/p2-parity row 1).
 //
 // A Gate is shared/exclusive. Shared slots overlap; an exclusive section waits for them to drain and, while it waits,
-// holds back new ones (writer preference, so a busy topic cannot starve maintenance of that topic). Unlike the TS
+// holds back new ones (writer preference, so a busy topic cannot starve maintenance of that topic). Ending an exclusive
+// section hands off to every shared acquisition queued at that moment: they all get in before the next exclusive
+// section starts (finding F3), so back-to-back sections (a sweep's batches, the balance repair's) cannot starve
+// submits either. Unlike the TS
 // overlay, Go submits really run concurrently (v1.3.7 Submit takes no lock), so the shared slots genuinely overlap.
 // A Gate is NOT re-entrant: never take it again while holding it.
 //
@@ -39,6 +42,10 @@ type Gate struct {
 	inFlight         int
 	exclusiveActive  bool
 	exclusiveWaiting int
+	sharedWaiting    int    // shared acquisitions queued
+	nextTicket       uint64 // the ticket the next queued shared acquisition takes
+	turnBefore       uint64 // queued shared acquisitions with a ticket below this have their turn
+	turnPending      int    // how many of those have not yet got in or given up; no exclusive starts meanwhile
 	drainTimeout     time.Duration
 	changed          chan struct{} // closed and replaced on every state change that can unblock a waiter
 }
@@ -89,18 +96,41 @@ func deadline(d time.Duration) (expired <-chan struct{}, stop func()) {
 // errDrainTimedOut.
 func (g *Gate) acquireShared(ctx context.Context, expired <-chan struct{}) error {
 	g.mu.Lock()
-	for g.exclusiveActive || g.exclusiveWaiting > 0 {
+	if !g.exclusiveActive && g.exclusiveWaiting == 0 {
+		g.inFlight++
+		g.mu.Unlock()
+		return nil
+	}
+	ticket := g.nextTicket
+	g.nextTicket++
+	g.sharedWaiting++
+	leave := func() { // under g.mu
+		g.sharedWaiting--
+		if ticket < g.turnBefore {
+			if g.turnPending--; g.turnPending == 0 {
+				g.broadcastLocked()
+			}
+		}
+	}
+	for g.exclusiveActive || (g.exclusiveWaiting > 0 && ticket >= g.turnBefore) {
 		ch := g.changed
 		g.mu.Unlock()
+		var stop error
 		select {
 		case <-ch:
 		case <-expired:
-			return errDrainTimedOut
+			stop = errDrainTimedOut
 		case <-ctx.Done():
-			return ctx.Err()
+			stop = ctx.Err()
 		}
 		g.mu.Lock()
+		if stop != nil {
+			leave()
+			g.mu.Unlock()
+			return stop
+		}
 	}
+	leave()
 	g.inFlight++
 	g.mu.Unlock()
 	return nil
@@ -121,7 +151,7 @@ func (g *Gate) releaseShared() {
 func (g *Gate) acquireExclusive(ctx context.Context, expired <-chan struct{}) error {
 	g.mu.Lock()
 	g.exclusiveWaiting++
-	for g.exclusiveActive || g.inFlight > 0 {
+	for g.exclusiveActive || g.inFlight > 0 || g.turnPending > 0 {
 		ch := g.changed
 		g.mu.Unlock()
 		var stop error
@@ -133,7 +163,7 @@ func (g *Gate) acquireExclusive(ctx context.Context, expired <-chan struct{}) er
 			stop = ctx.Err()
 		}
 		g.mu.Lock()
-		if stop != nil && (g.exclusiveActive || g.inFlight > 0) {
+		if stop != nil && (g.exclusiveActive || g.inFlight > 0 || g.turnPending > 0) {
 			inFlight := g.inFlight
 			g.exclusiveWaiting--
 			g.broadcastLocked() // queued Enters may proceed now
@@ -150,10 +180,13 @@ func (g *Gate) acquireExclusive(ctx context.Context, expired <-chan struct{}) er
 	return nil
 }
 
+// releaseExclusive ends the section and gives every shared acquisition queued now its turn (turnPending is 0 here:
+// no exclusive section starts while it is not).
 func (g *Gate) releaseExclusive() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.exclusiveActive = false
+	g.turnBefore, g.turnPending = g.nextTicket, g.sharedWaiting
 	g.broadcastLocked()
 }
 
@@ -161,7 +194,7 @@ func (g *Gate) releaseExclusive() {
 func (g *Gate) idle() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.inFlight == 0 && !g.exclusiveActive && g.exclusiveWaiting == 0
+	return g.inFlight == 0 && !g.exclusiveActive && g.exclusiveWaiting == 0 && g.sharedWaiting == 0
 }
 
 // onceFunc wraps release so that only its first call runs.
