@@ -330,8 +330,8 @@ func (m *memStore) FindTokensByTokenID(_ context.Context, tokenID string, limit,
 }
 
 // ListTokenRowsByTokenID mirrors Store.ListTokenRowsByTokenID: every value row of the token, evicted
-// outpoints included, in (txid, outputIndex) order.
-func (m *memStore) ListTokenRowsByTokenID(_ context.Context, tokenID string, limit, skip int64) ([]TokenRecord, error) {
+// outpoints included, in (txid, outputIndex) order, strictly after the keyset cursor (nil = from the start).
+func (m *memStore) ListTokenRowsByTokenID(_ context.Context, tokenID string, limit int64, after *Outpoint) ([]TokenRecord, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.fail("ListTokenRowsByTokenID"); err != nil {
@@ -346,7 +346,13 @@ func (m *memStore) ListTokenRowsByTokenID(_ context.Context, tokenID string, lim
 	slices.SortFunc(rows, func(a, b TokenRecord) int {
 		return cmp.Or(strings.Compare(a.Txid, b.Txid), cmp.Compare(a.OutputIndex, b.OutputIndex))
 	})
-	rows = rows[min(int(skip), len(rows)):]
+	if after != nil {
+		i := 0
+		for i < len(rows) && cmp.Or(strings.Compare(rows[i].Txid, after.Txid), cmp.Compare(rows[i].OutputIndex, after.OutputIndex)) <= 0 {
+			i++
+		}
+		rows = rows[i:]
+	}
 	if limit > 0 {
 		rows = rows[:min(int(limit), len(rows))]
 	}

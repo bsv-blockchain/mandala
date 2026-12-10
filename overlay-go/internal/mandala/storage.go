@@ -97,7 +97,9 @@ func NewStore(db *mongo.Database) (*Store, error) {
 	indexes := []storeIndexSpec{
 		{s.owners, OwnersCollection, mongo.IndexModel{Keys: storeAsc("txid", "outputIndex", "topic"), Options: uniq()}},
 		{s.tokens, TokensCollection, mongo.IndexModel{Keys: storeAsc("txid", "outputIndex"), Options: uniq()}},
-		{s.tokens, TokensCollection, mongo.IndexModel{Keys: storeAsc("tokenId")}},
+		// Every token-row page and every {tokenId} read (its prefix). It replaces the {tokenId} index older stores also
+		// carry, which is left in place there: a redundant index costs writes, not answers.
+		{s.tokens, TokensCollection, mongo.IndexModel{Keys: storeAsc("tokenId", "txid", "outputIndex")}},
 		{s.tokens, TokensCollection, mongo.IndexModel{Keys: storeAsc("identityKey")}},
 		{s.authorities, AuthoritiesCollection, mongo.IndexModel{Keys: storeAsc("txid", "outputIndex"), Options: uniq()}},
 		{s.authorities, AuthoritiesCollection, mongo.IndexModel{Keys: storeAsc("topic", "tokenId")}},
@@ -307,13 +309,32 @@ func (s *Store) liveTokenFilter(ctx context.Context, tokenID string) (bson.D, er
 	return filter, nil
 }
 
-// FindTokensByTokenID pages the token's live value rows in (txid, outputIndex) order; limit 0 = all.
+// tokenRowsSort is the order of every page over a token's value rows. Under the tokenId equality it is the order of
+// the {tokenId, txid, outputIndex} index, which serves it: a page never sorts the token's rows in memory.
+var tokenRowsSort = storeAsc("txid", "outputIndex")
+
+// tokenRowsAfter narrows filter to the rows strictly after the keyset cursor in tokenRowsSort order (nil = from the
+// start). The bound is one index range, txid >= after.txid, plus a residual that drops the cursor's own tx up to and
+// including its vout: those are at most one transaction's outputs.
+func tokenRowsAfter(filter bson.D, after *Outpoint) bson.D {
+	if after == nil {
+		return filter
+	}
+	return append(slices.Clone(filter),
+		bson.E{Key: "txid", Value: bson.D{{Key: "$gte", Value: after.Txid}}},
+		bson.E{Key: "$nor", Value: bson.A{bson.D{{Key: "txid", Value: after.Txid}, {Key: "outputIndex", Value: bson.D{{Key: "$lte", Value: after.OutputIndex}}}}}},
+	)
+}
+
+// FindTokensByTokenID pages the token's live value rows in (txid, outputIndex) order; limit 0 = all. It backs the
+// /lookup tokenId query, whose wire takes a skip (0-100000): the {tokenId, txid, outputIndex} index serves the
+// order, so the skip walks index keys and nothing is sorted in memory.
 func (s *Store) FindTokensByTokenID(ctx context.Context, tokenID string, limit, skip int64) ([]TokenRecord, error) {
 	filter, err := s.liveTokenFilter(ctx, tokenID)
 	if err != nil {
 		return nil, err
 	}
-	opts := options.Find().SetSort(storeAsc("txid", "outputIndex")).SetSkip(skip).SetProjection(bson.D{{Key: "_id", Value: 0}})
+	opts := options.Find().SetSort(tokenRowsSort).SetSkip(skip).SetProjection(bson.D{{Key: "_id", Value: 0}})
 	if limit > 0 {
 		opts = opts.SetLimit(limit)
 	}
@@ -321,15 +342,16 @@ func (s *Store) FindTokensByTokenID(ctx context.Context, tokenID string, limit, 
 	return storeAll[TokenRecord](ctx, cur, err)
 }
 
-// ListTokenRowsByTokenID pages every value row of the token in (txid, outputIndex) order, evicted
-// outpoints included (a plain {tokenId} filter, unlike FindTokensByTokenID); limit 0 = all. The
-// V-13 sweep reads it, so a dead row is seen whatever the asset state lists.
-func (s *Store) ListTokenRowsByTokenID(ctx context.Context, tokenID string, limit, skip int64) ([]TokenRecord, error) {
-	opts := options.Find().SetSort(storeAsc("txid", "outputIndex")).SetSkip(skip).SetProjection(bson.D{{Key: "_id", Value: 0}})
+// ListTokenRowsByTokenID pages every value row of the token in (txid, outputIndex) order, strictly after the keyset
+// cursor (nil = from the start), evicted outpoints included (a plain {tokenId} filter, unlike FindTokensByTokenID);
+// limit 0 = all. The V-13 sweep reads it, so a dead row is seen whatever the asset state lists. Each page is one
+// index range of {tokenId, txid, outputIndex}: its cost is the page, not the rows before it.
+func (s *Store) ListTokenRowsByTokenID(ctx context.Context, tokenID string, limit int64, after *Outpoint) ([]TokenRecord, error) {
+	opts := options.Find().SetSort(tokenRowsSort).SetProjection(bson.D{{Key: "_id", Value: 0}})
 	if limit > 0 {
 		opts = opts.SetLimit(limit)
 	}
-	cur, err := s.tokens.Find(ctx, bson.D{{Key: "tokenId", Value: tokenID}}, opts)
+	cur, err := s.tokens.Find(ctx, tokenRowsAfter(bson.D{{Key: "tokenId", Value: tokenID}}, after), opts)
 	return storeAll[TokenRecord](ctx, cur, err)
 }
 

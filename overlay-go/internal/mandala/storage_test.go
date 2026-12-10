@@ -72,7 +72,7 @@ func TestNewStoreCreatesEveryIndex(t *testing.T) {
 	_, db := newTestStore(t)
 	want := map[string][]string{
 		OwnersCollection:        {"txid_1_outputIndex_1_topic_1 unique"},
-		TokensCollection:        {"identityKey_1", "tokenId_1", "txid_1_outputIndex_1 unique"},
+		TokensCollection:        {"identityKey_1", "tokenId_1_txid_1_outputIndex_1", "txid_1_outputIndex_1 unique"},
 		AuthoritiesCollection:   {"topic_1_tokenId_1", "txid_1_outputIndex_1 unique"},
 		LinkageCollection:       {"createdAt_-1", "identityKey_1", "txid_1_outputIndex_1 unique"},
 		BalancesCollection:      {"identityKey_1 unique"},
