@@ -21,8 +21,9 @@ import (
 // back and writes its linkage, value row and credit one at a time. When RecordOwners inserted a transaction's
 // whole batch, it hands the rows over in-process (freshJournals), and the lookup indexes every output of that
 // transaction at its first notification: one bulk each for linkage, value rows and credits, and no read-backs.
-// Anything else keeps the per-output path: no batch (a replay, another node's history, a repair), an authority or
-// deploy output, an admin action, or a journal row that does not describe the output.
+// Anything else keeps the per-output path: no batch (a replay, another node's history, a repair, the KYC topic), an
+// authority or deploy output (admin actions ride on authority outputs), or a journal row that does not describe the
+// output.
 
 // journalBatch is one (topic, txid) batch RecordOwners inserted whole.
 type journalBatch struct {
@@ -94,9 +95,10 @@ func (c *freshJournals) take(topic, txid string) *journalBatch {
 }
 
 // handOver records rows as a fresh batch when they are one transaction's rows on one topic, all inserted now.
-// Any other journal write drops the transaction's earlier batch: only rows this insert wrote are handed over.
+// A write of one transaction's rows on one topic that inserted only some of them drops that transaction's earlier
+// batch: only rows this insert wrote are handed over. KYC rows are never handed over: no token lookup serves that topic.
 func (c *freshJournals) handOver(rows []OwnerRecord, inserted int64) {
-	if c == nil || len(rows) == 0 {
+	if c == nil || len(rows) == 0 || rows[0].Topic == KYCTopic {
 		return
 	}
 	topic, txid := rows[0].Topic, rows[0].Txid
@@ -136,13 +138,14 @@ func (l *TokenLookupService) admitBatched(ctx context.Context, p *engine.OutputA
 	if b.flushed {
 		return true, nil
 	}
-	outs, ok := batchOutputs(p, b.rows, env)
+	outs, ok := batchOutputs(p, b.rows)
 	if !ok {
 		b.fallback = true
 		return false, nil
 	}
 	if err := l.indexOwners(ctx, outs, b.rows, env); err != nil {
-		// a partial write is repaired like any per-output fault: the reconciler rebuilds rows from the journal
+		// Like a per-output fault: the reconciler rebuilds missing rows from the journal, and the maintenance balance
+		// rebuild restores a credit a failed credit bulk lost.
 		l.store.fresh.take(l.topic, a.txid)
 		b.fallback = true
 		return true, err
@@ -151,17 +154,14 @@ func (l *TokenLookupService) admitBatched(ctx context.Context, p *engine.OutputA
 	return true, nil
 }
 
-// batchOutputs parses every row's output; ok=false when any is not a plain value output whose journal row
-// describes it (what ownerOf would accept), or carries an admin action.
-func batchOutputs(p *engine.OutputAdmittedByTopic, rows []OwnerRecord, env *Envelope) ([]*lookupAdmitted, bool) {
+// batchOutputs parses every row's output; ok=false when any is not a value output whose journal row describes it
+// (what ownerOf would accept).
+func batchOutputs(p *engine.OutputAdmittedByTopic, rows []OwnerRecord) ([]*lookupAdmitted, bool) {
 	outs := make([]*lookupAdmitted, 0, len(rows))
 	for i := range rows {
 		a, err := admittedOutputOf(p.AtomicBEEF, rows[i].OutputIndex)
 		if err != nil || a == nil || a.output.Role != brc162.RoleValue ||
 			!journalAgrees(&rows[i], a.output.TokenID, a.output.Role, a.output.Amount) {
-			return nil, false
-		}
-		if action, err := committedActionOf(a.output, env, AdminKinds); err != nil || action != nil {
 			return nil, false
 		}
 		outs = append(outs, a)
@@ -189,17 +189,15 @@ func (l *TokenLookupService) indexOwners(ctx context.Context, outs []*lookupAdmi
 	return lookupEveryStep(
 		func() error { return l.store.StoreLinkages(ctx, links) },
 		func() error {
-			inserted, err := l.store.StoreTokensIfAbsent(ctx, tokens)
-			if err != nil {
-				return err
-			}
+			// rows inserted before a fault are credited too: no later notification would credit them
+			inserted, storeErr := l.store.StoreTokensIfAbsent(ctx, tokens)
 			credits := make([]TokenRecord, 0, len(inserted))
 			for i, ok := range inserted {
 				if ok {
 					credits = append(credits, tokens[i])
 				}
 			}
-			return l.store.CreditBalances(ctx, credits)
+			return errors.Join(storeErr, l.store.CreditBalances(ctx, credits))
 		},
 	)
 }
@@ -230,7 +228,7 @@ func (s *Store) StoreLinkages(ctx context.Context, rs []LinkageRecord) error {
 }
 
 // StoreTokensIfAbsent is StoreTokenIfAbsent for many rows in one unordered bulk: inserted[i] reports whether
-// this call inserted rows[i]. A duplicate-key race is a lost race, not a fault.
+// this call inserted rows[i], also alongside an error. A duplicate-key race is a lost race, not a fault.
 func (s *Store) StoreTokensIfAbsent(ctx context.Context, rows []TokenRecord) ([]bool, error) {
 	inserted := make([]bool, len(rows))
 	if len(rows) == 0 {
@@ -242,8 +240,8 @@ func (s *Store) StoreTokensIfAbsent(ctx context.Context, rows []TokenRecord) ([]
 			SetUpdate(bson.D{{Key: "$setOnInsert", Value: r}}).SetUpsert(true))
 	}
 	res, err := s.tokens.BulkWrite(ctx, models, options.BulkWrite().SetOrdered(false))
-	if err != nil && !storeOnlyDuplicateKeys(err) {
-		return nil, err
+	if err != nil && storeOnlyDuplicateKeys(err) {
+		err = nil
 	}
 	if res != nil {
 		for i := range res.UpsertedIDs {
@@ -252,7 +250,7 @@ func (s *Store) StoreTokensIfAbsent(ctx context.Context, rows []TokenRecord) ([]
 			}
 		}
 	}
-	return inserted, nil
+	return inserted, err
 }
 
 // CreditBalances is AdjustBalance(+amount) for every row's owner in one unordered bulk.

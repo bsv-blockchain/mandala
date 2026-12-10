@@ -81,6 +81,14 @@ func (f *batchFixture) journal(t *testing.T, ctx context.Context) {
 	}
 }
 
+// rows is the journal's two rows as RecordOwners takes them.
+func (f *batchFixture) rows() []OwnerRecord {
+	return []OwnerRecord{
+		{Txid: f.xfer.Txid, OutputIndex: 0, Topic: f.ls.Topic(), TokenID: f.tokenID, Role: brc162.RoleValue, Amount: amount.FromUint64(30), IdentityKey: f.receiver},
+		{Txid: f.xfer.Txid, OutputIndex: 1, Topic: f.ls.Topic(), TokenID: f.tokenID, Role: brc162.RoleValue, Amount: amount.FromUint64(70), IdentityKey: f.holder},
+	}
+}
+
 // commit is the engine's notification order for the transfer: the spend, then each admitted output.
 func (f *batchFixture) commit(t *testing.T, ctx context.Context) {
 	t.Helper()
@@ -145,20 +153,75 @@ func TestTokenLookupUnjournalledTransferIsIndexedPerOutput(t *testing.T) {
 	f.requireIndexed(t, ctx)
 }
 
-// A journal batch that was already on disk (a resubmit) is not handed over: its rows may not be the
-// ones this identify wrote.
+// Only rows one RecordOwners inserted are handed over: a write that finds some of the transaction's rows on disk
+// drops the batch an earlier write handed over, and a write that finds all of them hands nothing over.
 func TestRecordOwnersHandsOverOnlyBatchesItInsertedWhole(t *testing.T) {
 	f, _, _ := newBatchFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	f.journal(t, ctx)
-	if f.st.fresh.take(f.ls.Topic(), f.xfer.Txid) == nil {
-		t.Fatal("a whole new batch must be handed over")
+	rows := f.rows()
+	if err := f.st.RecordOwners(ctx, rows[:1]); err != nil {
+		t.Fatal(err)
 	}
-	f.journal(t, ctx) // a new batch, not taken
-	f.journal(t, ctx) // every row exists now: the earlier batch is dropped too
-	if f.st.fresh.take(f.ls.Topic(), f.xfer.Txid) != nil {
+	if b := f.st.fresh.get(f.ls.Topic(), f.xfer.Txid); b == nil || len(b.rows) != 1 {
+		t.Fatalf("a whole new batch must be handed over: %+v", b)
+	}
+	if err := f.st.RecordOwners(ctx, rows); err != nil { // inserts output 1 only
+		t.Fatal(err)
+	}
+	if f.st.fresh.get(f.ls.Topic(), f.xfer.Txid) != nil {
+		t.Fatal("a partly new batch must drop the earlier one and hand nothing over")
+	}
+	if err := f.st.RecordOwners(ctx, rows); err != nil { // every row exists
+		t.Fatal(err)
+	}
+	if f.st.fresh.get(f.ls.Topic(), f.xfer.Txid) != nil {
 		t.Fatal("a batch of existing rows must not be handed over")
+	}
+	kyc := []OwnerRecord{{Txid: f.xfer.Txid, OutputIndex: 0, Topic: KYCTopic, TokenID: f.tokenID, Role: brc162.RoleValue,
+		Amount: amount.FromUint64(1), IdentityKey: f.receiver}}
+	if err := f.st.RecordOwners(ctx, kyc); err != nil {
+		t.Fatal(err)
+	}
+	if f.st.fresh.get(KYCTopic, f.xfer.Txid) != nil {
+		t.Fatal("no token lookup serves the KYC topic: its rows must not be handed over")
+	}
+}
+
+// A journal row that does not describe its output (here: another amount and owner) sends the whole transaction
+// down the per-output path, which proves the owner from the linkage instead of trusting the row.
+func TestTokenLookupBatchFallsBackOnADisagreeingJournalRow(t *testing.T) {
+	f, n, on := newBatchFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	rows := f.rows()
+	rows[1].Amount, rows[1].IdentityKey = amount.FromUint64(71), mandalatest.Issuer.Identity
+	if err := f.st.RecordOwners(ctx, rows); err != nil {
+		t.Fatal(err)
+	}
+	on.Store(true)
+	f.commit(t, ctx)
+	on.Store(false)
+	f.requireIndexed(t, ctx)
+	if got := n.Load(); got <= 5 {
+		t.Fatalf("commands = %d: the batch path ran on a disagreeing journal", got)
+	}
+}
+
+// StoreTokensIfAbsent reports per row whether it inserted it; a row already there is a lost race, not a fault.
+func TestStoreTokensIfAbsentReportsEachInsert(t *testing.T) {
+	f, _, _ := newBatchFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	row := func(vout uint32) TokenRecord {
+		return TokenRecord{Txid: f.xfer.Txid, OutputIndex: vout, TokenID: f.tokenID, Amount: amount.FromUint64(1), IdentityKey: f.holder}
+	}
+	if _, err := f.st.StoreTokenIfAbsent(ctx, row(1)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := f.st.StoreTokensIfAbsent(ctx, []TokenRecord{row(0), row(1), row(2)})
+	if err != nil || len(got) != 3 || !got[0] || got[1] || !got[2] {
+		t.Fatalf("inserted = %v (%v), want [true false true]", got, err)
 	}
 }
 
