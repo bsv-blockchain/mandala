@@ -215,7 +215,7 @@ func reconcileRowAgrees(ctx context.Context, s ReconcileStore, txid string, vout
 
 // SweepStore is the slice of the store the sweep lists and takes back.
 type SweepStore interface {
-	ListTokenRowsByTokenID(ctx context.Context, tokenID string, limit, skip int64) ([]TokenRecord, error)
+	ListTokenRowsByTokenID(ctx context.Context, tokenID string, limit int64, after *Outpoint) ([]TokenRecord, error)
 	ListAuthorities(ctx context.Context, topic, tokenID string) ([]AuthorityRecord, error)
 	RepairUndoStore
 }
@@ -261,11 +261,12 @@ var (
 // recoverable state into a locked coin. The check is per topic, not "applied anywhere": a two-token transaction
 // applied on tm_A whose tm_B commit faulted holds tm_B's coins uncommitted. Such rows are kept.
 //
-// Every row of a token is listed outside its section, so the listings run beside live submits. The takes run inside
-// d.Exclusive, at most BatchSize per section, and each row's coin is read again there first: a coin a submit made live
-// (or spent through an uncommitted transaction) after the listing keeps its row. A row that dies after the listing
-// waits for the next run. It returns the number of rows taken (before a fault, if any); every engine or store fault,
-// and a section that cannot start, propagates and the caller reruns.
+// Every row of a token is listed outside its section, so the listings run beside live submits (value rows by keyset,
+// so rows moving before the cursor shift nothing). The takes run inside d.Exclusive, at most BatchSize per section,
+// and each row's coin is read again there first: a coin a submit made live (or spent through an uncommitted
+// transaction) after the listing keeps its row. A row that dies after the listing waits for the next run. It returns
+// the number of rows this run removed (before a fault, if any); every engine or store fault, and a section that cannot
+// start, propagates and the caller reruns.
 func SweepOwnerIndex(ctx context.Context, d SweepDeps) (int, error) {
 	limit := d.BatchSize
 	if limit == 0 {
@@ -328,7 +329,8 @@ func SweepOwnerIndex(ctx context.Context, d SweepDeps) (int, error) {
 }
 
 // sweepTake takes back r unless its coin is unspent admitted on topic now, or marked spent there by an uncommitted
-// transaction. The caller holds the token's section.
+// transaction, and reports whether it removed a row (one a spend took after the listing is not counted). The caller
+// holds the token's section.
 func sweepTake(ctx context.Context, d SweepDeps, topic string, r sweepRow) (bool, error) {
 	_, _, live, err := d.Engine.FindAdmittedOutput(ctx, r.Txid, r.OutputIndex, topic)
 	if err != nil || live {
@@ -338,7 +340,7 @@ func sweepTake(ctx context.Context, d SweepDeps, topic string, r sweepRow) (bool
 	if err != nil || pending {
 		return false, err
 	}
-	return true, TakeBackRepair(ctx, d.Store, r.Txid, r.OutputIndex, r.role)
+	return takeBack(ctx, d.Store, r.Txid, r.OutputIndex, r.role)
 }
 
 // sweepRow is one unlisted row: its outpoint and the role TakeBackRepair takes it by.
@@ -389,12 +391,14 @@ func sweepUnspent(ctx context.Context, e EngineOutputReader, topic string, limit
 	}
 }
 
-// sweepValueRows pages every value row of the token and keeps the outpoints that are not live. Nothing is taken while
-// it pages, so the skip offsets stay valid.
+// sweepValueRows pages every value row of the token by keyset (the last row of a page is the next cursor) and keeps
+// the outpoints that are not live. The listing runs beside live submits (finding F8): a row taken or added before the
+// cursor shifts nothing, where a skip offset would step over a row.
 func sweepValueRows(ctx context.Context, s SweepStore, tokenID string, limit int, live map[string]bool) ([]sweepRow, error) {
 	var dead []sweepRow
-	for skip := int64(0); ; {
-		page, err := s.ListTokenRowsByTokenID(ctx, tokenID, int64(limit), skip)
+	var after *Outpoint
+	for {
+		page, err := s.ListTokenRowsByTokenID(ctx, tokenID, int64(limit), after)
 		if err != nil {
 			return nil, err
 		}
@@ -406,6 +410,7 @@ func sweepValueRows(ctx context.Context, s SweepStore, tokenID string, limit int
 		if len(page) < limit {
 			return dead, nil
 		}
-		skip += int64(len(page))
+		last := page[len(page)-1]
+		after = &Outpoint{Txid: last.Txid, OutputIndex: last.OutputIndex}
 	}
 }

@@ -664,6 +664,48 @@ func TestSweepOwnerIndexTakesInsideOneSectionPerBatchAndRechecks(t *testing.T) {
 	}
 }
 
+// movingStore takes row 1.0 (a spend through the lookup) right after the first page of the value-row listing.
+type movingStore struct {
+	*memStore
+	pages int
+}
+
+func (m *movingStore) ListTokenRowsByTokenID(ctx context.Context, tokenID string, limit int64, after *Outpoint) ([]TokenRecord, error) {
+	page, err := m.memStore.ListTokenRowsByTokenID(ctx, tokenID, limit, after)
+	if m.pages++; m.pages == 1 {
+		if _, err := m.TakeToken(ctx, reconcileHex("1"), 0); err != nil {
+			return nil, err
+		}
+	}
+	return page, err
+}
+
+// Finding F8: the listing runs beside live submits, so it pages by keyset (a row taken before the cursor must not
+// shift a dead row out of the listing), and the count is of rows actually removed (one already gone is not counted).
+func TestSweepOwnerIndexPagesByKeysetAndCountsOnlyRemovals(t *testing.T) {
+	ctx := context.Background()
+	tokA, topicA := reconcileHex("a")+"_0", TokenTopicOfTxid(reconcileHex("a"))
+	holder := mandalatest.Holder.Identity
+	st := &movingStore{memStore: newMemStore()}
+	for _, i := range []string{"1", "2", "3", "4"} {
+		st.putToken(TokenRecord{Txid: reconcileHex(i), OutputIndex: 0, TokenID: tokA, Amount: amt(1), IdentityKey: holder})
+	}
+	if err := st.AdjustBalance(ctx, holder, amt(4)); err != nil {
+		t.Fatal(err)
+	}
+	taken, err := SweepOwnerIndex(ctx, SweepDeps{Store: st, Engine: newKeysetEngine(topicA), Spends: sweepSpends{}, Applied: sweepSpends{},
+		TokenIDs: []string{tokA}, BatchSize: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if left, _ := st.ListTokenRowsByTokenID(ctx, tokA, 0, nil); len(left) != 0 {
+		t.Fatalf("rows left %v: a dead row was shifted out of the listing", left)
+	}
+	if taken != 3 {
+		t.Fatalf("taken = %d, want 3 (1.0 was gone before its take)", taken)
+	}
+}
+
 // Final review §C11: a row whose coin is marked spent on its own topic by a transaction with no applied record ON that
 // topic (and not evicted, which the spend checker already reads as live) is not a phantom: the spend is uncommitted
 // there and the transaction's resubmit still spends the coin through the row. The rule is per topic: a spender

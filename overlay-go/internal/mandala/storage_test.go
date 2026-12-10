@@ -1303,3 +1303,35 @@ func TestGetTokenRowRefusesOldDoubleAmount(t *testing.T) {
 		t.Fatalf("old int32 balance read as %v", b)
 	}
 }
+
+// ListTokenRowsByTokenID pages strictly after its keyset cursor, including past rows of the cursor's own transaction.
+func TestListTokenRowsByTokenIDPagesByKeyset(t *testing.T) {
+	st, _ := newTestStore(t)
+	ctx := context.Background()
+	tok := strings.Repeat("e", 64) + "_0"
+	for _, r := range []TokenRecord{
+		{Txid: strings.Repeat("1", 64), OutputIndex: 0}, {Txid: strings.Repeat("1", 64), OutputIndex: 2},
+		{Txid: strings.Repeat("2", 64), OutputIndex: 1}, {Txid: strings.Repeat("3", 64), OutputIndex: 0},
+	} {
+		r.TokenID, r.Amount, r.IdentityKey = tok, amount.FromUint64(1), "02"+strings.Repeat("ab", 32)
+		if _, err := st.StoreTokenIfAbsent(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []string
+	var after *Outpoint
+	for {
+		page, err := st.ListTokenRowsByTokenID(ctx, tok, 1, after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page) == 0 {
+			break
+		}
+		got = append(got, fmt.Sprintf("%s.%d", page[0].Txid[:1], page[0].OutputIndex))
+		after = &Outpoint{Txid: page[0].Txid, OutputIndex: page[0].OutputIndex}
+	}
+	if want := []string{"1.0", "1.2", "2.1", "3.0"}; !slices.Equal(got, want) {
+		t.Fatalf("pages %v, want %v", got, want)
+	}
+}
