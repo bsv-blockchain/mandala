@@ -71,6 +71,9 @@ func (m *KYCTopicManager) identify(ctx context.Context, beef *transaction.Beef, 
 			return none, err
 		}
 	}
+	if err := RequireDistinctInputs(tx); err != nil {
+		return none, err
+	}
 	env, err := DecodeEnvelope(OffChainValuesFrom(ctx))
 	if err != nil {
 		return none, err

@@ -250,6 +250,10 @@ func rRegistryValue(i uint32) *RejectError {
 	return newReject(CodeShape, "output %d: %s does not admit value outputs", i, kycRegistryLabel)
 }
 
+func rDuplicateInput(i uint32, outpoint string) *RejectError {
+	return newReject(CodeShape, "input %d: outpoint %s is spent twice", i, outpoint)
+}
+
 // rInputSpent is Go-only (V-4): the TS P2 spentGuard text.
 func rInputSpent(outpoint, spendTxid string) *RejectError {
 	e := newReject(CodeInputSpent, "input %s: already spent by %s", outpoint, spendTxid)

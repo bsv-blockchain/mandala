@@ -60,10 +60,11 @@ func TestRejectCatalogue(t *testing.T) {
 		{"notMember", rNotMember(k), CodeMembership, "identity " + k + " is not an admitted registry member"},
 		{"registryExists", rRegistryExists(), CodeShape, "tm_mandala_registry: registration chain already exists; register is genesis-only"},
 		{"registryValue", rRegistryValue(1), CodeShape, "output 1: tm_mandala_registry does not admit value outputs"},
+		{"duplicateInput", rDuplicateInput(1, op), CodeShape, "input 1: outpoint " + op + " is spent twice"},
 		{"inputSpent", rInputSpent(op, strings.Repeat("ef", 32)), CodeInputSpent, "input " + op + ": already spent by " + strings.Repeat("ef", 32)},
 	}
-	if len(cases) != 40 {
-		t.Fatalf("catalogue table has %d rows, want 40 (39 constructors, deltaRule twice)", len(cases))
+	if len(cases) != 41 {
+		t.Fatalf("catalogue table has %d rows, want 41 (40 constructors, deltaRule twice)", len(cases))
 	}
 	for _, c := range cases {
 		if c.err.Code != c.code || c.err.Reason != c.reason || c.err.Error() != c.reason || c.err.Topic != "" {
