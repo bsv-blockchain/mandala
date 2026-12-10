@@ -6,9 +6,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/rand"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -392,5 +395,126 @@ func TestRefoldTokenFallsBackToAReplayInsideTheSection(t *testing.T) {
 	}
 	if s, _ := st.GetAssetState(ctx, legacy); !sameJSON(s.FrozenOutpoints, []FrozenRef{{Outpoint: rowTx + ".1", Amount: amt(20), Owner: mandalatest.Holder.Identity}}) {
 		t.Fatalf("frozen = %+v; the live context must be read inside the section", s.FrozenOutpoints)
+	}
+}
+
+// Finding F1 (review repro): the section must compare the stamp of the rows the fold read, not a stamp read before the
+// fold. A pause row appended after that first read (so the unlocked fold reads it) and evicted before the section brings
+// the stamp back to its first value; the section then wrote a state that folds the evicted row. Submits and evictions
+// race the refold here for a bounded time; any stored state that is not the fold of the history fails.
+func TestRefoldTokenNeverWritesTheFoldOfAnEvictedRow(t *testing.T) {
+	db := testmongo.DB(t, "mandala3_test_refold_aba")
+	st, err := NewStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	tok := refoldTx(0xa1) + "_0"
+	xTx := refoldTx(0xa2)
+
+	// A long settled history H (all "unpause"), so the unlocked fold takes a while, as on a real token.
+	const base = 3000
+	for i := int64(1); i <= base; i++ {
+		txid := fmt.Sprintf("%064x", 0x1000000+i)
+		refoldAppend(t, ctx, st, refoldEntry(t, tok, txid, 0, i, AdminDetails{Kind: "unpause"}))
+	}
+	if err := RebuildState(ctx, st, tok, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// mu is the token topic's lock: a submit holds it shared, an eviction and the refold's section exclusively.
+	var mu sync.RWMutex
+	var bad atomic.Int64
+	var detail atomic.Value
+	section := func(ctx context.Context, fn func(context.Context) error) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if err := fn(ctx); err != nil {
+			return err
+		}
+		// Still exclusive: no submit or eviction is midway, so the stored state must be the fold of the history.
+		want, _, _, err := foldState(ctx, st, tok, "")
+		if err != nil {
+			return err
+		}
+		got, err := st.GetAssetState(ctx, tok)
+		if err != nil {
+			return err
+		}
+		if got.IsPaused != want.IsPaused || got.LastAdmitSeq != want.LastAdmitSeq {
+			bad.Add(1)
+			detail.Store(fmt.Sprintf("stored state paused=%v lastAdmitSeq=%d, the history folds to paused=%v lastAdmitSeq=%d",
+				got.IsPaused, got.LastAdmitSeq, want.IsPaused, want.LastAdmitSeq))
+		}
+		return nil
+	}
+
+	pause := AdminDetails{Kind: "pause"}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	var cycles atomic.Int64
+	var toggleErr atomic.Value
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for seq := int64(base + 1); ; seq++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			e := AdminHistoryEntry{TokenID: tok, Txid: xTx, OutputIndex: 0, Kind: "pause", Height: 800000, Offset: seq, AdmitSeq: seq, CreatedAt: time.Now().UTC()}
+			raw, err := EncodeAdminDetails(pause)
+			if err != nil {
+				toggleErr.Store(err)
+				return
+			}
+			e.DetailsHex = fmt.Sprintf("%x", raw)
+			// The submit arrives whenever it arrives (not tied to the refold's section ending).
+			time.Sleep(time.Duration(rand.Intn(40000)) * time.Microsecond)
+			// A submit of X (a pause) on the token: its shared slot, the history row, then the live fold.
+			mu.RLock()
+			_, err = st.AppendAdminHistory(ctx, e)
+			if err == nil {
+				var s AssetAdminState
+				if s, err = st.GetAssetState(ctx, tok); err == nil {
+					err = st.PutAssetState(ctx, foldEntry(s, pause, e, FoldContext{}))
+				}
+			}
+			mu.RUnlock()
+			if err != nil {
+				toggleErr.Store(err)
+				return
+			}
+			// Arcade finally rejects X: its eviction, holding the topic exclusively.
+			mu.Lock()
+			_, err = PurgeAndRefold(ctx, st, xTx)
+			mu.Unlock()
+			if err != nil {
+				toggleErr.Store(err)
+				return
+			}
+			cycles.Add(1)
+		}
+	}()
+
+	deadline := time.Now().Add(4 * time.Second)
+	refolds := 0
+	for bad.Load() == 0 && time.Now().Before(deadline) && toggleErr.Load() == nil {
+		if _, _, err := RefoldToken(ctx, st, tok, "", section); err != nil {
+			t.Fatal(err)
+		}
+		refolds++
+	}
+	close(stop)
+	wg.Wait()
+	if e := toggleErr.Load(); e != nil {
+		t.Fatalf("toggler: %v", e)
+	}
+	if bad.Load() != 0 {
+		t.Fatalf("after %d refolds beside %d submit+evict cycles: %s", refolds, cycles.Load(), detail.Load())
+	}
+	if refolds < 2 || cycles.Load() < 2 {
+		t.Fatalf("only %d refolds beside %d submit+evict cycles; the race was not exercised", refolds, cycles.Load())
 	}
 }
