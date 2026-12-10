@@ -54,8 +54,8 @@ silent 0 or a truncated value.
 
 | Route | Access | Notes |
 |---|---|---|
-| `POST /submit` | public | Holds a maintenance-gate slot; pairing rule and deploy hook; typed verdicts; an unhosted topic answers 400 `unknown-topic: <name>`. |
-| `POST /lookup` | public | Outputs only, each item with its `txid` (read from the AtomicBEEF header). `ls_color_<assetId>` takes the Mandala keys (`metadataTokenId`, `authoritiesTokenId`, `tokenId`, `txid` + `outputIndex`) and the `color-spendability` / `color-admission` queries (`version` 1, 1-1000 unique lowercase `<txid>.<vout>` outpoints). An invalid or unsupported query, or an unknown service (`unknown-topic`), answers 400 (final); any other lookup error, a store fault or an engine fault while hydrating the answer on any lookup service, answers 503 `ERR_UNAVAILABLE` (retryable). |
+| `POST /submit` | public | Rate limited per client; holds a maintenance-gate slot; pairing rule and deploy hook; typed verdicts; an unhosted topic answers 400 `unknown-topic: <name>`. |
+| `POST /lookup` | public | Rate limited per client. Outputs only, each item with its `txid` (read from the AtomicBEEF header). `ls_color_<assetId>` takes the Mandala keys (`metadataTokenId`, `authoritiesTokenId`, `tokenId`, `txid` + `outputIndex`) and the `color-spendability` / `color-admission` queries (`version` 1, 1-1000 unique lowercase `<txid>.<vout>` outpoints). An invalid or unsupported query, or an unknown service (`unknown-topic`), answers 400 (final); any other lookup error, a store fault or an engine fault while hydrating the answer on any lookup service, answers 503 `ERR_UNAVAILABLE` (retryable). |
 | `GET /admin/tokens?limit&skip` | public | The registry list with a `hosted` flag (`limit` 1–100, `skip` 0–100000). |
 | `GET /admin/authorities/:tokenId`, `/admin/asset-state/:tokenId`, `/admin/admin-history/:tokenId`, `/admin/admin-history-page/:tokenId?limit&offset`, `/admin/admin-summary/:tokenId` | public | 400 `invalid tokenId`; 404 `token not hosted`. |
 | `GET /admin/authorities/beef/:txid?vout=` | public | Served only from a `tm_color_<assetId>` copy. |
@@ -73,6 +73,9 @@ silent 0 or a truncated value.
 | `MANDALA_TOKEN_ALLOWLIST` | no | JSON array of deploy txids to host; unset follows every token, `[]` hosts none. |
 | `PORT` | no | Listen port, default `8080`. |
 | `ARCADE_*`, `CHAINTRACKS_*`, `ADMIN_API_TOKEN`, `ADMIN_CORS_ORIGINS` | no | See `.env.example`. |
+| `HTTP_BODY_LIMIT_BYTES`, `HTTP_MAX_CONNECTIONS`, `HTTP_REQUEST_TIMEOUT` | no | Body cap (4 MiB), connection cap (512) and the `/submit`/`/lookup` deadline (30s). Read/write/idle timeouts are fixed at 30s/30s/60s. See `.env.example`. |
+| `RATE_LIMIT_SUBMIT_PER_MINUTE`, `RATE_LIMIT_LOOKUP_PER_MINUTE` | no | Per-client limits (120, 1200; `0` disables); over them 429 `ERR_UNAVAILABLE`. |
+| `TRUSTED_PROXY_HEADER`, `TRUSTED_PROXIES` | no | Off by default: the client is the TCP peer. Behind a proxy set both, or every client shares the proxy's rate-limit budget. |
 
 ## Toolchain
 

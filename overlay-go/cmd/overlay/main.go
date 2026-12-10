@@ -46,6 +46,16 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	limits, err := httpapi.LimitsFromEnv(os.Getenv)
+	if err != nil {
+		return err
+	}
+	clientKey := "the TCP peer address (behind a proxy, set TRUSTED_PROXY_HEADER and TRUSTED_PROXIES or every client shares one budget)"
+	if limits.ProxyHeader != "" {
+		clientKey = fmt.Sprintf("%s from %v", limits.ProxyHeader, limits.TrustedProxies)
+	}
+	log.Printf("mandala overlay-go: http body limit %d bytes, %d connections, request timeout %s, rate limits submit %d/min lookup %d/min per client keyed on %s",
+		limits.BodyLimit, limits.MaxConnections, limits.RequestTimeout, limits.SubmitPerMinute, limits.LookupPerMinute, clientKey)
 
 	// A13: an unset ADMIN_API_TOKEN is a supported dev default (the identity-bearing admin routes stay open), but it
 	// must be loud: one startup warning, not a per-request log.
@@ -91,7 +101,7 @@ func run() error {
 		cfg.NodeName, cfg.Network, arcadeState, app.Mongo.Name(), priv.PubKey().ToDERHex(), len(app.Tokens.Registered()), port,
 	)
 
-	fiberApp := httpapi.New(app)
+	fiberApp := httpapi.New(app, httpapi.WithLimits(limits))
 
 	serverErr := make(chan error, 1)
 	go func() {

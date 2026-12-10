@@ -212,10 +212,11 @@ func TestRunBootsBeforeItListensAndClosesAfterShutdown(t *testing.T) {
 	for _, s := range []string{
 		"loadConfig(os.Getenv)",
 		`parsePort(os.Getenv("PORT"))`,
+		"httpapi.LimitsFromEnv(os.Getenv)",
 		"wiring.Build(",
 		"app.Start(",
 		"len(app.Tokens.Registered())",
-		"httpapi.New(app)",
+		"httpapi.New(app, httpapi.WithLimits(limits))",
 		`fiberApp.Listen(":" + port)`,
 		"fiberApp.ShutdownWithContext(",
 		"stop(shutdownCtx)",

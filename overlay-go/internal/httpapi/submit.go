@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"slices"
+	"time"
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -54,6 +55,21 @@ type submitDeps struct {
 	signer    mandala.AdmissionSigner
 	recorder  AdmissionRecorder
 	proof     AppliedAdmissionProof
+	// phaseTimeout is the fresh budget of the engine call and of the steps after it (Limits.RequestTimeout).
+	phaseTimeout time.Duration
+}
+
+// phaseContext is a context detached from the request's deadline (values kept: the off-chain values) with a fresh
+// budget of its own. Once Engine.Submit starts it may mark inputs spent, broadcast and commit; cutting that sequence
+// on the request's wall clock would leave it half done, and a broadcast-failure compensation run on an expired
+// context would fail every write and leave the inputs marked spent. A hung dependency is still bounded: by this
+// budget, and by the Arcade and Chaintracks client timeouts.
+func phaseContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	detached := context.WithoutCancel(ctx)
+	if timeout <= 0 {
+		return detached, func() {}
+	}
+	return context.WithTimeout(detached, timeout)
 }
 
 func registerSubmitRoutes(f *fiber.App, d submitDeps) {
@@ -118,8 +134,13 @@ func submitHandler(d submitDeps) fiber.Handler {
 			}
 		}
 
-		// 8. The engine.
-		steak, err := d.submitter.Submit(ctx, overlay.TaggedBEEF{Beef: beef, Topics: topics, OffChainValues: offChain}, engine.SubmitModeCurrent, nil)
+		// 8. The engine, on its own budget (phaseContext); steps 9 and 10 get a fresh one after it, so a slow engine
+		// call never leaves the compensation or the final record write an expired context.
+		ectx, cancelEngine := phaseContext(ctx, d.phaseTimeout)
+		steak, err := d.submitter.Submit(ectx, overlay.TaggedBEEF{Beef: beef, Topics: topics, OffChainValues: offChain}, engine.SubmitModeCurrent, nil)
+		cancelEngine()
+		ctx, cancelAfter := phaseContext(ctx, d.phaseTimeout)
+		defer cancelAfter()
 
 		// 9. A refusal or a fault.
 		if err != nil {

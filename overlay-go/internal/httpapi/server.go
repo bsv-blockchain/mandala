@@ -4,18 +4,20 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"log"
+	"runtime/debug"
+	"time"
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
 	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v2/middleware/limiter"
+	"github.com/gofiber/fiber/v2/middleware/recover"
 
 	"github.com/sirdeggen/mandala/overlay-go/internal/mandala"
 	"github.com/sirdeggen/mandala/overlay-go/internal/wiring"
 )
-
-// bodyLimit mirrors the TS overlay's express.raw({limit: '1gb'}).
-const bodyLimit = 1 << 30
 
 // Lookuper is the slice of *engine.Engine POST /lookup needs.
 type Lookuper interface {
@@ -25,8 +27,9 @@ type Lookuper interface {
 var _ Lookuper = (*engine.Engine)(nil)
 
 // New builds the production Fiber app from a wired App. The compensation seam is always applied (its snapshot is what
-// the admission record keeps); /arc-ingest is mounted only with Arcade and a callback token.
-func New(app *wiring.App) *fiber.App {
+// the admission record keeps); /arc-ingest is mounted only with Arcade and a callback token. extra options (WithLimits)
+// are applied last.
+func New(app *wiring.App, extra ...ServerOption) *fiber.App {
 	opts := []ServerOption{
 		WithOutputBeefWhere(app.OutputBeefWhere),
 		WithAdminAPIToken(app.AdminAPIToken),
@@ -55,6 +58,7 @@ func New(app *wiring.App) *fiber.App {
 		}
 		opts = append(opts, WithArcade(app.Engine, app.ArcadeCallbackToken, evict))
 	}
+	opts = append(opts, extra...)
 	return newServer(app.Engine, app.Engine, app.Store, func(ctx context.Context) error {
 		return app.Mongo.Client().Ping(ctx, nil)
 	}, opts...)
@@ -80,6 +84,7 @@ type serverOptions struct {
 	activityLinkage     ActivityLinkage // WithActivity (Task 24)
 	activityFindRawTxs  FindRawTxsFunc  // WithActivity (Task 24)
 	tokenHosting        TokenHosting    // WithTokenHosting (Task 24)
+	limits              *Limits         // WithLimits; nil = DefaultLimits()
 }
 
 // ServerOption customizes newServer without changing its required parameters.
@@ -151,8 +156,38 @@ func newServer(submitter Submitter, lookuper Lookuper, store AdminStore, ping Pi
 		opt(&o)
 	}
 
-	f := fiber.New(fiber.Config{BodyLimit: bodyLimit})
+	lim := DefaultLimits()
+	if o.limits != nil {
+		lim = *o.limits
+	}
+	f := fiber.New(fiber.Config{
+		BodyLimit:    lim.BodyLimit,
+		Concurrency:  lim.MaxConnections,
+		ReadTimeout:  readTimeout,
+		WriteTimeout: writeTimeout,
+		IdleTimeout:  idleTimeout,
+		// The client address (rate-limit key) comes from ProxyHeader only on a connection from TrustedProxies; with
+		// no header configured, c.IP() is the TCP peer.
+		ProxyHeader:             lim.ProxyHeader,
+		EnableTrustedProxyCheck: lim.ProxyHeader != "",
+		TrustedProxies:          lim.TrustedProxies,
+		EnableIPValidation:      true,
+		ErrorHandler:            errorHandler,
+	})
+	// First, so a panic anywhere below (hostile BEEF reaching an interpreter or decoder bug) answers 500 instead of
+	// killing the process; deferred releases (the gate slot) still run while it unwinds.
+	f.Use(recover.New(recover.Config{EnableStackTrace: true, StackTraceHandler: logPanic}))
 	f.Use(corsMiddleware(o.adminCORSOrigins))
+	// Per-client rate limits, then the request deadline, both before the gate: a submit queued behind an exclusive
+	// section is shed at its deadline instead of waiting without bound (P6).
+	if lim.SubmitPerMinute > 0 {
+		f.Use("/submit", rateLimit(lim.SubmitPerMinute))
+	}
+	if lim.LookupPerMinute > 0 {
+		f.Use("/lookup", rateLimit(lim.LookupPerMinute))
+	}
+	f.Use("/submit", requestDeadline(lim.RequestTimeout))
+	f.Use("/lookup", requestDeadline(lim.RequestTimeout))
 	if o.submitGate != nil {
 		f.Use("/submit", submitGateMiddleware(o.submitGate))
 	}
@@ -171,6 +206,8 @@ func newServer(submitter Submitter, lookuper Lookuper, store AdminStore, ping Pi
 		signer:    o.admissionSigner,
 		recorder:  o.admissionRecorder,
 		proof:     o.appliedProof,
+
+		phaseTimeout: lim.RequestTimeout,
 	})
 	registerLookupRoutes(f, lookuper)
 	registerAdminRoutes(f, store, o.outputBeefWhere, o.adminAPIToken)
@@ -228,4 +265,45 @@ func notFoundMiddleware(c *fiber.Ctx) error {
 		"code":        "ERR_ROUTE_NOT_FOUND",
 		"description": "Route not found.",
 	})
+}
+
+// requestDeadline bounds a request's work (P6): handlers read c.UserContext().
+func requestDeadline(d time.Duration) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		ctx, cancel := context.WithTimeout(c.UserContext(), d)
+		defer cancel()
+		c.SetUserContext(ctx)
+		return c.Next()
+	}
+}
+
+// rateLimit allows perMinute requests per client (c.IP()) in a sliding one-minute window. Over it the answer is a
+// typed, retryable 429 with Retry-After: the request was refused before anything ran, so it is not a verdict.
+func rateLimit(perMinute int) fiber.Handler {
+	return limiter.New(limiter.Config{
+		Max:               perMinute,
+		Expiration:        time.Minute,
+		LimiterMiddleware: limiter.SlidingWindow{},
+		LimitReached: func(c *fiber.Ctx) error {
+			return verdictResponse(c, Verdict{Code: CodeUnavailable, HTTP: fiber.StatusTooManyRequests, Retryable: true},
+				"rate limit exceeded; retry later", "")
+		},
+	})
+}
+
+// logPanic logs a recovered panic with its stack; the client sees only errorHandler's generic 500.
+func logPanic(c *fiber.Ctx, e any) {
+	log.Printf("httpapi: panic serving %s %s: %v\n%s", c.Method(), c.Path(), e, debug.Stack())
+}
+
+// errorHandler answers errors a handler returned instead of writing a response. Fiber's own errors (413 body too
+// large, 408, ...) keep their status and fixed message; anything else, a recovered panic included, is logged and
+// answers a generic 500 that never carries its text (S19).
+func errorHandler(c *fiber.Ctx, err error) error {
+	var fe *fiber.Error
+	if errors.As(err, &fe) {
+		return c.Status(fe.Code).SendString(fe.Message)
+	}
+	log.Printf("httpapi: %s %s: %v", c.Method(), c.Path(), err)
+	return verdictResponse(c, Verdict{Code: CodeUnavailable, HTTP: fiber.StatusInternalServerError, Retryable: true}, "internal error", "")
 }
