@@ -28,6 +28,9 @@ const shutdownTimeout = 10 * time.Second
 // defaultPort keeps the historical :8080 when PORT is unset (V-8).
 const defaultPort = "8080"
 
+// minArcadeCallbackTokenBytes is the shortest ARCADE_CALLBACK_TOKEN accepted with Arcade on (the TS overlay's floor).
+const minArcadeCallbackTokenBytes = 32
+
 func main() {
 	if err := run(); err != nil {
 		log.Fatal(err)
@@ -142,6 +145,7 @@ func requireEnv(getenv envLookup, name string) (string, error) {
 // HOSTING_URL, MONGO_URL, NETWORK (first missing wins), the NETWORK value, MANDALA_ISSUER_KEYS (required; TS
 // parseIssuerKeys errors byte for byte), MANDALA_TOKEN_ALLOWLIST (optional; unset or blank follows every token,
 // [] hosts none), then the optional Arcade, Chaintracks and admin variables (wiring.Build applies their defaults).
+// NETWORK=main requires ARCADE_URL, and a set ARCADE_CALLBACK_TOKEN must be at least 32 bytes when Arcade is on (S5).
 func loadConfig(getenv envLookup) (wiring.Config, error) {
 	var cfg wiring.Config
 
@@ -182,6 +186,15 @@ func loadConfig(getenv envLookup) (wiring.Config, error) {
 	cfg.ArcadeCallbackToken = getenv("ARCADE_CALLBACK_TOKEN")
 	cfg.ChaintracksURL = getenv("CHAINTRACKS_URL")
 	cfg.ChaintracksPrefix = getenv("CHAINTRACKS_API_PREFIX")
+	// S5: without Arcade the tracker is scripts-only (every merkle root accepted) and nothing is broadcast, so main
+	// refuses it. A set callback token gates eviction on /arc-ingest and must not be guessable; unset keeps the
+	// unmounted route and the boot log line.
+	if cfg.Network == "main" && cfg.ArcadeURL == "" {
+		return wiring.Config{}, fmt.Errorf("NETWORK=main requires ARCADE_URL: without Arcade every merkle root is accepted and nothing is broadcast")
+	}
+	if cfg.ArcadeURL != "" && cfg.ArcadeCallbackToken != "" && len(cfg.ArcadeCallbackToken) < minArcadeCallbackTokenBytes {
+		return wiring.Config{}, fmt.Errorf("ARCADE_CALLBACK_TOKEN must be at least %d bytes, got %d", minArcadeCallbackTokenBytes, len(cfg.ArcadeCallbackToken))
+	}
 
 	// A13: ADMIN_API_TOKEN gates the identity-bearing admin routes; ADMIN_CORS_ORIGINS narrows their CORS
 	// (resolution lives in httpapi.ParseAdminCORSOrigins).

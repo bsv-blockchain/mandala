@@ -230,3 +230,39 @@ func TestRunBootsBeforeItListensAndClosesAfterShutdown(t *testing.T) {
 		prev = i
 	}
 }
+
+// S5: on main the overlay refuses to boot without Arcade (the scripts-only tracker accepts every merkle root and
+// nothing is broadcast); with Arcade, a callback token is either unset (today: /arc-ingest unmounted, one log line)
+// or at least 32 bytes.
+func TestLoadConfigArcadeRules(t *testing.T) {
+	token32 := strings.Repeat("t", 32)
+	for _, c := range []struct {
+		name, network, arcade, token, wantErr string
+	}{
+		{"main without Arcade", "main", "", "", "NETWORK=main requires ARCADE_URL: without Arcade every merkle root is accepted and nothing is broadcast"},
+		{"main without Arcade, token set", "main", "", token32, "NETWORK=main requires ARCADE_URL: without Arcade every merkle root is accepted and nothing is broadcast"},
+		{"main with Arcade and a 32-byte token", "main", "https://arcade.example", token32, ""},
+		{"main with Arcade, token unset", "main", "https://arcade.example", "", ""},
+		{"test without Arcade", "test", "", "", ""},
+		{"short token with Arcade", "test", "https://arcade.example", strings.Repeat("t", 31), "ARCADE_CALLBACK_TOKEN must be at least 32 bytes, got 31"},
+		{"short token on main", "main", "https://arcade.example", "short", "ARCADE_CALLBACK_TOKEN must be at least 32 bytes, got 5"},
+		{"short token without Arcade is unused", "test", "", "short", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			vars := requiredEnv()
+			vars["NETWORK"] = c.network
+			vars["ARCADE_URL"] = c.arcade
+			vars["ARCADE_CALLBACK_TOKEN"] = c.token
+			_, err := loadConfig(envMap(vars))
+			if c.wantErr == "" {
+				if err != nil {
+					t.Fatalf("err = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || err.Error() != c.wantErr {
+				t.Fatalf("err = %v, want %q", err, c.wantErr)
+			}
+		})
+	}
+}

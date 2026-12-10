@@ -259,16 +259,17 @@ NODE_NAME=mandala
 SERVER_PRIVATE_KEY=<openssl rand -hex 32>
 HOSTING_URL=http://localhost:8081
 MONGO_URL=mongodb://mongodb:27017/mandala
-NETWORK=test                # or main
-# Optional — makes the overlay a full network participant (broadcast + SPV):
+NETWORK=test                # or main (main requires ARCADE_URL)
+# Optional on test, required on main — makes the overlay a full network participant (broadcast + SPV):
 # ARCADE_URL=<arcade host>
 # ARCADE_API_KEY=<key>
-# ARCADE_CALLBACK_TOKEN=<required with ARCADE_URL; /arc-ingest is not mounted without it>
+# ARCADE_CALLBACK_TOKEN=<at least 32 bytes; /arc-ingest is not mounted without it>
 # CHAINTRACKS_URL=<defaults to $ARCADE_URL/chaintracks>
 ```
 
 Without `ARCADE_URL` the overlay validates scripts only and the wallet is the
-sole broadcaster (local development mode).
+sole broadcaster (local development mode). `NETWORK=main` refuses to boot
+without it.
 
 ### App (`app/.env`)
 
