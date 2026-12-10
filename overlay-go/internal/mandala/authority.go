@@ -227,6 +227,38 @@ func authActionOf(actions []CommittedAction, tokenID string) *CommittedAction {
 	return nil
 }
 
+// 6b. one holder, one authority (S18): the authority stays with the identity that holds it, so by
+// induction from the deploy with its deployer, and another trusted issuer can never act on the
+// token; every authority input and output of the token is owned by the first authority input's
+// owner, and a transaction creates at most one authority output per token, so each token has
+// exactly one live authority. A deploy is its token's only authority output. No admin-rights
+// transfer exists to keep: lib's runAuthorityTx and runDeployTx lock every authority to the
+// submitting identity.
+func authRequireOneHolder(l *brc162.TokenLedger, owners []VerifiedOwner, inputOwners map[uint32]string) error {
+	if len(l.AuthorityOut) > 1 {
+		return rTwoAuthorities(l.TokenID)
+	}
+	if len(l.AuthorityIn) == 0 {
+		return nil
+	}
+	holder := strings.ToLower(inputOwners[l.AuthorityIn[0]]) // resolved in step 3
+	for _, i := range l.AuthorityIn[1:] {
+		if owner := inputOwners[i]; strings.ToLower(owner) != holder {
+			return rAuthorityHolder("input", i, l.TokenID, holder, owner)
+		}
+	}
+	for _, i := range l.AuthorityOut {
+		owner, err := authOwnerAt(owners, i)
+		if err != nil {
+			return err
+		}
+		if strings.ToLower(owner.IdentityKey) != holder {
+			return rAuthorityHolder("output", i, l.TokenID, holder, owner.IdentityKey)
+		}
+	}
+	return nil
+}
+
 // 8. a token with no authority input conserves exactly; otherwise its action's rule holds
 // (issue > 0, redeem < 0, reissue checked in 10, anything else = 0).
 func authRequireDeltaRule(l *brc162.TokenLedger, action *CommittedAction) error {
@@ -345,8 +377,8 @@ func authLowered(keys map[string]bool) map[string]bool {
 }
 
 // CheckAuthority is layer C for one transaction, steps 1-11 of F/ts-layers §3 in order: deploys,
-// trusted outputs, the Mandala deploy shape (1Color, contract §4 steps 2-3), trusted authority inputs, authority inputs, continuity, commitments, registry
-// value outputs, delta rule, storage range, reissues, freezes of reissued outpoints, result.
+// trusted outputs, the Mandala deploy shape (1Color, contract §4 steps 2-3), trusted authority inputs, authority inputs, continuity, commitments, one holder and
+// one authority, registry value outputs, delta rule, storage range, reissues, freezes of reissued outpoints, result.
 func CheckAuthority(ctx context.Context, txid string, l *brc162.Ledger, outputs []brc162.Output, owners []VerifiedOwner,
 	inputOwners map[uint32]string, env *Envelope, d AuthorityDeps) (*AuthorityResult, error) {
 	ledgers := l.Tokens()
@@ -377,6 +409,11 @@ func CheckAuthority(ctx context.Context, txid string, l *brc162.Ledger, outputs 
 	actions, err := authCommittedActions(ledgers, outputs, env, d.Registry)
 	if err != nil {
 		return nil, err
+	}
+	for _, t := range ledgers {
+		if err := authRequireOneHolder(t, owners, inputOwners); err != nil {
+			return nil, err
+		}
 	}
 	if d.Registry { // 7. the KYC registry admits no value outputs
 		for _, o := range outputs {

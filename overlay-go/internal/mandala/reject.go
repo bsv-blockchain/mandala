@@ -167,6 +167,16 @@ func rContinuity(tokenID string) *RejectError {
 	return newReject(CodeAuthority, "token %s: spends an authority but creates none", tokenID)
 }
 
+// rAuthorityHolder (S18) prints the authority output or input ("output"/"input") whose owner is
+// not the token's authority holder.
+func rAuthorityHolder(side string, i uint32, tokenID, holder, owner string) *RejectError {
+	return newReject(CodeAuthority, "%s %d: authority of token %s must stay with its holder %s, not %s", side, i, tokenID, holder, owner)
+}
+
+func rTwoAuthorities(tokenID string) *RejectError {
+	return newReject(CodeAuthority, "token %s: more than one authority output", tokenID)
+}
+
 func rTwoCommitments(tokenID string) *RejectError {
 	return newReject(CodeAuthority, "token %s: more than one authority output carries an action commitment", tokenID)
 }

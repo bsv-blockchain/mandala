@@ -39,6 +39,8 @@ func TestRejectCatalogue(t *testing.T) {
 		{"deployNotAtZero", rDeployNotAtZero(1), CodeShape, "output 1: a deploy must be output 0"},
 		{"authorityWithoutInput", rAuthorityWithoutInput(0, id), CodeAuthority, "output 0: authority output without an admitted authority input of token " + id},
 		{"continuity", rContinuity(id), CodeAuthority, "token " + id + ": spends an authority but creates none"},
+		{"authorityHolder", rAuthorityHolder("output", 0, id, k, k2), CodeAuthority, "output 0: authority of token " + id + " must stay with its holder " + k + ", not " + k2},
+		{"twoAuthorities", rTwoAuthorities(id), CodeAuthority, "token " + id + ": more than one authority output"},
 		{"twoCommitments", rTwoCommitments(id), CodeAuthority, "token " + id + ": more than one authority output carries an action commitment"},
 		{"commitmentMismatch", rCommitmentMismatch(0), CodeAuthority, "output 0: admin details do not match the payload commitment"},
 		{"missingDetails", rMissingDetails(0), CodeShape, "output 0: committed authority output has no admin details"},
@@ -63,8 +65,8 @@ func TestRejectCatalogue(t *testing.T) {
 		{"duplicateInput", rDuplicateInput(1, op), CodeShape, "input 1: outpoint " + op + " is spent twice"},
 		{"inputSpent", rInputSpent(op, strings.Repeat("ef", 32)), CodeInputSpent, "input " + op + ": already spent by " + strings.Repeat("ef", 32)},
 	}
-	if len(cases) != 41 {
-		t.Fatalf("catalogue table has %d rows, want 41 (40 constructors, deltaRule twice)", len(cases))
+	if len(cases) != 43 {
+		t.Fatalf("catalogue table has %d rows, want 43 (42 constructors, deltaRule twice)", len(cases))
 	}
 	for _, c := range cases {
 		if c.err.Code != c.code || c.err.Reason != c.reason || c.err.Error() != c.reason || c.err.Topic != "" {

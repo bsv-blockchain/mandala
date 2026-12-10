@@ -224,6 +224,35 @@ func TestCheckAuthorityStep6Commitments(t *testing.T) {
 	}
 }
 
+// S18: a token's authority stays with the identity that holds it (by induction, its deployer): an
+// authority output owned by another key is refused even when that key is a trusted issuer, and a
+// transaction creates at most one authority output per token, so there is one live authority.
+func TestCheckAuthorityAuthorityStaysWithOneHolder(t *testing.T) {
+	issuer, other := mt.Issuer.Identity, mt.Receiver.Identity
+	both := map[string]bool{issuer: true, other: true}
+	authIn := []brc162.Input{acIn(0, acTokA, 0)}
+	byOther := []VerifiedOwner{{Index: 0, TokenID: acTokA, Role: brc162.RoleAuthority, IdentityKey: other, Prover: issuer}}
+	_, err := acCase{outs: []brc162.Output{acAuthority(0, acTokA, nil)}, ins: authIn, owners: byOther, trusted: both}.run(t)
+	requireReject(t, err, CodeAuthority, "output 0: authority of token "+acTokA+" must stay with its holder "+issuer+", not "+other)
+
+	_, err = acCase{outs: []brc162.Output{acAuthority(0, acTokA, nil)}, ins: append(authIn, acIn(1, acTokA, 0)),
+		inputOwners: map[uint32]string{0: issuer, 1: other}, trusted: both}.run(t)
+	requireReject(t, err, CodeAuthority, "input 1: authority of token "+acTokA+" must stay with its holder "+issuer+", not "+other)
+
+	_, err = acCase{outs: []brc162.Output{acAuthority(0, acTokA, nil), acAuthority(1, acTokA, nil)}, ins: authIn}.run(t)
+	requireReject(t, err, CodeAuthority, "token "+acTokA+": more than one authority output")
+
+	// the holder's own key in another spelling, proved by another trusted issuer, and two inputs it holds (a merge)
+	upper := []VerifiedOwner{{Index: 0, TokenID: acTokA, Role: brc162.RoleAuthority, IdentityKey: strings.ToUpper(issuer), Prover: other}}
+	merge := acCase{outs: []brc162.Output{acAuthority(0, acTokA, nil)}, ins: append(authIn, acIn(1, acTokA, 0)), owners: upper, trusted: both}
+	if _, err := merge.run(t); err != nil {
+		t.Fatalf("the holder re-creating its authority: %v", err)
+	}
+	// a registry authority is held the same way
+	_, err = acCase{outs: []brc162.Output{acAuthority(0, acTokA, nil)}, ins: authIn, owners: byOther, trusted: both, registry: true}.run(t)
+	requireReject(t, err, CodeAuthority, "output 0: authority of token "+acTokA+" must stay with its holder "+issuer+", not "+other)
+}
+
 func TestCheckAuthorityStep7Registry(t *testing.T) {
 	admit := acDetails(t, brc162.CborMap{"kind": "admitIdentity", "identityKey": dtKey(t, mt.Holder)})
 	authIn := []brc162.Input{acIn(0, acTokA, 0)}

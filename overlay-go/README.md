@@ -38,7 +38,9 @@ the bare overlay key. `tm_mandala_kyc` entries are unsigned. A replayed submit r
 Mandala policy (unchanged issuer policy, read through the final codec). Token outputs carry 1 satoshi; a holder
 transfer's token inputs equal its outputs; token ids are 32-byte (`<txid>_0`) only, and a 36-byte OneColor id is
 refused (`ERR_SHAPE`); deploys need a trusted issuer and a valid deploySig, plus membership, sanctions,
-freeze/pause/access and the admin chain as before. A deploy's `req` must be exactly the one-member map
+freeze/pause/access and the admin chain as before. A token's authority stays with the identity that holds it, so with
+its deployer: every authority input and output of a token is owned by one identity (another trusted issuer key cannot
+take it over), and a transaction creates at most one authority output per token, so there is one live authority. A deploy's `req` must be exactly the one-member map
 {Mandala issuer-v1 profile with `identityKey` K} (design §9 B7: no attested companion), where K is this overlay's
 identity key; another key, an extra member (the attested profile included), or any `ext` is a final `ERR_SHAPE`
 refusal, persisted and replayed by payload hash. A refusal that reads live state (conservation and the delta
