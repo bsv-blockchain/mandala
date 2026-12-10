@@ -5,7 +5,7 @@ import {
 import { verifyAdmission } from './admission.js'
 import { type Attestation, attestationFromSteak, verifyAttestation } from './attestation.js'
 import { isColorTopic } from './naming.js'
-import { journalPut, journalRemove } from './txJournal.js'
+import { journalGet, journalPut, journalRemove } from './txJournal.js'
 
 /**
  * The verified primary STEAK entry of a submit (contract gap G8: C§8.1 types
@@ -516,6 +516,50 @@ export function isAlreadyBroadcast (e: unknown): boolean {
   return /already|known|duplicate|mempool|txn-already/i.test(String(e))
 }
 
+/**
+ * The overlay admitted `txid` but its 'accepted' journal entry could not be
+ * stored and the wallet did not post it, so no reconcile pass will retry the
+ * broadcast. The transaction IS committed (`committed: true`, so
+ * `mayHaveCommitted` holds): never re-run the operation. Broadcast it with
+ * `broadcastAcceptedTx(wallet, txid)` once storage has room, or rely on the
+ * overlay's own broadcast where it has one.
+ */
+export class AcceptedNotDurableError extends Error {
+  readonly committed = true
+  readonly txid: string
+  constructor (txid: string, cause?: unknown) {
+    super(
+      `@bsv/mandala: the overlay admitted ${txid} but its journal entry could not be stored and the wallet did not broadcast it` +
+      `${cause != null ? ` (${String((cause as Error)?.message ?? cause)})` : ''}; ` +
+      'the transaction is committed: do NOT re-run the operation; broadcast it with broadcastAcceptedTx once storage has room'
+    )
+    this.name = 'AcceptedNotDurableError'
+    this.txid = txid
+  }
+}
+
+/** Whether the journal entry for `txid` reads back at `stage` (a read failure counts as no). */
+async function journalLanded (txid: string, stage: string): Promise<boolean> {
+  try {
+    return (await journalGet(txid))?.stage === stage
+  } catch {
+    return false
+  }
+}
+
+/** The foreground broadcast of an admitted tx that has no journal entry; throws AcceptedNotDurableError unless it is posted. */
+async function broadcastUnjournaled (wallet: WalletInterface, txid: string): Promise<void> {
+  console.warn(`[mandala] the 'accepted' journal entry for ${txid} was not stored; broadcasting before resolving`)
+  let posted: boolean
+  try {
+    posted = await broadcastAcceptedTx(wallet, txid)
+  } catch (e) {
+    if (isAlreadyBroadcast(e)) return
+    throw new AcceptedNotDurableError(txid, e)
+  }
+  if (!posted) throw new AcceptedNotDurableError(txid)
+}
+
 export interface SubmitAndBroadcastOptions {
   /**
    * Default true: a retryable refusal keeps the noSend action and journals
@@ -677,6 +721,18 @@ export async function submitAndBroadcast (
     ...linkageReceipt,
     ...admissionReceipt(admitted)
   })
+  // S14: journalPut swallows a store failure (a full localStorage quota), so
+  // read the entry back, as sendHandover does. Without it nothing could retry
+  // a failed background broadcast, and the reconcile sweep could later abort
+  // the unrecorded noSend action the overlay already counts. Failing or
+  // aborting here is wrong too: the overlay has folded the tx in (and, with
+  // Arcade configured, broadcasts it itself). So broadcast in the foreground:
+  // a proven post leaves nothing to recover; anything else is reported as
+  // committed (never re-run the operation) with the txid to broadcast.
+  if (!await journalLanded(signed.txid, 'accepted')) {
+    await broadcastUnjournaled(wallet, signed.txid)
+    return admitted
+  }
   void broadcastAcceptedTx(wallet, signed.txid)
     .then(async posted => {
       // ONLY a proven post clears the entry. A wallet that resolved without

@@ -27,7 +27,7 @@ import {
 import { notifyPut, notifyList, notifyClear } from './notifyJournal.js'
 import { blindingPut, blindingGet, blindingList, blindingClear } from './blindingJournal.js'
 import { configureMandala } from './constants.js'
-import { submitAndBroadcast } from './overlay.js'
+import { mayHaveCommitted, submitAndBroadcast } from './overlay.js'
 
 const ASSET = `${'c7'.repeat(32)}_0`
 const OP_B1 = `${'b1'.repeat(32)}.0`
@@ -267,6 +267,51 @@ describe('the commit point is an awaited write (deferred adapter)', () => {
     await submitAndBroadcast(wallet as any, signed, undefined, 'ref-1', facilitator as any, ['tm_mandala'])
     await vi.waitFor(() => expect(wallet.createAction).toHaveBeenCalled())
     expect(seenAtBroadcast).toEqual([`mandala.txJournal.${TXID}`])
+  })
+
+  // S14: a write that fails (quota) is swallowed by journalPut, so the entry
+  // is read back. Without it nothing could retry a failed background
+  // broadcast, so the broadcast runs in the foreground instead.
+  const quotaStorage = (): MandalaStorage => ({
+    ...memoryStorage(),
+    setItem: async () => { throw new DOMException('quota exceeded', 'QuotaExceededError') }
+  })
+
+  it("an 'accepted' write that does not land: the broadcast runs before resolving, and a posted tx resolves", async () => {
+    configureStorage(quotaStorage())
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const wallet = {
+      createAction: vi.fn().mockResolvedValue({ sendWithResults: [{ txid: TXID, status: 'unproven' }] }),
+      abortAction: vi.fn()
+    }
+    await expect(submitAndBroadcast(wallet as any, signed, undefined, 'ref-1', admitting() as any, ['tm_mandala']))
+      .resolves.toMatchObject({ outputsToAdmit: [0] })
+    expect(wallet.createAction).toHaveBeenCalledTimes(1)
+    expect(wallet.abortAction).not.toHaveBeenCalled()
+  })
+
+  it("an 'accepted' write that does not land and a failed broadcast: rejects as committed, never aborts", async () => {
+    configureStorage(quotaStorage())
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    for (const createAction of [vi.fn().mockRejectedValue(new Error('net down')), vi.fn().mockResolvedValue({})]) {
+      const wallet = { createAction, abortAction: vi.fn() }
+      let err: unknown
+      try {
+        await submitAndBroadcast(wallet as any, signed, undefined, 'ref-1', admitting() as any, ['tm_mandala'])
+      } catch (e) { err = e }
+      expect(err).toBeInstanceOf(Error)
+      expect(mayHaveCommitted(err)).toBe(true)
+      expect(String((err as Error).message)).toContain(TXID)
+      expect(wallet.abortAction).not.toHaveBeenCalled()
+    }
+  })
+
+  it("an 'accepted' write that does not land but the network already has the tx resolves", async () => {
+    configureStorage(quotaStorage())
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const wallet = { createAction: vi.fn().mockRejectedValue(new Error('txn-already-known')), abortAction: vi.fn() }
+    await expect(submitAndBroadcast(wallet as any, signed, undefined, 'ref-1', admitting() as any, ['tm_mandala']))
+      .resolves.toMatchObject({ outputsToAdmit: [0] })
   })
 
   it('an intent write is awaited too, so the marker exists before the caller proceeds', async () => {
