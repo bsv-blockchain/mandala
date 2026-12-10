@@ -9,8 +9,8 @@ import (
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	sdk "github.com/bsv-blockchain/go-sdk/wallet"
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/entity"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
-	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk/primitives"
 	"github.com/stretchr/testify/require"
 )
 
@@ -20,7 +20,11 @@ type fakeReader struct {
 	gotAuth   wdk.AuthID
 	gotFilter wdk.FindOutputsArgs
 
-	baskets   map[string]int    // basket name → id
+	// pool is the outputs table PoolOutputs queries, in the shape the real
+	// provider's entity query returns (BasketName and TxStatus set from the
+	// joined tables); PoolOutputs applies the same filters the SQL does.
+	pool      []*entity.Output
+	poolErr   error
 	beefs     map[string][]byte // txid → BEEF; a missing txid is an error
 	beefCalls []string
 }
@@ -30,17 +34,18 @@ func (r *fakeReader) FindOutputsAuth(_ context.Context, auth wdk.AuthID, f wdk.F
 	return r.rows, r.err
 }
 
-func (r *fakeReader) FindOutputBasketsAuth(_ context.Context, _ wdk.AuthID, f wdk.FindOutputBasketsArgs) (wdk.TableOutputBaskets, error) {
-	if f.Name == nil {
-		return nil, errors.New("fake reader: basket lookup without a name")
+func (r *fakeReader) PoolOutputs(_ context.Context, userID int, basket string) ([]*entity.Output, error) {
+	if r.poolErr != nil {
+		return nil, r.poolErr
 	}
-	id, ok := r.baskets[*f.Name]
-	if !ok {
-		return nil, nil
+	var out []*entity.Output
+	for _, o := range r.pool {
+		if o.UserID == userID && o.BasketName != nil && *o.BasketName == basket && o.Spendable && o.Change && o.TxStatus == wdk.TxStatusCompleted {
+			c := *o
+			out = append(out, &c)
+		}
 	}
-	b := wdk.TableOutputBasket{BasketID: id}
-	b.Name = primitives.StringUnder300(*f.Name)
-	return wdk.TableOutputBaskets{b}, nil
+	return out, nil
 }
 
 func (r *fakeReader) GetBeefForTransaction(_ context.Context, txid string, opts wdk.StorageGetBeefOptions) (*transaction.Beef, error) {
@@ -53,21 +58,6 @@ func (r *fakeReader) GetBeefForTransaction(_ context.Context, txid string, opts 
 		return nil, errors.New("fake reader: no beef")
 	}
 	return transaction.NewBeefFromBytes(b)
-}
-
-func tableRow(r Row) wdk.TableOutput {
-	txid, prefix, suffix := r.Txid, r.DerivationPrefix, r.DerivationSuffix
-	return wdk.TableOutput{
-		OutputID:         r.OutputID,
-		TxID:             &txid,
-		Vout:             r.Vout,
-		Satoshis:         int64(r.Satoshis),
-		Spendable:        true,
-		Change:           true,
-		DerivationPrefix: &prefix,
-		DerivationSuffix: &suffix,
-		LockingScript:    r.LockingScript,
-	}
 }
 
 func TestWalletSourceStillSpendable(t *testing.T) {
@@ -122,10 +112,20 @@ type listFixture struct {
 	src                                                  *WalletSource
 	reader                                               *fakeReader
 	accepted, selfSender, spentRow, notInBasket, foreign Row
-	txidOnly, unproven, absent, notChange, noDerivation  Row
+	txidOnly, unproven, notCompleted, notChange          Row
+	noDerivation                                         Row
 }
 
-const fuelBasketID = 3
+const fixtureUser = 7
+
+func entityRow(r Row, basket string) *entity.Output {
+	txid, prefix, suffix := r.Txid, r.DerivationPrefix, r.DerivationSuffix
+	return &entity.Output{
+		ID: r.OutputID, UserID: fixtureUser, TxID: &txid, TxStatus: wdk.TxStatusCompleted, Vout: r.Vout,
+		Satoshis: int64(r.Satoshis), LockingScript: r.LockingScript, DerivationPrefix: &prefix, DerivationSuffix: &suffix,
+		BasketName: &basket, Spendable: true, Change: true,
+	}
+}
 
 func newListFixture(t *testing.T) *listFixture {
 	t.Helper()
@@ -143,12 +143,12 @@ func newListFixture(t *testing.T) *listFixture {
 	x.foreign = f.AddFuel(t, 140)
 	x.txidOnly = f.AddFuel(t, 150)
 	x.unproven = f.AddFuel(t, 160)
-	x.absent = f.AddFuel(t, 170)
+	x.notCompleted = f.AddFuel(t, 170)
 	x.notChange = f.AddFuel(t, 180)
 	x.noDerivation = f.AddFuel(t, 190)
 
 	beefs := map[string][]byte{}
-	for _, r := range []Row{x.accepted, x.selfSender, x.spentRow, x.notInBasket, x.foreign, x.notChange, x.noDerivation} {
+	for _, r := range []Row{x.accepted, x.selfSender, x.spentRow, x.notInBasket, x.foreign, x.notCompleted, x.notChange, x.noDerivation} {
 		beefs[r.Txid] = r.Beef
 	}
 	h, err := chainhash.NewHashFromHex(x.txidOnly.Txid)
@@ -167,35 +167,35 @@ func newListFixture(t *testing.T) *listFixture {
 	require.NoError(t, err)
 
 	spentBy := uint(1)
-	rows := wdk.TableOutputs{}
-	for _, r := range []Row{x.accepted, x.selfSender, x.spentRow, x.notInBasket, x.foreign, x.txidOnly, x.unproven, x.absent, x.notChange, x.noDerivation} {
-		tr := tableRow(r)
-		basket := fuelBasketID
-		tr.BasketID = &basket
+	var pool []*entity.Output
+	for _, r := range []Row{x.accepted, x.selfSender, x.spentRow, x.notInBasket, x.foreign, x.txidOnly, x.unproven, x.notCompleted, x.notChange, x.noDerivation} {
+		o := entityRow(r, "fuel")
 		switch r.Outpoint {
 		case x.selfSender.Outpoint:
-			tr.SenderIdentityKey = &self
+			o.SenderIdentityKey = &self
 		case x.spentRow.Outpoint:
-			tr.SpentBy = &spentBy
+			o.SpentBy = &spentBy
 		case x.notInBasket.Outpoint:
-			otherBasket := fuelBasketID + 1
-			tr.BasketID = &otherBasket
+			otherBasket := "other"
+			o.BasketName = &otherBasket
 		case x.foreign.Outpoint:
-			tr.SenderIdentityKey = &otherHex
+			o.SenderIdentityKey = &otherHex
+		case x.notCompleted.Outpoint:
+			o.TxStatus = wdk.TxStatusUnproven
 		case x.notChange.Outpoint:
-			tr.Change = false
+			o.Change = false
 		case x.noDerivation.Outpoint:
-			tr.DerivationSuffix = nil
+			o.DerivationSuffix = nil
 		}
-		rows = append(rows, tr)
+		pool = append(pool, o)
 	}
-	x.reader = &fakeReader{rows: rows, baskets: map[string]int{"fuel": fuelBasketID}, beefs: beefs}
-	x.src = NewWalletSource(nil, x.reader, f.kd, 7, nil)
+	x.reader = &fakeReader{pool: pool, beefs: beefs}
+	x.src = NewWalletSource(nil, x.reader, f.kd, fixtureUser, nil)
 	return x
 }
 
-// ListProven reads storage rows (no wallet listing), keeps the usable ones
-// in the pool basket, highest OutputID first, and fetches BEEF one source
+// ListProven reads the pool basket's storage rows (no wallet listing), keeps
+// the usable ones, highest OutputID first, and fetches BEEF one source
 // transaction at a time only until it has max usable rows.
 func TestWalletSourceListProven(t *testing.T) {
 	ctx := context.Background()
@@ -204,10 +204,7 @@ func TestWalletSourceListProven(t *testing.T) {
 	out, err := x.src.ListProven(ctx, "fuel", 10, 0)
 	require.NoError(t, err)
 	require.Equal(t, []string{x.selfSender.Outpoint, x.accepted.Outpoint}, outpoints(out))
-	require.True(t, *x.reader.gotFilter.Spendable)
-	require.True(t, *x.reader.gotFilter.Change)
-	require.Equal(t, []wdk.TxStatus{wdk.TxStatusCompleted}, x.reader.gotFilter.TxStatus)
-	require.Equal(t, []string{x.absent.Txid, x.unproven.Txid, x.txidOnly.Txid, x.selfSender.Txid, x.accepted.Txid}, x.reader.beefCalls,
+	require.Equal(t, []string{x.unproven.Txid, x.txidOnly.Txid, x.selfSender.Txid, x.accepted.Txid}, x.reader.beefCalls,
 		"BEEF is read only for rows that pass every cheap check, newest first")
 
 	got := out[1]
@@ -225,34 +222,43 @@ func TestWalletSourceListProven(t *testing.T) {
 	out, err = x.src.ListProven(ctx, "fuel", 1, 0)
 	require.NoError(t, err)
 	require.Equal(t, []string{x.selfSender.Outpoint}, outpoints(out))
-	require.Len(t, x.reader.beefCalls, 4)
+	require.Len(t, x.reader.beefCalls, 3)
 
 	// minSats drops rows before any BEEF is read.
 	x.reader.beefCalls = nil
 	out, err = x.src.ListProven(ctx, "fuel", 10, 155)
 	require.NoError(t, err)
 	require.Empty(t, out)
-	require.Equal(t, []string{x.absent.Txid, x.unproven.Txid}, x.reader.beefCalls)
+	require.Equal(t, []string{x.unproven.Txid}, x.reader.beefCalls)
 
 	// Unknown basket: nothing, and no BEEF read.
 	x.reader.beefCalls = nil
-	out, err = x.src.ListProven(ctx, "other", 10, 0)
+	out, err = x.src.ListProven(ctx, "nope", 10, 0)
 	require.NoError(t, err)
 	require.Empty(t, out)
 	require.Empty(t, x.reader.beefCalls)
 
-	x.reader.err = errors.New("db down")
+	x.reader.poolErr = errors.New("db down")
 	_, err = x.src.ListProven(ctx, "fuel", 10, 0)
 	require.Error(t, err)
+}
+
+// A failed BEEF read is a storage failure, not "no proof material": it is
+// returned, so a storage outage never looks like an empty pool.
+func TestWalletSourceListProvenReturnsBeefReadErrors(t *testing.T) {
+	x := newListFixture(t)
+	delete(x.reader.beefs, x.selfSender.Txid)
+	_, err := x.src.ListProven(context.Background(), "fuel", 10, 0)
+	require.ErrorContains(t, err, "no beef")
 }
 
 // Fan-out outputs share a source transaction: its BEEF is read once per call.
 func TestWalletSourceListProvenReadsEachTxOnce(t *testing.T) {
 	x := newListFixture(t)
-	second := x.reader.rows[0] // accepted
-	second.OutputID += 1000
+	second := *x.reader.pool[0] // accepted
+	second.ID += 1000
 	second.Vout++
-	x.reader.rows = append(x.reader.rows, second)
+	x.reader.pool = append(x.reader.pool, &second)
 	out, err := x.src.ListProven(context.Background(), "fuel", 10, 0)
 	require.NoError(t, err)
 	require.Len(t, out, 3)
@@ -271,12 +277,12 @@ func TestWalletSourceCountProven(t *testing.T) {
 	x := newListFixture(t)
 	n, err := x.src.CountProven(context.Background(), "fuel", 0)
 	require.NoError(t, err)
-	require.Equal(t, 5, n, "accepted, selfSender, txidOnly, unproven, absent: rows of completed txs")
+	require.Equal(t, 4, n, "accepted, selfSender, txidOnly, unproven: rows of completed txs")
 	require.Empty(t, x.reader.beefCalls)
 	n, err = x.src.CountProven(context.Background(), "fuel", 155)
 	require.NoError(t, err)
-	require.Equal(t, 2, n)
-	n, err = x.src.CountProven(context.Background(), "other", 0)
+	require.Equal(t, 1, n)
+	n, err = x.src.CountProven(context.Background(), "nope", 0)
 	require.NoError(t, err)
 	require.Zero(t, n)
 }

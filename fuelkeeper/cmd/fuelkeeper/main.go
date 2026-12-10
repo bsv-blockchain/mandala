@@ -131,7 +131,7 @@ func run() int {
 		return fail("storage user lookup", fmt.Errorf("%w (user %d was just created for %s)", errReaderOtherDB, user.User.UserID, kd.IdentityKeyHex()))
 	}
 	userID := user.User.UserID
-	src := fuel.NewWalletSource(w, reader, kd, userID, logger)
+	src := fuel.NewWalletSource(w, fuel.ProviderReader{Provider: reader}, kd, userID, logger)
 	if err = selfCheck(startCtx, w, src, reader, wdk.AuthID{IdentityKey: kd.IdentityKeyHex(), UserID: &userID}, cfg.PoolBasket, logger); err != nil {
 		return fail("startup self-check", err)
 	}
