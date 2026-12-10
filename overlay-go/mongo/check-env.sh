@@ -5,13 +5,14 @@
 # need to escape: a mismatch would otherwise surface only as an auth failure,
 # after the volume was initialised with the bad value.
 set -eu
-for name in MONGO_OVERLAY_USERNAME MONGO_OVERLAY_PASSWORD; do
-  eval "value=\${$name:-}"
-  case "$value" in
+check() {
+  case "$2" in
     '' | *[!A-Za-z0-9._~-]*)
-      echo "mandala: $name must be non-empty and use only A-Z a-z 0-9 . _ ~ - (it is embedded in MONGO_URL)" >&2
+      echo "mandala: $1 must be non-empty and use only A-Z a-z 0-9 . _ ~ - (it is embedded in MONGO_URL)" >&2
       exit 1
       ;;
   esac
-done
+}
+check MONGO_OVERLAY_USERNAME "${MONGO_OVERLAY_USERNAME:-}"
+check MONGO_OVERLAY_PASSWORD "${MONGO_OVERLAY_PASSWORD:-}"
 exec docker-entrypoint.sh "$@"
