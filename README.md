@@ -180,8 +180,13 @@ network knows them.
 
 ## Overlay Admin Endpoints
 
-Custom read endpoints registered by `overlay-go/internal/httpapi` (the
-identity-bearing ones are gated by `ADMIN_API_TOKEN` when set):
+Custom read endpoints registered by `overlay-go/internal/httpapi`. The
+identity-bearing ones (`GET /admin/registry`, `GET /admin/activity`,
+`GET /admin/admission/:txid`) fail closed: they answer only a request signed by
+the console's wallet for a `MANDALA_ISSUER_KEYS` identity (headers
+`X-Mandala-Identity`, `-Timestamp`, `-Nonce`, `-Signature`; ±120 s window,
+single-use nonce; see `overlay-go/README.md`), or, for server-side callers, the
+`ADMIN_API_TOKEN` bearer when the overlay sets one. The rest are public.
 
 | Endpoint | Purpose |
 |---|---|
@@ -189,7 +194,9 @@ identity-bearing ones are gated by `ADMIN_API_TOKEN` when set):
 | `GET /admin/admin-history/:assetId` | Full ordered admin-action history (used for CSV export). |
 | `GET /admin/admin-history-page/:assetId?limit=&offset=` | Paged, newest-first admin history (drives the audit log UI). |
 | `GET /admin/admin-summary/:assetId` | Aggregated `totalIssued` / `totalRedeemed` / `actionCount` (drives KPI + reconciliation math without shipping the full history). |
-| `GET /admin/activity?assetId=&limit=&before=` | Cursor-paginated overlay-wide transaction feed with linkage-proven counterparties (see `overlay-go/internal/activity`). |
+| `GET /admin/activity?assetId=&limit=&before=` | Issuer-signed. Cursor-paginated overlay-wide transaction feed with linkage-proven counterparties (see `overlay-go/internal/activity`). |
+| `GET /admin/registry` | Issuer-signed. The KYC identity registry rows. |
+| `GET /admin/admission/:txid?payloadHash=` | Issuer-signed (or the `ADMIN_API_TOKEN` bearer). The admission signatures the overlay recorded for a txid. |
 
 Mongo indexes backing the hot paths (`linkage.createdAt`,
 `adminHistory.(assetId, admitSeq)`) are created at overlay boot.

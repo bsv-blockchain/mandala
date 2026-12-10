@@ -72,7 +72,7 @@ password and rotate it on both sides together.
 | `FUEL_DAILY_PAIRS` | `20` |
 | `FUEL_PAIRS_PER_MIN` | `60` |
 | `FK_OVERLAY_URL` | `""` (unset disables sweeper rule 4) |
-| `FK_OVERLAY_ADMIN_TOKEN` | `""` |
+| `FK_OVERLAY_ADMIN_TOKEN` | `""` (must equal the overlay's `ADMIN_API_TOKEN`: overlay-go refuses `/admin/admission` without it) |
 | `FK_POOL_BASKET` | `fuel` |
 | `FK_RESERVE_BASKET` | `reserve` |
 | `FK_POOL_TARGET` | `100` |
