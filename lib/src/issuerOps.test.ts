@@ -212,7 +212,7 @@ describe('issueTokens on 1Color', () => {
 
   it('refuses a raw (non-digest) deposit reference before any wallet call', async () => {
     const wallet = mkAdminWallet()
-    await expect(issueTokens({ wallet: wallet as any, identityKey: ISSUER, asset, amount: 5n, depositHash: 'ACME-INV-42' })).rejects.toThrow(/sha256/)
+    await expect(issueTokens({ wallet: wallet as any, identityKey: ISSUER, asset, amount: 5n, depositHash: 'ACME-INV-42' })).rejects.toThrow(/bankRefDigest/)
     expect(wallet.listOutputs).not.toHaveBeenCalled()
   })
 
