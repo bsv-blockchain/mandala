@@ -103,6 +103,8 @@ type Reservation struct {
 	// RecheckAt and RecheckGap (unix seconds, seconds) schedule rule 2's
 	// watch of a cleared released row: the next chain re-check is due at
 	// RecheckAt; RecheckGap is the gap that produced it. 0 = not watched.
+	// Every consume, release and settle zeroes both, so a row that comes
+	// back to the watch starts its back-off over.
 	RecheckAt  int64
 	RecheckGap int64
 }
@@ -773,7 +775,7 @@ func (s *Store) Consume(ctx context.Context, txid string, items []ConsumeItem) (
 		*states[op] = rowState{found: true, status: Status(status), requestID: reqID.String, txid: rowTxid.String, needsRecheck: needsRecheck != 0}
 	}
 
-	write := s.q(`UPDATE fuel_reservations SET status='consumed', txid=?, settled_at=NULL, updated_at=?
+	write := s.q(`UPDATE fuel_reservations SET status='consumed', txid=?, settled_at=NULL, recheck_at=0, recheck_gap=0, updated_at=?
   WHERE outpoint=? AND status=?`)
 	for _, it := range items {
 		st := states[it.Outpoint]
@@ -806,7 +808,7 @@ func (s *Store) Consume(ctx context.Context, txid string, items []ConsumeItem) (
 // ReleaseRequest is POST /release {requestId}: reserved rows of the request →
 // released, needs_recheck=1. Never touches consumed rows.
 func (s *Store) ReleaseRequest(ctx context.Context, requestID string) (int64, error) {
-	return s.exec(ctx, `UPDATE fuel_reservations SET status='released', needs_recheck=1, updated_at=?
+	return s.exec(ctx, `UPDATE fuel_reservations SET status='released', needs_recheck=1, recheck_at=0, recheck_gap=0, updated_at=?
   WHERE request_id=? AND status='reserved'`, s.unix(), requestID)
 }
 
@@ -828,7 +830,7 @@ func (s *Store) ReleaseEvicted(ctx context.Context, txid string, outpoints []str
 	defer func() { _ = tx.Rollback() }()
 	sorted := append([]string(nil), outpoints...)
 	sort.Strings(sorted) // same global lock order as Consume
-	stmt := s.q(`UPDATE fuel_reservations SET status='released', needs_recheck=1, updated_at=?
+	stmt := s.q(`UPDATE fuel_reservations SET status='released', needs_recheck=1, recheck_at=0, recheck_gap=0, updated_at=?
   WHERE outpoint=? AND txid=? AND status='consumed'`)
 	var total int64
 	for _, op := range sorted {
@@ -855,7 +857,7 @@ func (s *Store) ReleaseByRule4(ctx context.Context, txid string) (int64, error) 
 	if txid == "" {
 		return 0, errors.New("store: ReleaseByRule4 needs txid")
 	}
-	return s.exec(ctx, `UPDATE fuel_reservations SET status='released', needs_recheck=1, updated_at=?
+	return s.exec(ctx, `UPDATE fuel_reservations SET status='released', needs_recheck=1, recheck_at=0, recheck_gap=0, updated_at=?
   WHERE txid=? AND status='consumed' AND settled_at IS NULL`, s.unix(), txid)
 }
 
@@ -879,7 +881,7 @@ func (s *Store) MarkSettled(ctx context.Context, outpoint, txid string) (bool, e
 		return false, errors.New("store: MarkSettled needs txid")
 	}
 	now := s.unix()
-	n, err := s.exec(ctx, `UPDATE fuel_reservations SET status='consumed', needs_recheck=0, settled_at=?, updated_at=?
+	n, err := s.exec(ctx, `UPDATE fuel_reservations SET status='consumed', needs_recheck=0, settled_at=?, recheck_at=0, recheck_gap=0, updated_at=?
   WHERE outpoint=? AND txid=? AND status IN ('consumed','released','spent_external')`, now, now, outpoint, txid)
 	if err != nil {
 		return false, err
@@ -899,7 +901,7 @@ func (s *Store) ExpiredReserving(ctx context.Context) ([]Reservation, error) {
 // needs_recheck=1 (rule 1: the holder may have broadcast the bare draft).
 func (s *Store) ExpireReserved(ctx context.Context) (int64, error) {
 	now := s.unix()
-	return s.exec(ctx, `UPDATE fuel_reservations SET status='released', needs_recheck=1, updated_at=?
+	return s.exec(ctx, `UPDATE fuel_reservations SET status='released', needs_recheck=1, recheck_at=0, recheck_gap=0, updated_at=?
   WHERE status='reserved' AND expires_at<?`, now, now)
 }
 

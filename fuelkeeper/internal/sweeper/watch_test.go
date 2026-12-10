@@ -127,3 +127,32 @@ func TestPrune_OldNoncesAreDeleted(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, store.VerdictOK, v, "the pruned nonce row is gone")
 }
+
+// A row that leaves the watch and comes back (late submit, then eviction)
+// restarts the back-off: the evicted signed tx is most likely to be broadcast
+// right after the eviction, not a day later.
+func TestRule2_WatchRestartsAfterReentry(t *testing.T) {
+	e := newEnv(t)
+	req, fr := e.released(t, requester(t))
+	op := fr.Outpoint
+	e.chk.set(op, true, nil)
+	for range 20 {
+		e.tick(t)
+		e.c.add(Rule2WatchMaxGap)
+	}
+	require.Equal(t, int64(Rule2WatchMaxGap/time.Second), e.row(t, req, op).RecheckGap)
+
+	txid := randTxid(t)
+	ref, err := e.st.Consume(e.ctx, txid, []store.ConsumeItem{{Outpoint: op, RequestID: req}})
+	require.NoError(t, err)
+	require.Nil(t, ref)
+	n, err := e.st.ReleaseEvicted(e.ctx, txid, []string{op})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+
+	e.tick(t) // needs_recheck: checked at once, found unspent
+	r := e.row(t, req, op)
+	require.False(t, r.NeedsRecheck)
+	require.Equal(t, int64(Rule2WatchMinGap/time.Second), r.RecheckGap, "the back-off starts over")
+	require.Equal(t, e.c.now().Add(Rule2WatchMinGap).Unix(), r.RecheckAt)
+}
