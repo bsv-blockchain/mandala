@@ -263,7 +263,7 @@ func (v *Verifier) VerifyKeyLinkage(ctx context.Context, l *SpecificLinkage) (st
 	if l == nil {
 		return "", nil, errors.New("nil linkage")
 	}
-	pkh, err := v.deriveLinkedKey(ctx, l, l.Counterparty)
+	pkh, err := v.deriveLinkedKey(l, l.Counterparty)
 	if err != nil {
 		return "", nil, err
 	}
@@ -281,7 +281,7 @@ func (v *Verifier) VerifyInputLinkage(ctx context.Context, l *SpecificLinkage) (
 	if l == nil {
 		return "", nil, errors.New("nil linkage")
 	}
-	pkh, err := v.deriveLinkedKey(ctx, l, l.Prover)
+	pkh, err := v.deriveLinkedKey(l, l.Prover)
 	if err != nil {
 		return "", nil, err
 	}
@@ -297,7 +297,7 @@ func (v *Verifier) VerifyInputLinkage(ctx context.Context, l *SpecificLinkage) (
 // and the prover as counterparty, then hash160(base + L·G). The prover must be
 // a 66-hex compressed key, as TS validateCounterparty requires for decrypt; it is
 // not trimmed (D-13: a padded prover is refused).
-func (v *Verifier) deriveLinkedKey(ctx context.Context, l *SpecificLinkage, base string) ([]byte, error) {
+func (v *Verifier) deriveLinkedKey(l *SpecificLinkage, base string) ([]byte, error) {
 	if len(l.Prover) != 66 {
 		return nil, errors.New("prover key: must be 66 hex characters")
 	}

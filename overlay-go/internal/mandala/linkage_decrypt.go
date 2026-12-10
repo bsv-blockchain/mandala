@@ -82,8 +82,11 @@ func invoiceNumber(protocol wallet.Protocol, keyID string) (string, error) {
 	return fmt.Sprintf("%d-%s-%s", protocol.SecurityLevel, name, keyID), nil
 }
 
-// sharedSecretCacheSize bounds the cache (about 150 B an entry). A miss costs one multiplication, still less
-// than ProtoWallet.Decrypt's two, so a flood of fresh prover keys cannot make decryption slower than before.
+// sharedSecretCacheSize bounds the cache (a few hundred bytes an entry, a few MB full). A miss costs one
+// multiplication, still less than ProtoWallet.Decrypt's two, so a flood of fresh prover keys cannot make
+// decryption slower than before. The cached secrets live as long as the process, unlike go-sdk's: each one
+// opens every BRC-2 message between the overlay and that prover. That adds nothing to what a memory dump already
+// gives away, since the overlay's private key (Verifier.priv), from which each is computed, is in the same heap.
 const sharedSecretCacheSize = 16384
 
 // sharedSecretCache is a bounded LRU of prover key -> compressed shared secret.
