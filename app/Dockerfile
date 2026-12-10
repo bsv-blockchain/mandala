@@ -30,5 +30,6 @@ RUN cd app && npm run build
 
 FROM nginx:1.30.8-alpine
 COPY app/nginx.conf /etc/nginx/conf.d/default.conf
+COPY app/security-headers.conf /etc/nginx/snippets/security-headers.conf
 COPY --from=build /src/app/dist /usr/share/nginx/html
 EXPOSE 8080
