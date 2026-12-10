@@ -48,6 +48,9 @@ type Config struct {
 	IssuerKeys          []string // parsed MANDALA_ISSUER_KEYS; Build fails on an empty set (manager constructor error)
 	TokenAllowlist      []string // deploy txids; meaningful only when TokenAllowlistSet
 	TokenAllowlistSet   bool
+	// SanctionsListFile is the SANCTIONS_LIST_FILE path the screen reads (SanctionsList); empty screens nobody
+	// (cmd/overlay's loadConfig allows that on main only with SANCTIONS_DISABLED=true).
+	SanctionsListFile string
 }
 
 // App is the wired application: the engine, the Mandala stores, the registrar, the gates and the host seams httpapi
@@ -152,6 +155,16 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		}
 	}
 
+	// The sanctions list is read before Mongo, so a bad file stops the boot naming the variable.
+	var screening mandala.ScreeningProvider = mandala.NoSanctions{}
+	if cfg.SanctionsListFile != "" {
+		list, err := NewSanctionsList(cfg.SanctionsListFile)
+		if err != nil {
+			return nil, fmt.Errorf("wiring: %w", err)
+		}
+		screening = list
+	}
+
 	client, err := mongo.Connect(options.Client().ApplyURI(cfg.MongoURL))
 	if err != nil {
 		return nil, fmt.Errorf("wiring: mongo connect: %w", err)
@@ -191,7 +204,7 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		MembershipExempt: []string{overlayPriv.PubKey().ToDERHex()},
 		Store:            store,
 		Engine:           es,
-		Screening:        mandala.NoSanctions{},
+		Screening:        screening,
 		Membership:       mandala.KYCMembership{Store: store},
 		Spends:           spends,
 		// the K every deploy's req must name (contract §4): this overlay's SERVER_PRIVATE_KEY pub

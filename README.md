@@ -260,6 +260,8 @@ SERVER_PRIVATE_KEY=<openssl rand -hex 32>
 HOSTING_URL=http://localhost:8081
 MONGO_URL=mongodb://mongodb:27017/mandala
 NETWORK=test                # or main
+# Required on main (or SANCTIONS_DISABLED=true): JSON array of sanctioned identity keys
+# SANCTIONS_LIST_FILE=/etc/mandala/sanctions.json
 # Optional — makes the overlay a full network participant (broadcast + SPV):
 # ARCADE_URL=<arcade host>
 # ARCADE_API_KEY=<key>

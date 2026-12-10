@@ -71,6 +71,8 @@ silent 0 or a truncated value.
 | `HOSTING_URL`, `MONGO_URL`, `NETWORK` | yes | `NETWORK` is `main` or `test`; the `MONGO_URL` path is ignored. |
 | `MANDALA_ISSUER_KEYS` | yes | JSON array of trusted issuer identity keys. |
 | `MANDALA_TOKEN_ALLOWLIST` | no | JSON array of deploy txids to host; unset follows every token, `[]` hosts none. |
+| `SANCTIONS_LIST_FILE` | on `main` | Path to a JSON array of sanctioned identity keys (same format as `MANDALA_ISSUER_KEYS`; `[]` lists nobody). Read at boot (a bad file stops it) and re-read whenever its size or mtime changes, so edits apply without a restart. Fails closed: a missing or malformed file refuses every submit with 503 `ERR_UNAVAILABLE` until it is fixed. Replace it by atomic rename. |
+| `SANCTIONS_DISABLED` | no | `true` runs `NETWORK=main` without a list (loud startup warning); cannot be combined with `SANCTIONS_LIST_FILE`. On `test` the list is optional and its absence is one startup warning. |
 | `PORT` | no | Listen port, default `8080`. |
 | `ARCADE_*`, `CHAINTRACKS_*`, `ADMIN_API_TOKEN`, `ADMIN_CORS_ORIGINS` | no | See `.env.example`. |
 

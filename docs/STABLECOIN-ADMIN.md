@@ -166,6 +166,17 @@ issuer override exists for sanctions: you cannot reissue or recover to a
 sanctioned key. Access-mode screening (§2 gate 3) is a distinct check that
 applies only to peer transfers and exempts admin actions. Do not conflate the two.
 
+The overlay reads the list from `SANCTIONS_LIST_FILE`: a JSON array of
+compressed identity keys (lowercase hex, `[]` lists nobody). Edit it in place
+by atomic rename; the overlay picks up a change on the next submit, no restart.
+It fails closed: if the file goes missing or stops parsing, every submit answers
+503 `ERR_UNAVAILABLE` (retryable) until the file is fixed, never "not
+sanctioned". `NETWORK=main` refuses to boot without the file unless
+`SANCTIONS_DISABLED=true` is set explicitly. The screen sees the identity each
+output declares (see §2 on declared counterparties), so a listed holder can
+still be paid under a fresh identity unless KYC membership or allowlist mode is
+on.
+
 ---
 
 ## 6. Audit log and proof verification

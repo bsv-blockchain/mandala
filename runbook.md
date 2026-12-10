@@ -301,6 +301,7 @@ Cluster `bsva-us-1`, namespace `mandala-test`, manifests in
 | Mongo | `mongo:8` in-cluster, gp3-retain PVC | `mongodb:27017` (cluster-internal) |
 
 - `NETWORK=test`; Arcade = `https://arcade-v2-testnet-us-1.bsvblockchain.tech` (broadcast + chaintracks). `/arc-ingest` gated by `ARCADE_CALLBACK_TOKEN`.
+- Sanctions: `SANCTIONS_LIST_FILE` is optional on test (unset = no screening, one boot warning). A `NETWORK=main` deploy must mount the list file and set it, or set `SANCTIONS_DISABLED=true` deliberately; otherwise the overlay refuses to boot.
 - Secrets: SSM us-east-2 `/apps/mandala-test/{SERVER_PRIVATE_KEY,ARCADE_CALLBACK_TOKEN,MONGO_URL,MONGO_ROOT_PASSWORD}` (profile `bsva`). `SERVER_PRIVATE_KEY` is the same key as `overlay-go/.env`, so issuer identity stays `0215643b…`.
 - Images are built by `.github/workflows/docker-publish.yml` on every `v*` tag (both images, linux/amd64, GHCR). Console `VITE_*` are baked at build time from repository variables (defaults = testnet values above). Release:
 

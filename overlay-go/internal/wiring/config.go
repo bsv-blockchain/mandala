@@ -42,21 +42,27 @@ func ParseIssuerKeys(raw string) ([]string, error) {
 	if len(list) == 0 {
 		return nil, errors.New("MANDALA_ISSUER_KEYS must name at least one issuer key")
 	}
+	return parseKeyElems("MANDALA_ISSUER_KEYS", list)
+}
+
+// parseKeyElems checks each element of a key-list variable in the TS parseIssuerKeys order (shape, lowercase,
+// on-curve, duplicate) and returns the keys in input order; errors name the element as label[i].
+func parseKeyElems(label string, list []json.RawMessage) ([]string, error) {
 	seen := make(map[string]bool, len(list))
 	keys := make([]string, 0, len(list))
 	for i, elem := range list {
 		var k string
 		if err := json.Unmarshal(elem, &k); err != nil || !issuerKeyShape.MatchString(k) {
-			return nil, fmt.Errorf("MANDALA_ISSUER_KEYS[%d] is not a compressed public key (02/03 + 64 hex)", i)
+			return nil, fmt.Errorf("%s[%d] is not a compressed public key (02/03 + 64 hex)", label, i)
 		}
 		if k != strings.ToLower(k) {
-			return nil, fmt.Errorf("MANDALA_ISSUER_KEYS[%d] must be lowercase hex", i)
+			return nil, fmt.Errorf("%s[%d] must be lowercase hex", label, i)
 		}
 		if _, err := ec.PublicKeyFromString(k); err != nil {
-			return nil, fmt.Errorf("MANDALA_ISSUER_KEYS[%d] is not a valid public key", i)
+			return nil, fmt.Errorf("%s[%d] is not a valid public key", label, i)
 		}
 		if seen[k] {
-			return nil, fmt.Errorf("MANDALA_ISSUER_KEYS[%d] is a duplicate", i)
+			return nil, fmt.Errorf("%s[%d] is a duplicate", label, i)
 		}
 		seen[k] = true
 		keys = append(keys, k)
