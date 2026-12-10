@@ -46,8 +46,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	// S1: the overlay key must not also be a trusted issuer. Refused on main; on test, one loud warning.
-	warn, err := checkKeySplit(cfg.Network, cfg.ServerPrivKeyHex, cfg.IssuerKeys)
+	// The overlay key must not also be a trusted issuer. Refused on main; on test, one loud warning.
+	source := keySource(os.Getenv)
+	warn, err := checkKeySplit(cfg.Network, source, cfg.ServerPrivKeyHex, cfg.IssuerKeys)
 	if err != nil {
 		return err
 	}
@@ -92,7 +93,7 @@ func run() error {
 	priv, err := ec.PrivateKeyFromHex(cfg.ServerPrivKeyHex)
 	if err != nil {
 		_ = stop(context.Background())
-		return fmt.Errorf("SERVER_PRIVATE_KEY: %w", err)
+		return fmt.Errorf("%s: %w", source, err)
 	}
 	log.Printf(
 		"mandala overlay-go: node=%s network=%s arcade=%s mongo_db=%s identity=%s tokens=%d port=%s",
@@ -209,10 +210,11 @@ func loadConfig(getenv envLookup) (wiring.Config, error) {
 }
 
 // serverPrivateKey reads the overlay key from SERVER_PRIVATE_KEY or, for a mounted secret that keeps the key out of
-// the process environment, from the file SERVER_PRIVATE_KEY_FILE names (S1). Exactly one of the two may be set. The
-// file holds the hex key; surrounding whitespace (a trailing newline) is stripped, and an empty file is an error.
+// the process environment, from the file SERVER_PRIVATE_KEY_FILE names. Exactly one of the two may be set. Surrounding
+// whitespace (a trailing newline, a CRLF .env) is stripped from either source; a blank SERVER_PRIVATE_KEY counts as
+// unset, and an empty file is an error.
 func serverPrivateKey(getenv envLookup) (string, error) {
-	inline, path := getenv("SERVER_PRIVATE_KEY"), getenv("SERVER_PRIVATE_KEY_FILE")
+	inline, path := strings.TrimSpace(getenv("SERVER_PRIVATE_KEY")), getenv("SERVER_PRIVATE_KEY_FILE")
 	switch {
 	case inline != "" && path != "":
 		return "", errors.New("set only one of SERVER_PRIVATE_KEY and SERVER_PRIVATE_KEY_FILE")
@@ -232,27 +234,37 @@ func serverPrivateKey(getenv envLookup) (string, error) {
 	return key, nil
 }
 
-// checkKeySplit enforces S1: the overlay key (decrypts every linkage, signs every admission) must not also be a
+// keySource names the variable the overlay key came from, for boot messages. loadConfig has already checked that
+// exactly one of the two is set.
+func keySource(getenv envLookup) string {
+	if getenv("SERVER_PRIVATE_KEY_FILE") != "" {
+		return "SERVER_PRIVATE_KEY_FILE"
+	}
+	return "SERVER_PRIVATE_KEY"
+}
+
+// checkKeySplit enforces key separation: the overlay key (decrypts every linkage, signs every admission) must not also be a
 // trusted issuer, or one compromised overlay pod holds both the admission signature and the issuer's authority
 // (mint, freeze, reissue, new deploys). On NETWORK=main a shared key is a boot error; on test it returns one warning
 // for the caller to log and the boot continues, so a shared-key testnet keeps running until it migrates. Moving the
-// overlay to a new key changes K, which every deploy's req names, so it needs new deploys (runbook.md).
-func checkKeySplit(network, serverPrivHex string, issuerKeys []string) (string, error) {
+// overlay to a new key changes K, which every deploy's req names, so it needs new deploys (runbook.md). source names
+// the variable the key came from (keySource), so the messages point at what the operator set.
+func checkKeySplit(network, source, serverPrivHex string, issuerKeys []string) (string, error) {
 	priv, err := ec.PrivateKeyFromHex(serverPrivHex)
 	if err != nil {
-		return "", fmt.Errorf("SERVER_PRIVATE_KEY: %w", err)
+		return "", fmt.Errorf("%s: %w", source, err)
 	}
 	k := priv.PubKey().ToDERHex()
 	if !slices.Contains(issuerKeys, k) {
 		return "", nil
 	}
 	if network == "main" {
-		return "", fmt.Errorf("the overlay identity key %s (SERVER_PRIVATE_KEY) is in MANDALA_ISSUER_KEYS: the overlay "+
-			"key must not be a trusted issuer on NETWORK=main. Give the overlay its own key (see runbook.md)", k)
+		return "", fmt.Errorf("the overlay identity key %s (%s) is in MANDALA_ISSUER_KEYS: the overlay "+
+			"key must not be a trusted issuer on NETWORK=main. Give the overlay its own key (see runbook.md)", k, source)
 	}
-	return fmt.Sprintf("mandala overlay-go: WARNING the overlay identity key %s (SERVER_PRIVATE_KEY) is in "+
+	return fmt.Sprintf("mandala overlay-go: WARNING the overlay identity key %s (%s) is in "+
 		"MANDALA_ISSUER_KEYS — a compromised overlay holds the issuer's authority. Refused on NETWORK=main; "+
-		"give the overlay its own key (see runbook.md).", k), nil
+		"give the overlay its own key (see runbook.md).", k, source), nil
 }
 
 // portPattern admits a decimal port with no sign, spaces or leading zeros, so the accepted string is canonical.
