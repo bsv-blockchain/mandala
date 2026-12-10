@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -54,7 +55,7 @@ func newHarness(t *testing.T, fuelRows int, env ...string) *harness {
 	vars := map[string]string{
 		"FK_FUEL_ROOT_KEY": "dc745c57de627a6d3a3ca549e0f9fb6b8f779108a1fe6fe290cc4df3461125d6", "FK_API_KEY": "0123456789abcdef0123456789abcdef",
 		"FK_ISSUER_IDENTITY_KEY": testIssuerIdentity,
-		"FK_STORAGE_CONFIG": "x", "FK_NETWORK": "test", "FUEL_ASSET_IDS": asset,
+		"FK_STORAGE_CONFIG":      "x", "FK_NETWORK": "test", "FUEL_ASSET_IDS": asset,
 	}
 	require.Zero(t, len(env)%2, "env overrides come in key, value pairs")
 	for i := 0; i < len(env); i += 2 {
@@ -690,4 +691,55 @@ func mustP2PKHUnlock(t *testing.T, k *ec.PrivateKey) *p2pkh.P2PKH {
 	u, err := p2pkh.Unlock(k, &f)
 	require.NoError(t, err)
 	return u
+}
+
+// The quota gate holds against a concurrent burst of drafts from one
+// requester: rows are claimed only after the gate, so the gate must count
+// requests already admitted. With MaxOutstanding=1 exactly one of the burst
+// gets fuel; the rest are refused with ERR_FUEL_QUOTA. Run with -race.
+func TestDraft_ConcurrentBurstHonoursMaxOutstanding(t *testing.T) {
+	h := newHarness(t, 40, "FUEL_MAX_OUTSTANDING", "1")
+	reqs := make([]Request, 12)
+	for i := range reqs {
+		reqs[i] = h.request(t, 1, 3, byte(0x40+i))
+	}
+	var (
+		wg             sync.WaitGroup
+		mu             sync.Mutex
+		granted, quota int
+		other          []string
+	)
+	for _, r := range reqs {
+		wg.Go(func() {
+			res, ref, err := h.d.Draft(context.Background(), r)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil && ref == nil && res != nil:
+				granted++
+			case ref != nil && ref.Code == CodeQuota:
+				quota++
+			default:
+				other = append(other, fmt.Sprintf("res=%v ref=%+v err=%v", res != nil, ref, err))
+			}
+		})
+	}
+	wg.Wait()
+	require.Empty(t, other)
+	require.Equal(t, 1, granted, "MaxOutstanding=1 must hold under a burst")
+	require.Equal(t, len(reqs)-1, quota)
+}
+
+// A request refused after the gate (here: no fuel) ends its in-flight entry,
+// so it does not keep counting as outstanding.
+func TestDraft_FailedDraftEndsInFlight(t *testing.T) {
+	h := newHarness(t, 0, "FUEL_MAX_OUTSTANDING", "1")
+	_, ref, err := h.d.Draft(context.Background(), h.request(t, 1, 3, 0x60))
+	require.NoError(t, err)
+	require.Equal(t, CodeUnavailable, ref.Code)
+	h.src.AddFuel(t, h.cfg.Denomination)
+	res, ref, err := h.d.Draft(context.Background(), h.request(t, 1, 3, 0x61))
+	require.NoError(t, err)
+	require.Nil(t, ref, "the failed draft must not hold the requester's only outstanding slot")
+	require.NotNil(t, res)
 }

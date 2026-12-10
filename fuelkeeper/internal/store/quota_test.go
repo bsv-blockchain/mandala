@@ -1,0 +1,147 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+// A request counts against the quotas from the moment BeginRequest admits it,
+// before any of its rows exist (rows are claimed after the gate): an admitted,
+// still-drafting request is outstanding and its pairs are spent.
+func TestQuotas_InFlightRequestsCount(t *testing.T) {
+	for _, e := range openAll(t) {
+		t.Run(e.name, func(t *testing.T) {
+			ctx := context.Background()
+			s, now := e.s, e.c.t.Unix()
+
+			q := Quotas{MaxOutstanding: 1, DailyPairs: 100, PairsPerMinute: 100, InFlightTTL: 60}
+			v, err := s.BeginRequest(ctx, "o1", "02aa", now, 1, q)
+			require.NoError(t, err)
+			require.Equal(t, VerdictOK, v)
+			v, err = s.BeginRequest(ctx, "o2", "02aa", now, 1, q)
+			require.NoError(t, err)
+			require.Equal(t, VerdictQuota, v, "an admitted request with no rows yet is outstanding")
+
+			q = Quotas{MaxOutstanding: 100, DailyPairs: 3, PairsPerMinute: 100, InFlightTTL: 60}
+			v, _ = s.BeginRequest(ctx, "d1", "02bb", now, 3, q)
+			require.Equal(t, VerdictOK, v)
+			v, _ = s.BeginRequest(ctx, "d2", "02bb", now, 1, q)
+			require.Equal(t, VerdictQuota, v, "an admitted request's pairs count toward the daily cap before they are claimed")
+
+			// Partly claimed: the claimed row and the unclaimed remainder are
+			// counted once each, not twice.
+			_, err = s.Claim(ctx, cand("dd.0"), "d1", "02bb", "a.0", 0, 60)
+			require.NoError(t, err)
+			q.DailyPairs = 4
+			v, _ = s.BeginRequest(ctx, "d3", "02bb", now, 1, q)
+			require.Equal(t, VerdictOK, v, "3 pairs in flight (1 claimed + 2 pending) < 4")
+
+			q = Quotas{MaxOutstanding: 100, DailyPairs: 100, PairsPerMinute: 6, InFlightTTL: 60}
+			// In flight now: o1 (1) + d1 (3, one claimed) + d3 (1) = 5.
+			v, _ = s.BeginRequest(ctx, "m1", "02cc", now, 1, q)
+			require.Equal(t, VerdictOK, v, "5 < 6")
+			v, _ = s.BeginRequest(ctx, "m2", "02dd", now, 1, q)
+			require.Equal(t, VerdictUnavailable, v, "global cap counts every requester's in-flight pairs")
+		})
+	}
+}
+
+// A request stops counting as in flight when it ends (EndRequest), when its
+// draft commits (its reserved rows count instead), or after InFlightTTL.
+func TestQuotas_InFlightEnds(t *testing.T) {
+	for _, e := range openAll(t) {
+		t.Run(e.name, func(t *testing.T) {
+			ctx := context.Background()
+			s := e.s
+			q := Quotas{MaxOutstanding: 1, DailyPairs: 100, PairsPerMinute: 100, InFlightTTL: 60}
+
+			v, _ := s.BeginRequest(ctx, "a1", "02aa", e.c.t.Unix(), 1, q)
+			require.Equal(t, VerdictOK, v)
+			require.NoError(t, s.EndRequest(ctx, "a1"))
+			v, _ = s.BeginRequest(ctx, "a2", "02aa", e.c.t.Unix(), 1, q)
+			require.Equal(t, VerdictOK, v, "an ended request is no longer outstanding")
+
+			// a2 commits: outstanding through its reserved row, not twice.
+			_, _ = s.Claim(ctx, cand("a2.0"), "a2", "02aa", "a.0", 0, 60)
+			_, err := s.Commit(ctx, "a2", []CommitPair{{Outpoint: "a2.0"}}, 600)
+			require.NoError(t, err)
+			q.MaxOutstanding = 2
+			v, _ = s.BeginRequest(ctx, "a3", "02aa", e.c.t.Unix(), 1, q)
+			require.Equal(t, VerdictOK, v, "a committed request counts once (reserved rows)")
+
+			// a3 never ends (a crashed draft): it stops counting after InFlightTTL.
+			v, _ = s.BeginRequest(ctx, "a4", "02aa", e.c.t.Unix(), 1, q)
+			require.Equal(t, VerdictQuota, v)
+			e.c.t = e.c.t.Add(61e9)
+			v, _ = s.BeginRequest(ctx, "a5", "02aa", e.c.t.Unix(), 1, q)
+			require.Equal(t, VerdictOK, v, "an abandoned request stops counting after InFlightTTL")
+		})
+	}
+}
+
+// The gate holds under a concurrent burst: exactly MaxOutstanding requests of
+// one requester, and exactly PairsPerMinute pairs across requesters, pass.
+// Run with -race.
+func TestQuotas_ConcurrentBurst(t *testing.T) {
+	for _, e := range openAll(t) {
+		t.Run(e.name, func(t *testing.T) {
+			ctx := context.Background()
+			burst := func(q Quotas, requester func(i int) string, prefix string) (ok, refused int) {
+				var (
+					wg sync.WaitGroup
+					mu sync.Mutex
+				)
+				for i := range 24 {
+					wg.Go(func() {
+						v, err := e.s.BeginRequest(ctx, fmt.Sprintf("%s%d", prefix, i), requester(i), e.c.t.Unix(), 1, q)
+						mu.Lock()
+						defer mu.Unlock()
+						require.NoError(t, err)
+						if v == VerdictOK {
+							ok++
+						} else {
+							refused++
+						}
+					})
+				}
+				wg.Wait()
+				return ok, refused
+			}
+
+			ok, refused := burst(Quotas{MaxOutstanding: 2, DailyPairs: 100, PairsPerMinute: 100, InFlightTTL: 60},
+				func(int) string { return "02aa" }, "same")
+			require.Equal(t, 2, ok, "MaxOutstanding holds under a burst from one requester")
+			require.Equal(t, 22, refused)
+
+			ok, _ = burst(Quotas{MaxOutstanding: 100, DailyPairs: 100, PairsPerMinute: 7, InFlightTTL: 60},
+				func(i int) string { return fmt.Sprintf("03%02x", i) }, "many")
+			require.Equal(t, 5, ok, "PairsPerMinute holds globally: 2 pairs already in flight + 5 = 7")
+		})
+	}
+}
+
+// A database created by an older keeper (fuel_requests without pairs) is
+// migrated in place on Open.
+func TestOpen_AddsPairsToOldDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.sqlite")
+	db, err := sql.Open("sqlite3", "file:"+path)
+	require.NoError(t, err)
+	_, err = db.Exec(`CREATE TABLE fuel_requests (nonce TEXT PRIMARY KEY, requester TEXT NOT NULL, ts INTEGER NOT NULL, created_at INTEGER NOT NULL);
+INSERT INTO fuel_requests VALUES ('old', '02aa', 1, 1);`)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	s, err := Open("sqlite", path, func() time.Time { return time.Unix(100, 0) })
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	v, err := s.BeginRequest(context.Background(), "new", "02aa", 100, 1, Quotas{MaxOutstanding: 1, DailyPairs: 1, PairsPerMinute: 1, InFlightTTL: 60})
+	require.NoError(t, err)
+	require.Equal(t, VerdictOK, v)
+}

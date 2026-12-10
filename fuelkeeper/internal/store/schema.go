@@ -1,14 +1,29 @@
 package store
 
-// Spec §4.4 plus three columns this implementation needs: fuel_beef (the
+// Spec §4.4 plus the columns this implementation needs: fuel_beef (the
 // proven source BEEF captured at claim, which the relink follow-up needs once
 // the row has left the toolbox basket), derivation_prefix/suffix (to sign
-// it), and pair_index (the fee output's vout inside its draft, needed by
-// /settle).
+// it), pair_index (the fee output's vout inside its draft, needed by
+// /settle), and fuel_requests.pairs (the pair count of a request that is
+// still in flight, which the quota gate counts before its rows exist).
+//
+// Columns added after the first release are also listed in addedColumns, so
+// migrate adds them to a database created by an older keeper.
+
+// addedColumn is a column CREATE TABLE IF NOT EXISTS cannot add to an
+// existing table.
+type addedColumn struct{ table, column, ddl string }
+
+var addedColumns = []addedColumn{
+	{"fuel_requests", "pairs", "pairs INTEGER NOT NULL DEFAULT 0"},
+}
+
 const schemaSQLite = `
 CREATE TABLE IF NOT EXISTS fuel_requests (
-  nonce TEXT PRIMARY KEY, requester TEXT NOT NULL, ts INTEGER NOT NULL, created_at INTEGER NOT NULL);
+  nonce TEXT PRIMARY KEY, requester TEXT NOT NULL, ts INTEGER NOT NULL, created_at INTEGER NOT NULL,
+  pairs INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS fuel_requests_requester ON fuel_requests(requester, created_at);
+CREATE INDEX IF NOT EXISTS fuel_requests_created ON fuel_requests(created_at);
 CREATE TABLE IF NOT EXISTS fuel_denylist (
   requester TEXT PRIMARY KEY, reason TEXT, outpoint TEXT, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS fuel_reservations (
@@ -29,8 +44,10 @@ CREATE INDEX IF NOT EXISTS fuel_reservations_requester ON fuel_reservations(requ
 // one query set across both engines.
 const schemaPostgres = `
 CREATE TABLE IF NOT EXISTS fuel_requests (
-  nonce TEXT PRIMARY KEY, requester TEXT NOT NULL, ts BIGINT NOT NULL, created_at BIGINT NOT NULL);
+  nonce TEXT PRIMARY KEY, requester TEXT NOT NULL, ts BIGINT NOT NULL, created_at BIGINT NOT NULL,
+  pairs INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS fuel_requests_requester ON fuel_requests(requester, created_at);
+CREATE INDEX IF NOT EXISTS fuel_requests_created ON fuel_requests(created_at);
 CREATE TABLE IF NOT EXISTS fuel_denylist (
   requester TEXT PRIMARY KEY, reason TEXT, outpoint TEXT, created_at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS fuel_reservations (

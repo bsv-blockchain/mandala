@@ -185,18 +185,18 @@ func TestQuotas(t *testing.T) {
 			ctx := context.Background()
 			s := e.s
 			q := Quotas{MaxOutstanding: 1, DailyPairs: 3, PairsPerMinute: 100}
-			v, err := s.BeginRequest(ctx, "n1", "02aa", e.c.t.Unix(), q)
+			v, err := s.BeginRequest(ctx, "n1", "02aa", e.c.t.Unix(), 1, q)
 			require.NoError(t, err)
 			require.Equal(t, VerdictOK, v)
-			v, _ = s.BeginRequest(ctx, "n1", "02aa", e.c.t.Unix(), q)
+			v, _ = s.BeginRequest(ctx, "n1", "02aa", e.c.t.Unix(), 1, q)
 			require.Equal(t, VerdictNonceUsed, v)
 			_, _ = s.Claim(ctx, cand("aa.0"), "n1", "02aa", "asset.0", 0, 60)
 			_, _ = s.Commit(ctx, "n1", []CommitPair{{Outpoint: "aa.0"}}, 600)
-			v, _ = s.BeginRequest(ctx, "n2", "02aa", e.c.t.Unix(), q)
+			v, _ = s.BeginRequest(ctx, "n2", "02aa", e.c.t.Unix(), 1, q)
 			require.Equal(t, VerdictQuota, v, "outstanding reserved drafts ≥ MaxOutstanding")
-			v, _ = s.BeginRequest(ctx, "n3", "02bb", e.c.t.Unix(), q)
+			v, _ = s.BeginRequest(ctx, "n3", "02bb", e.c.t.Unix(), 1, q)
 			require.Equal(t, VerdictOK, v, "quota is per requester")
-			v, _ = s.BeginRequest(ctx, "n4", "02cc", e.c.t.Unix(), Quotas{MaxOutstanding: 5, DailyPairs: 5, PairsPerMinute: 1})
+			v, _ = s.BeginRequest(ctx, "n4", "02cc", e.c.t.Unix(), 1, Quotas{MaxOutstanding: 5, DailyPairs: 5, PairsPerMinute: 1})
 			require.Equal(t, VerdictUnavailable, v, "global per-minute cap counts pairs created in the last minute")
 		})
 	}

@@ -208,9 +208,19 @@ func (d *Drafter) Draft(ctx context.Context, req Request) (*Response, *Refusal, 
 		return nil, refuse(CodeDenied, 403, false, "requester denied"), nil
 	}
 
+	// The size is computed before the gate so the gate can count this
+	// request's pairs while it is in flight; a too-large request is still
+	// refused after the gate (§3.1 order) and holds no pairs.
+	k, sizeErr := econ.SizeDraft(d.params, req.N, req.M)
+	inFlight := k
+	if sizeErr != nil {
+		inFlight = 0
+	}
+
 	// 2. Nonce + quotas, one serialized DB transaction.
-	verdict, err := d.st.BeginRequest(ctx, req.Nonce, requester, req.Ts, store.Quotas{
+	verdict, err := d.st.BeginRequest(ctx, req.Nonce, requester, req.Ts, inFlight, store.Quotas{
 		MaxOutstanding: d.cfg.MaxOutstanding, DailyPairs: d.cfg.DailyPairs, PairsPerMinute: d.cfg.PairsPerMinute,
+		InFlightTTL: d.cfg.ReservingTTLSeconds,
 	})
 	switch {
 	case err != nil:
@@ -224,14 +234,22 @@ func (d *Drafter) Draft(ctx context.Context, req Request) (*Response, *Refusal, 
 	case verdict != store.VerdictOK:
 		return nil, nil, fmt.Errorf("draft: unexpected quota verdict %q", verdict)
 	}
+	// The request is now in flight. Commit ends it; every other exit ends it
+	// here, so a failed draft stops counting against the quotas at once
+	// (best effort: InFlightTTL ends it otherwise).
+	committed := false
+	defer func() {
+		if !committed {
+			d.endRequest(ctx, req.Nonce)
+		}
+	}()
 
 	// 3. Size.
-	k, err := econ.SizeDraft(d.params, req.N, req.M)
-	if errors.Is(err, econ.ErrTooLarge) {
+	if errors.Is(sizeErr, econ.ErrTooLarge) {
 		return nil, refuse(CodeTooLarge, 400, false, fmt.Sprintf("draft needs more than K_MAX=%d fuel pairs", d.cfg.KMax)), nil
 	}
-	if err != nil {
-		return nil, nil, fmt.Errorf("draft: size: %w", err)
+	if sizeErr != nil {
+		return nil, nil, fmt.Errorf("draft: size: %w", sizeErr)
 	}
 
 	// 4–7. Candidates → claim → detach → verify.
@@ -290,6 +308,7 @@ func (d *Drafter) Draft(ctx context.Context, req Request) (*Response, *Refusal, 
 		release()
 		return nil, nil, fmt.Errorf("draft: commit: %w", err)
 	}
+	committed = true
 
 	identity := d.src.IdentityKeyHex()
 	feeAmount := strconv.FormatInt(fee, 10)
@@ -545,6 +564,16 @@ func (d *Drafter) releaseReserving(ctx context.Context, requestID string) {
 	defer cancel()
 	if _, err := d.st.ReleaseReserving(cctx, requestID, true); err != nil {
 		d.log.Warn("fuel draft: release failed; sweeper rule 0 will resolve the rows", "requestId", requestID, "err", err)
+	}
+}
+
+// endRequest takes the request out of flight for the quota gate. On failure
+// it keeps counting until InFlightTTL, which only refuses more, never less.
+func (d *Drafter) endRequest(ctx context.Context, requestID string) {
+	cctx, cancel := cleanupCtx(ctx)
+	defer cancel()
+	if err := d.st.EndRequest(cctx, requestID); err != nil {
+		d.log.Warn("fuel draft: could not end the request for the quota gate; it counts until the in-flight TTL", "requestId", requestID, "err", err)
 	}
 }
 

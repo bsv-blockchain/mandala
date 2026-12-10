@@ -104,10 +104,16 @@ type Reservation struct {
 
 // Quotas are the per-requester and global draft limits (spec §4.3 step 2).
 // A limit ≤ 0 refuses every request (fail closed).
+//
+// InFlightTTL (seconds) is how long an admitted request that has neither
+// committed nor ended (EndRequest) keeps counting as in flight: it bounds the
+// damage of a draft that died without cleaning up. The drafter passes the
+// reserving TTL, which already bounds how long a draft may hold fuel.
 type Quotas struct {
 	MaxOutstanding int
 	DailyPairs     int
 	PairsPerMinute int
+	InFlightTTL    int64
 }
 
 // Candidate is a fuel output that may be claimed for a draft.
@@ -210,6 +216,12 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("store: migrate lock: %w", err)
 		}
 	}
+	// Columns first: an index in the schema may name an added column.
+	for _, c := range addedColumns {
+		if err := s.addColumn(ctx, tx, c); err != nil {
+			return err
+		}
+	}
 	for _, stmt := range strings.Split(schema, ";") {
 		if stmt = strings.TrimSpace(stmt); stmt == "" {
 			continue
@@ -220,6 +232,36 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store: migrate commit: %w", err)
+	}
+	return nil
+}
+
+// addColumn adds c to its table when the table exists without it (a database
+// created by an older keeper). A missing table is left to the schema.
+func (s *Store) addColumn(ctx context.Context, tx *sql.Tx, c addedColumn) error {
+	if s.driver == DriverPostgres {
+		// No-op when the table does not exist yet or already has the column.
+		if _, err := tx.ExecContext(ctx, `DO $$ BEGIN IF to_regclass('`+c.table+`') IS NOT NULL THEN
+  ALTER TABLE `+c.table+` ADD COLUMN IF NOT EXISTS `+c.ddl+`; END IF; END $$`); err != nil {
+			return fmt.Errorf("store: migrate add %s.%s: %w", c.table, c.column, err)
+		}
+		return nil
+	}
+	var tables, cols int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, c.table).Scan(&tables); err != nil {
+		return fmt.Errorf("store: migrate inspect %s: %w", c.table, err)
+	}
+	if tables == 0 {
+		return nil
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info(?) WHERE name=?`, c.table, c.column).Scan(&cols); err != nil {
+		return fmt.Errorf("store: migrate inspect %s.%s: %w", c.table, c.column, err)
+	}
+	if cols > 0 {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE `+c.table+` ADD COLUMN `+c.ddl); err != nil {
+		return fmt.Errorf("store: migrate add %s.%s: %w", c.table, c.column, err)
 	}
 	return nil
 }
@@ -347,13 +389,29 @@ func (s *Store) exec(ctx context.Context, query string, args ...any) (int64, err
 // ---------------------------------------------------------------------------
 // §4.3 step 2: nonce + quota gate
 
+// beginRequestLock is the Postgres advisory lock key every BeginRequest takes.
+const beginRequestLock = "fuelkeeper.store.begin_request"
+
 // BeginRequest records the request nonce and applies the quotas in one
-// transaction serialized per requester (SQLite: BEGIN IMMEDIATE via the DSN;
-// Postgres: pg_advisory_xact_lock(hashtext(requester))). Any verdict other
-// than ok rolls back, so the nonce is only kept for requests that proceed.
-func (s *Store) BeginRequest(ctx context.Context, nonce, requester string, ts int64, q Quotas) (QuotaVerdict, error) {
+// transaction serialized globally (SQLite: BEGIN IMMEDIATE via the DSN;
+// Postgres: one pg_advisory_xact_lock for every requester, since the
+// per-minute cap is global). Any verdict other than ok rolls back, so the
+// nonce is only kept for requests that proceed.
+//
+// The request's rows are claimed only after this gate, so counting rows alone
+// would let a concurrent burst through before any row exists. The admitted
+// request's nonce row therefore carries its pair count, and every quota adds
+// the requests still in flight: admitted within InFlightTTL, not yet ended
+// (EndRequest) or committed (Commit ends it in the same transaction), each
+// counting as outstanding and contributing the pairs it has not claimed yet.
+// Each count is one SQL statement, so on Postgres (READ COMMITTED) a claim
+// landing mid-check cannot be missed by both halves.
+func (s *Store) BeginRequest(ctx context.Context, nonce, requester string, ts int64, pairs int, q Quotas) (QuotaVerdict, error) {
 	if nonce == "" || requester == "" {
 		return "", errors.New("store: BeginRequest needs nonce and requester")
+	}
+	if pairs < 0 {
+		return "", errors.New("store: BeginRequest needs pairs >= 0")
 	}
 	now := s.unix()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -362,12 +420,12 @@ func (s *Store) BeginRequest(ctx context.Context, nonce, requester string, ts in
 	}
 	defer func() { _ = tx.Rollback() }()
 	if s.driver == DriverPostgres {
-		if _, err := tx.ExecContext(ctx, s.q(`SELECT pg_advisory_xact_lock(hashtext(?))`), requester); err != nil {
-			return "", fmt.Errorf("store: requester lock: %w", err)
+		if _, err := tx.ExecContext(ctx, s.q(`SELECT pg_advisory_xact_lock(hashtext(?))`), beginRequestLock); err != nil {
+			return "", fmt.Errorf("store: begin-request lock: %w", err)
 		}
 	}
-	res, err := tx.ExecContext(ctx, s.q(`INSERT INTO fuel_requests(nonce, requester, ts, created_at) VALUES(?, ?, ?, ?)
-  ON CONFLICT(nonce) DO NOTHING`), nonce, requester, ts, now)
+	res, err := tx.ExecContext(ctx, s.q(`INSERT INTO fuel_requests(nonce, requester, ts, created_at, pairs) VALUES(?, ?, ?, ?, ?)
+  ON CONFLICT(nonce) DO NOTHING`), nonce, requester, ts, now, pairs)
 	if err != nil {
 		return "", fmt.Errorf("store: insert nonce: %w", err)
 	}
@@ -383,22 +441,29 @@ func (s *Store) BeginRequest(ctx context.Context, nonce, requester string, ts in
 		}
 		return c, nil
 	}
-	outstanding, err := count(`SELECT COUNT(DISTINCT request_id) FROM fuel_reservations
-  WHERE requester=? AND status='reserved' AND expires_at>?`, requester, now)
+	inFlightSince := now - q.InFlightTTL
+	outstanding, err := count(`SELECT
+  (SELECT COUNT(DISTINCT request_id) FROM fuel_reservations WHERE requester=? AND status='reserved' AND expires_at>?) +
+  (SELECT COUNT(*) FROM fuel_requests WHERE requester=? AND pairs>0 AND created_at>? AND nonce<>?)`,
+		requester, now, requester, inFlightSince, nonce)
 	if err != nil {
 		return "", err
 	}
 	if outstanding >= q.MaxOutstanding {
 		return VerdictQuota, nil
 	}
-	daily, err := count(`SELECT COUNT(*) FROM fuel_reservations WHERE requester=? AND created_at>?`, requester, now-86400)
+	daily, err := count(`SELECT
+  (SELECT COUNT(*) FROM fuel_reservations WHERE requester=? AND created_at>?) +`+unclaimedInFlight(`q.requester=? AND `),
+		requester, now-86400, requester, inFlightSince, nonce)
 	if err != nil {
 		return "", err
 	}
 	if daily >= q.DailyPairs {
 		return VerdictQuota, nil
 	}
-	perMinute, err := count(`SELECT COUNT(*) FROM fuel_reservations WHERE created_at>?`, now-60)
+	perMinute, err := count(`SELECT
+  (SELECT COUNT(*) FROM fuel_reservations WHERE created_at>?) +`+unclaimedInFlight(``),
+		now-60, inFlightSince, nonce)
 	if err != nil {
 		return "", err
 	}
@@ -409,6 +474,25 @@ func (s *Store) BeginRequest(ctx context.Context, nonce, requester string, ts in
 		return "", fmt.Errorf("store: commit: %w", err)
 	}
 	return VerdictOK, nil
+}
+
+// unclaimedInFlight is the scalar subquery summing, over the in-flight
+// requests matching filter (a condition on alias q, ending in AND, or empty),
+// the pairs each has not claimed a row for yet. Its placeholders, after
+// filter's own: the in-flight cutoff, then the nonce to exclude.
+func unclaimedInFlight(filter string) string {
+	return `
+  (SELECT CAST(COALESCE(SUM(CASE WHEN u.pairs > u.claimed THEN u.pairs - u.claimed ELSE 0 END), 0) AS BIGINT) FROM
+    (SELECT q.pairs AS pairs, (SELECT COUNT(*) FROM fuel_reservations f WHERE f.request_id=q.nonce) AS claimed
+     FROM fuel_requests q WHERE ` + filter + `q.pairs>0 AND q.created_at>? AND q.nonce<>?) u)`
+}
+
+// EndRequest takes an admitted request out of flight (BeginRequest): its
+// unclaimed pairs stop counting, and it is no longer outstanding unless it
+// has reserved rows. The drafter calls it on every path that did not commit.
+func (s *Store) EndRequest(ctx context.Context, nonce string) error {
+	_, err := s.exec(ctx, `UPDATE fuel_requests SET pairs=0 WHERE nonce=?`, nonce)
+	return err
 }
 
 // ---------------------------------------------------------------------------
@@ -535,6 +619,10 @@ func (s *Store) Commit(ctx context.Context, requestID string, pairs []CommitPair
 		if n != 1 {
 			return 0, ErrCommitConflict
 		}
+	}
+	// The request's reserved rows now carry its quota weight: end it.
+	if _, err := tx.ExecContext(ctx, s.q(`UPDATE fuel_requests SET pairs=0 WHERE nonce=?`), requestID); err != nil {
+		return 0, fmt.Errorf("store: commit end request: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("store: commit: %w", err)
