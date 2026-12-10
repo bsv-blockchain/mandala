@@ -13,7 +13,7 @@ const pkgOf = (name: string): { version: string } =>
 const sdkPkg = pkgOf('@bsv/sdk'), tplPkg = pkgOf('@bsv/templates'), libPkg = pkgOf('@bsv/mandala')
 const ID = 'a'.repeat(64) + '_0'
 it('resolves the published stack', () => {
-  expect(sdkPkg.version).toBe('4.0.1'); expect(tplPkg.version).toMatch(/^2\.2\./); expect(libPkg.version).toBe('0.5.0')
+  expect(sdkPkg.version).toBe('4.0.1'); expect(tplPkg.version).toMatch(/^2\.2\./); expect(libPkg.version).toBe('0.6.0')
 })
 it('locks exactly one @bsv/sdk (npm ^4.0.0) and one @bsv/templates (npm ^2.2.0) (contract §9)', () => {
   const read = (rel: string) => JSON.parse(readFileSync(new URL(rel, import.meta.url), 'utf8'))
