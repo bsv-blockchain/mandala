@@ -53,11 +53,13 @@ Requires Docker. Generate the overlay's identity key and configure it:
 ```bash
 cd overlay-go
 cp .env.example .env
-openssl rand -hex 32
+openssl rand -hex 32   # -> SERVER_PRIVATE_KEY
+openssl rand -hex 24   # -> MONGO_INITDB_ROOT_PASSWORD
 ```
 
-Paste the output into `.env` as `SERVER_PRIVATE_KEY`. Then start the overlay
-and MongoDB:
+Paste the outputs into `.env` as `SERVER_PRIVATE_KEY` and
+`MONGO_INITDB_ROOT_PASSWORD` (compose refuses to start without the password).
+Then start the overlay and MongoDB:
 
 ```bash
 docker compose up --build
@@ -65,6 +67,10 @@ docker compose up --build
 
 The boot log line `mandala overlay-go: ... identity=<pubkey>` prints the
 overlay's identity public key; save it for step 2.
+
+MongoDB runs with authentication and is not published on any host port; only
+the overlay reaches it over the compose network. Inspect it with
+`docker compose exec mongodb mongosh -u mandala -p`.
 
 Verify it's running:
 
@@ -244,6 +250,15 @@ cd app && npm run test        # component, lib and flow tests (Vitest)
 cd overlay-go && go test ./... # overlay (Mongo-backed tests skip without a local mongod)
 ```
 
+The overlay's Mongo-backed tests use an unauthenticated MongoDB at
+`localhost:27017` (the compose stack's MongoDB is neither published nor
+unauthenticated, so it does not serve them). Start a throwaway one bound to
+loopback only, and check `go test -v ./...` prints no `--- SKIP` lines:
+
+```bash
+docker run -d --rm --name mandala-test-mongo -p 127.0.0.1:27017:27017 mongo:7
+```
+
 Both suites must pass. Typecheck the app with `npx tsc --noEmit`.
 
 ---
@@ -258,7 +273,9 @@ See `overlay-go/.env.example` for every option. Required:
 NODE_NAME=mandala
 SERVER_PRIVATE_KEY=<openssl rand -hex 32>
 HOSTING_URL=http://localhost:8081
-MONGO_URL=mongodb://mongodb:27017/mandala
+MONGO_INITDB_ROOT_USERNAME=mandala
+MONGO_INITDB_ROOT_PASSWORD=<openssl rand -hex 24>   # compose builds MONGO_URL from these two
+MONGO_URL=mongodb://mongodb:27017/mandala           # read only outside compose
 NETWORK=test                # or main
 # Optional — makes the overlay a full network participant (broadcast + SPV):
 # ARCADE_URL=<arcade host>
@@ -301,6 +318,11 @@ VITE_MESSAGEBOX_URL=https://messagebox.babbage.systems
 - Check `docker compose logs mongodb` for MongoDB errors.
 - Verify `.env` has the correct `SERVER_PRIVATE_KEY` (no leading/trailing whitespace).
 - Clear volumes: `docker compose down -v && docker compose up --build`.
+- `Authentication failed` / `requires authentication` from MongoDB: the root
+  user is created only when the `mongo-data` volume is first initialised, so a
+  volume from before authentication was enabled (or created with another
+  password) does not match `.env`. Remove it with `docker compose down -v`
+  (this deletes its data).
 
 ### App won't connect to overlay
 

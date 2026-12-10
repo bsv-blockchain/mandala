@@ -3,22 +3,34 @@
 # via internal/mandala) — no SQLite, MySQL or Postgres, and no data volume on
 # the overlay container itself.
 #
-#   cp .env.example .env   # set SERVER_PRIVATE_KEY (openssl rand -hex 32)
+#   cp .env.example .env   # set SERVER_PRIVATE_KEY (openssl rand -hex 32) and
+#                          # MONGO_INITDB_ROOT_PASSWORD (openssl rand -hex 24)
 #   docker compose up --build
+#
+# MongoDB runs with authentication and publishes NO host port: only the
+# overlay reaches it, over the compose network, with the root credentials from
+# .env (MONGO_URL below is built from them and overrides the one in .env).
+# Docker-published ports bypass host firewalls such as ufw, so never add a
+# 27017 mapping here; use `docker compose exec mongodb mongosh -u <user> -p`
+# to inspect the data. The credentials take effect only when the mongo-data
+# volume is first created: a volume from an older, unauthenticated stack must
+# be removed (`docker compose down -v`, which deletes its data) first.
 #
 # Serves on host port 8081 (HOSTING_URL in .env.example, VITE_OVERLAY_URL in
 # app/.env.example). The boot log prints `identity=<pubkey>` — that is the
 # app's VITE_OVERLAY_IDENTITY_KEY.
 services:
   mongodb:
-    image: mongo:7
-    ports: ["27017:27017"]
+    image: mongo:7@sha256:9cd8fe3671ece58fce719a18daf16aab516a971f5f5ba59bed330ae10778c20f
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_INITDB_ROOT_USERNAME:?set MONGO_INITDB_ROOT_USERNAME in .env}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_INITDB_ROOT_PASSWORD:?set MONGO_INITDB_ROOT_PASSWORD in .env}
     volumes: ["mongo-data:/data/db"]
   overlay-go:
     build: .
     env_file: .env
     environment:
-      MONGO_URL: mongodb://mongodb:27017/mandala
+      MONGO_URL: mongodb://${MONGO_INITDB_ROOT_USERNAME}:${MONGO_INITDB_ROOT_PASSWORD}@mongodb:27017/mandala?authSource=admin
     ports: ["8081:8080"]
     depends_on: ["mongodb"]
     # Graceful shutdown waits up to 10s (cmd/overlay/main.go shutdownTimeout);

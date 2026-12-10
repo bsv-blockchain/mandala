@@ -2,18 +2,26 @@
 # deployed stack. The default stack is overlay-go/docker-compose.yml (Go +
 # MongoDB only). This TS engine additionally keeps its outputs in SQLite
 # (SQLITE_FILE on the overlay-data volume). Both stacks use the same Mongo db
-# name (`${NODE_NAME}_lookup_services`) and host port 27017, so bring only one
-# up; against a shared Mongo, never run app traffic through both.
+# name (`${NODE_NAME}_lookup_services`), so against a shared Mongo never run
+# app traffic through both.
+#
+# MongoDB runs with authentication (MONGO_INITDB_ROOT_* from .env) and
+# publishes no host port; MONGO_URL below is built from those credentials and
+# overrides the one in .env. Docker-published ports bypass host firewalls such
+# as ufw, so never add a 27017 mapping here. The credentials take effect only
+# when the mongo-data volume is first created.
 services:
   mongodb:
-    image: mongo:7
-    ports: ["27017:27017"]
+    image: mongo:7@sha256:9cd8fe3671ece58fce719a18daf16aab516a971f5f5ba59bed330ae10778c20f
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_INITDB_ROOT_USERNAME:?set MONGO_INITDB_ROOT_USERNAME in .env}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_INITDB_ROOT_PASSWORD:?set MONGO_INITDB_ROOT_PASSWORD in .env}
     volumes: ["mongo-data:/data/db"]
   overlay:
     build: .
     env_file: .env
     environment:
-      MONGO_URL: mongodb://mongodb:27017/mandala
+      MONGO_URL: mongodb://${MONGO_INITDB_ROOT_USERNAME}:${MONGO_INITDB_ROOT_PASSWORD}@mongodb:27017/mandala?authSource=admin
     ports: ["8080:8080"]
     volumes: ["overlay-data:/data"]
     depends_on: ["mongodb"]
