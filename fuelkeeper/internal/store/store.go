@@ -115,10 +115,11 @@ type Reservation struct {
 // damage of a draft that died without cleaning up. The drafter passes the
 // reserving TTL, which already bounds how long a draft may hold fuel.
 type Quotas struct {
-	MaxOutstanding int
-	DailyPairs     int
-	PairsPerMinute int
-	InFlightTTL    int64
+	MaxOutstanding   int
+	DailyPairs       int
+	PairsPerMinute   int
+	GlobalDailyPairs int
+	InFlightTTL      int64
 }
 
 // Candidate is a fuel output that may be claimed for a draft.
@@ -473,6 +474,15 @@ func (s *Store) BeginRequest(ctx context.Context, nonce, requester string, ts in
 		return "", err
 	}
 	if perMinute >= q.PairsPerMinute {
+		return VerdictUnavailable, nil
+	}
+	globalDaily, err := count(`SELECT
+  (SELECT COUNT(*) FROM fuel_reservations WHERE created_at>?) +`+unclaimedInFlight(``),
+		now-86400, inFlightSince, nonce)
+	if err != nil {
+		return "", err
+	}
+	if globalDaily >= q.GlobalDailyPairs {
 		return VerdictUnavailable, nil
 	}
 	if err := tx.Commit(); err != nil {

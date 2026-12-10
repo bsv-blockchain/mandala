@@ -121,3 +121,26 @@ func TestLoad_FuelAndIssuerKeys(t *testing.T) {
 	require.Equal(t, testFuelKey, cfg.FuelRootKeyHex)
 	require.Equal(t, pubHex(t, testIssuerKey), cfg.IssuerIdentityKey, "canonical lowercase compressed form")
 }
+
+func TestLoad_SybilBounds(t *testing.T) {
+	cfg, err := Load(env(minimal()))
+	require.NoError(t, err)
+	require.Equal(t, 2000, cfg.GlobalDailyPairs)
+	require.Empty(t, cfg.RequesterAllowlist, "no allowlist: any signed requester")
+	require.True(t, cfg.AllowsRequester(pubHex(t, testIssuerKey)))
+
+	m := minimal()
+	a, b := pubHex(t, testIssuerKey), pubHex(t, testFuelKey)
+	m["FUEL_REQUESTER_ALLOWLIST"] = strings.ToUpper(a) + ", " + b
+	m["FUEL_GLOBAL_DAILY_PAIRS"] = "50"
+	cfg, err = Load(env(m))
+	require.NoError(t, err)
+	require.Equal(t, 50, cfg.GlobalDailyPairs)
+	require.Equal(t, []string{a, b}, cfg.RequesterAllowlist, "canonical lowercase")
+	require.True(t, cfg.AllowsRequester(a))
+	require.False(t, cfg.AllowsRequester("02"+strings.Repeat("11", 32)))
+
+	m["FUEL_REQUESTER_ALLOWLIST"] = "nope"
+	_, err = Load(env(m))
+	require.ErrorContains(t, err, "FUEL_REQUESTER_ALLOWLIST")
+}

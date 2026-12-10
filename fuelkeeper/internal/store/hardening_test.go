@@ -21,7 +21,7 @@ func TestQuotas_InFlightRequestsCount(t *testing.T) {
 			ctx := context.Background()
 			s, now := e.s, e.c.t.Unix()
 
-			q := Quotas{MaxOutstanding: 1, DailyPairs: 100, PairsPerMinute: 100, InFlightTTL: 60}
+			q := Quotas{MaxOutstanding: 1, DailyPairs: 100, PairsPerMinute: 100, GlobalDailyPairs: 1000, InFlightTTL: 60}
 			v, err := s.BeginRequest(ctx, "o1", "02aa", now, 1, q)
 			require.NoError(t, err)
 			require.Equal(t, VerdictOK, v)
@@ -29,7 +29,7 @@ func TestQuotas_InFlightRequestsCount(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, VerdictQuota, v, "an admitted request with no rows yet is outstanding")
 
-			q = Quotas{MaxOutstanding: 100, DailyPairs: 3, PairsPerMinute: 100, InFlightTTL: 60}
+			q = Quotas{MaxOutstanding: 100, DailyPairs: 3, PairsPerMinute: 100, GlobalDailyPairs: 1000, InFlightTTL: 60}
 			v, _ = s.BeginRequest(ctx, "d1", "02bb", now, 3, q)
 			require.Equal(t, VerdictOK, v)
 			v, _ = s.BeginRequest(ctx, "d2", "02bb", now, 1, q)
@@ -43,7 +43,7 @@ func TestQuotas_InFlightRequestsCount(t *testing.T) {
 			v, _ = s.BeginRequest(ctx, "d3", "02bb", now, 1, q)
 			require.Equal(t, VerdictOK, v, "3 pairs in flight (1 claimed + 2 pending) < 4")
 
-			q = Quotas{MaxOutstanding: 100, DailyPairs: 100, PairsPerMinute: 6, InFlightTTL: 60}
+			q = Quotas{MaxOutstanding: 100, DailyPairs: 100, PairsPerMinute: 6, GlobalDailyPairs: 1000, InFlightTTL: 60}
 			// In flight now: o1 (1) + d1 (3, one claimed) + d3 (1) = 5.
 			v, _ = s.BeginRequest(ctx, "m1", "02cc", now, 1, q)
 			require.Equal(t, VerdictOK, v, "5 < 6")
@@ -60,7 +60,7 @@ func TestQuotas_InFlightEnds(t *testing.T) {
 		t.Run(e.name, func(t *testing.T) {
 			ctx := context.Background()
 			s := e.s
-			q := Quotas{MaxOutstanding: 1, DailyPairs: 100, PairsPerMinute: 100, InFlightTTL: 60}
+			q := Quotas{MaxOutstanding: 1, DailyPairs: 100, PairsPerMinute: 100, GlobalDailyPairs: 1000, InFlightTTL: 60}
 
 			v, _ := s.BeginRequest(ctx, "a1", "02aa", e.c.t.Unix(), 1, q)
 			require.Equal(t, VerdictOK, v)
@@ -115,12 +115,12 @@ func TestQuotas_ConcurrentBurst(t *testing.T) {
 				return ok, refused
 			}
 
-			ok, refused := burst(Quotas{MaxOutstanding: 2, DailyPairs: 100, PairsPerMinute: 100, InFlightTTL: 60},
+			ok, refused := burst(Quotas{MaxOutstanding: 2, DailyPairs: 100, PairsPerMinute: 100, GlobalDailyPairs: 1000, InFlightTTL: 60},
 				func(int) string { return "02aa" }, "same")
 			require.Equal(t, 2, ok, "MaxOutstanding holds under a burst from one requester")
 			require.Equal(t, 22, refused)
 
-			ok, _ = burst(Quotas{MaxOutstanding: 100, DailyPairs: 100, PairsPerMinute: 7, InFlightTTL: 60},
+			ok, _ = burst(Quotas{MaxOutstanding: 100, DailyPairs: 100, PairsPerMinute: 7, GlobalDailyPairs: 1000, InFlightTTL: 60},
 				func(i int) string { return fmt.Sprintf("03%02x", i) }, "many")
 			require.Equal(t, 5, ok, "PairsPerMinute holds globally: 2 pairs already in flight + 5 = 7")
 		})
@@ -141,7 +141,7 @@ INSERT INTO fuel_requests VALUES ('old', '02aa', 1, 1);`)
 	s, err := Open("sqlite", path, func() time.Time { return time.Unix(100, 0) })
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
-	v, err := s.BeginRequest(context.Background(), "new", "02aa", 100, 1, Quotas{MaxOutstanding: 1, DailyPairs: 1, PairsPerMinute: 1, InFlightTTL: 60})
+	v, err := s.BeginRequest(context.Background(), "new", "02aa", 100, 1, Quotas{MaxOutstanding: 1, DailyPairs: 1, PairsPerMinute: 1, GlobalDailyPairs: 1000, InFlightTTL: 60})
 	require.NoError(t, err)
 	require.Equal(t, VerdictOK, v)
 }
@@ -193,7 +193,7 @@ func TestPruneRequests(t *testing.T) {
 		t.Run(e.name, func(t *testing.T) {
 			ctx := context.Background()
 			s := e.s
-			q := Quotas{MaxOutstanding: 10, DailyPairs: 10, PairsPerMinute: 10, InFlightTTL: 60}
+			q := Quotas{MaxOutstanding: 10, DailyPairs: 10, PairsPerMinute: 10, GlobalDailyPairs: 1000, InFlightTTL: 60}
 			t0 := e.c.t
 			v, _ := s.BeginRequest(ctx, "old", "02aa", t0.Unix(), 1, q)
 			require.Equal(t, VerdictOK, v)
@@ -210,6 +210,30 @@ func TestPruneRequests(t *testing.T) {
 			require.Equal(t, VerdictNonceUsed, v, "a nonce inside the window is kept")
 			v, _ = s.BeginRequest(ctx, "future", "02aa", e.c.t.Unix(), 1, q)
 			require.Equal(t, VerdictNonceUsed, v, "a future-dated nonce is kept")
+		})
+	}
+}
+
+// GlobalDailyPairs caps pairs across every requester over 24 h, counting
+// in-flight requests like the other quotas: a swarm of fresh keys, each
+// under its own DailyPairs, cannot drain more than the cap per day.
+func TestQuotas_GlobalDailyCap(t *testing.T) {
+	for _, e := range openAll(t) {
+		t.Run(e.name, func(t *testing.T) {
+			ctx := context.Background()
+			s := e.s
+			q := Quotas{MaxOutstanding: 9, DailyPairs: 9, PairsPerMinute: 100, GlobalDailyPairs: 3, InFlightTTL: 60}
+			_, _ = s.Claim(ctx, cand("g0.0"), "g0", "02a0", "a.0", 0, 60) // one claimed pair
+			v, err := s.BeginRequest(ctx, "g1", "02a1", e.c.t.Unix(), 1, q)
+			require.NoError(t, err)
+			require.Equal(t, VerdictOK, v)
+			e.c.t = e.c.t.Add(2 * 3600e9) // per-minute window long gone; in-flight g1 expired
+			v, _ = s.BeginRequest(ctx, "g2", "02a2", e.c.t.Unix(), 1, q)
+			require.Equal(t, VerdictOK, v, "1 claimed pair in the last 24 h < 3")
+			v, _ = s.BeginRequest(ctx, "g3", "02a3", e.c.t.Unix(), 1, q)
+			require.Equal(t, VerdictOK, v, "1 claimed + 1 in flight < 3")
+			v, _ = s.BeginRequest(ctx, "g4", "02a4", e.c.t.Unix(), 1, q)
+			require.Equal(t, VerdictUnavailable, v, "1 claimed + 2 in flight = 3")
 		})
 	}
 }

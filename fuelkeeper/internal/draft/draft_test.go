@@ -743,3 +743,21 @@ func TestDraft_FailedDraftEndsInFlight(t *testing.T) {
 	require.Nil(t, ref, "the failed draft must not hold the requester's only outstanding slot")
 	require.NotNil(t, res)
 }
+
+// FUEL_REQUESTER_ALLOWLIST limits drafts to listed requesters: a fresh key,
+// however well signed, is ineligible.
+func TestDraft_RequesterAllowlist(t *testing.T) {
+	listedPW, listed := newRequester(t)
+	h := newHarness(t, 4, "FUEL_REQUESTER_ALLOWLIST", listed)
+	_, ref, err := h.d.Draft(context.Background(), h.request(t, 1, 3, 0x70))
+	require.NoError(t, err)
+	require.NotNil(t, ref, "an unlisted requester is refused")
+	require.Equal(t, CodeIneligible, ref.Code)
+	wire(t, ref)
+
+	h.reqPW, h.reqHex = listedPW, listed
+	res, ref, err := h.d.Draft(context.Background(), h.request(t, 1, 3, 0x71))
+	require.NoError(t, err)
+	require.Nil(t, ref, "a listed requester drafts")
+	require.NotNil(t, res)
+}

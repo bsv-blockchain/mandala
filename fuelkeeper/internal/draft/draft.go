@@ -188,6 +188,9 @@ func (d *Drafter) Draft(ctx context.Context, req Request) (*Response, *Refusal, 
 	if !d.cfg.AllowsAsset(req.AssetID) {
 		return nil, ineligible("asset is not fuel-eligible"), nil
 	}
+	if !d.cfg.AllowsRequester(requester) {
+		return nil, ineligible("requester is not on the fuel allowlist"), nil
+	}
 	if req.FeeRatePerKb < 1 {
 		return nil, ineligible("asset has no feeRatePerKb"), nil
 	}
@@ -220,7 +223,7 @@ func (d *Drafter) Draft(ctx context.Context, req Request) (*Response, *Refusal, 
 	// 2. Nonce + quotas, one serialized DB transaction.
 	verdict, err := d.st.BeginRequest(ctx, req.Nonce, requester, req.Ts, inFlight, store.Quotas{
 		MaxOutstanding: d.cfg.MaxOutstanding, DailyPairs: d.cfg.DailyPairs, PairsPerMinute: d.cfg.PairsPerMinute,
-		InFlightTTL: d.cfg.ReservingTTLSeconds,
+		GlobalDailyPairs: d.cfg.GlobalDailyPairs, InFlightTTL: d.cfg.ReservingTTLSeconds,
 	})
 	switch {
 	case err != nil:

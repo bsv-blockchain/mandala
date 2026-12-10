@@ -187,7 +187,7 @@ func TestBeginRequestRefusalDoesNotBurnNonce(t *testing.T) {
 			v, err := e.s.BeginRequest(ctx, "n1", "02aa", 1, 1, Quotas{})
 			require.NoError(t, err)
 			require.Equal(t, VerdictQuota, v, "zero limits fail closed")
-			v, err = e.s.BeginRequest(ctx, "n1", "02aa", 1, 1, Quotas{MaxOutstanding: 1, DailyPairs: 1, PairsPerMinute: 1})
+			v, err = e.s.BeginRequest(ctx, "n1", "02aa", 1, 1, Quotas{MaxOutstanding: 1, DailyPairs: 1, PairsPerMinute: 1, GlobalDailyPairs: 1000})
 			require.NoError(t, err)
 			require.Equal(t, VerdictOK, v)
 		})

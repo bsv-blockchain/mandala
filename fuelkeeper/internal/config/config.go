@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -43,6 +44,14 @@ type Config struct {
 	MaxOutstanding      int
 	DailyPairs          int
 	PairsPerMinute      int
+	// GlobalDailyPairs caps pairs over 24 h across every requester. The fuel
+	// is a bearer instrument and any fresh keypair passes the signed-request
+	// check, so per-requester quotas alone do not bound a sybil drain.
+	GlobalDailyPairs int
+	// RequesterAllowlist, when non-empty, is the only requesters (canonical
+	// lowercase compressed keys) that may draft: a stand-in for the overlay
+	// registry gate the design assumed and that was never built.
+	RequesterAllowlist []string
 
 	OverlayURL        string
 	OverlayAdminToken string
@@ -64,6 +73,12 @@ type Config struct {
 }
 
 var assetIDRe = regexp.MustCompile(`^[0-9a-f]{64}\.[0-9]+$`)
+
+// AllowsRequester reports whether requester (canonical lowercase compressed
+// hex) may draft: anyone when RequesterAllowlist is empty.
+func (c Config) AllowsRequester(requester string) bool {
+	return len(c.RequesterAllowlist) == 0 || slices.Contains(c.RequesterAllowlist, requester)
+}
 
 // AllowsAsset reports whether assetId is on the operator allowlist (§2.1).
 func (c Config) AllowsAsset(assetID string) bool {
@@ -166,6 +181,20 @@ func Load(getenv func(string) string) (Config, error) {
 	c.MaxOutstanding = intOr(getenv, "FUEL_MAX_OUTSTANDING", 2, &errs)
 	c.DailyPairs = intOr(getenv, "FUEL_DAILY_PAIRS", 20, &errs)
 	c.PairsPerMinute = intOr(getenv, "FUEL_PAIRS_PER_MIN", 60, &errs)
+	c.GlobalDailyPairs = intOr(getenv, "FUEL_GLOBAL_DAILY_PAIRS", 2000, &errs)
+	for _, raw := range strings.Split(getenv("FUEL_REQUESTER_ALLOWLIST"), ",") {
+		k := strings.TrimSpace(raw)
+		if k == "" {
+			continue
+		}
+		b, err := hex.DecodeString(k)
+		pub, perr := ec.PublicKeyFromBytes(b)
+		if err != nil || len(b) != 33 || perr != nil {
+			fail("FUEL_REQUESTER_ALLOWLIST: %q is not a compressed public key", k)
+			continue
+		}
+		c.RequesterAllowlist = append(c.RequesterAllowlist, pub.ToDERHex())
+	}
 	c.OverlayURL = strings.TrimRight(getenv("FK_OVERLAY_URL"), "/")
 	c.OverlayAdminToken = getenv("FK_OVERLAY_ADMIN_TOKEN")
 

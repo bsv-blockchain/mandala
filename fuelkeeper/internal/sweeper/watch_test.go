@@ -116,7 +116,7 @@ func TestRule2_UncommittedRowIsNotWatched(t *testing.T) {
 func TestPrune_OldNoncesAreDeleted(t *testing.T) {
 	e := newEnv(t)
 	e.sw = New(e.st, e.src, e.chk, e.ov, e.c.now, e.logger(), WithPoolWatch(poolBasket, 0, 60, 1000), WithRequestPrune(10*time.Minute))
-	q := store.Quotas{MaxOutstanding: 9, DailyPairs: 9, PairsPerMinute: 9, InFlightTTL: 60}
+	q := store.Quotas{MaxOutstanding: 9, DailyPairs: 9, PairsPerMinute: 9, GlobalDailyPairs: 1000, InFlightTTL: 60}
 	v, err := e.st.BeginRequest(e.ctx, "n-old", requester(t), e.c.now().Unix(), 1, q)
 	require.NoError(t, err)
 	require.Equal(t, store.VerdictOK, v)
