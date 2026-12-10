@@ -306,3 +306,136 @@ func TestKYCClaimTakeOverAndRelease(t *testing.T) {
 		t.Fatal("the claimant's release kept the claim")
 	}
 }
+
+// S18 review P1-1: the claimant re-claiming (a resubmit of its deploy) refreshes the claim, so a
+// rival cannot take over a claim whose deploy is being admitted right now.
+func TestKYCReclaimByTheClaimantRefreshesItsClaim(t *testing.T) {
+	st, db, ctx := kycStore(t)
+	if _, _, err := st.ClaimKYCRegistry(ctx, kycTokenA); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour).UTC()
+	if _, err := db.Collection(KYCRegistryCollection).UpdateOne(ctx, bson.D{{Key: "_id", Value: kycMetaID}},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "createdAt", Value: old}}}}); err != nil {
+		t.Fatal(err)
+	}
+	claimant, at, err := st.ClaimKYCRegistry(ctx, kycTokenA)
+	if err != nil || claimant != kycTokenA || time.Since(at) > time.Minute {
+		t.Fatalf("re-claim = %q %v %v; want A's claim refreshed", claimant, at, err)
+	}
+	if moved, err := st.TakeOverKYCRegistryClaim(ctx, kycTokenA, kycTokenB, time.Now().Add(-time.Minute)); err != nil || moved {
+		t.Fatalf("takeover after the refresh = %v, %v; want refused", moved, err)
+	}
+	if claimant, at2, _ := st.ClaimKYCRegistry(ctx, kycTokenB); claimant != kycTokenA || !at2.Equal(at) {
+		t.Fatalf("a rival's claim moved or refreshed A's claim: %q %v", claimant, at2)
+	}
+}
+
+// S18 review P1-3: a row folded before the prior stack existed has unknown history. Reverting the
+// action it carries leaves it (and logs), never deletes it; a row written now carries prior: [].
+func TestKYCRevertLeavesAPreUpgradeRow(t *testing.T) {
+	st, db, ctx := kycStore(t)
+	holder, receiver := mandalatest.Holder.Identity, mandalatest.Receiver.Identity
+	tx3 := strings.Repeat("e5", 32)
+	if _, err := db.Collection(KYCRegistryCollection).InsertOne(ctx, bson.D{
+		{Key: "identityKey", Value: holder}, {Key: "status", Value: "revoked"}, {Key: "txid", Value: kycTx2},
+		{Key: "outputIndex", Value: 0}, {Key: "admitSeq", Value: int64(1)}, {Key: "createdAt", Value: time.Now().UTC()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RevertKYCByTxid(ctx, kycTx2); err != nil {
+		t.Fatal(err)
+	}
+	want := KYCRow{IdentityKey: holder, Status: "revoked", Txid: kycTx2, AdmitSeq: 1}
+	if rows, _ := st.ListKYC(ctx); len(rows) != 1 || rows[0] != want {
+		t.Fatalf("rows = %+v, want the pre-upgrade row left as %+v", rows, want)
+	}
+	if err := st.ApplyKYC(ctx, holder, "admitted", tx3, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RevertKYCByTxid(ctx, tx3); err != nil {
+		t.Fatal(err)
+	}
+	if rows, _ := st.ListKYC(ctx); len(rows) != 1 || rows[0] != want {
+		t.Fatalf("after reverting the post-upgrade action: %+v, want %+v", rows, want)
+	}
+	if err := st.RevertKYCByTxid(ctx, kycTx2); err != nil {
+		t.Fatal(err)
+	}
+	if rows, _ := st.ListKYC(ctx); len(rows) != 1 || rows[0] != want {
+		t.Fatalf("a reverted pre-upgrade bottom deleted the row: %+v", rows)
+	}
+
+	if err := st.ApplyKYC(ctx, receiver, "admitted", kycTx1, 0); err != nil {
+		t.Fatal(err)
+	}
+	var raw bson.M
+	if err := db.Collection(KYCRegistryCollection).FindOne(ctx, bson.D{{Key: "identityKey", Value: receiver}}).Decode(&raw); err != nil {
+		t.Fatal(err)
+	}
+	if prior, ok := raw["prior"].(bson.A); !ok || len(prior) != 0 {
+		t.Fatalf("a new row's prior = %#v, want []", raw["prior"])
+	}
+}
+
+// S18 review P2-9: two first actions for one identity folding at once both land on the stack: the
+// row carries one, and its prior the other.
+func TestKYCConcurrentFirstActionsKeepBothInTheStack(t *testing.T) {
+	for round := 0; round < 5; round++ {
+		st, db, ctx := kycStore(t)
+		holder := mandalatest.Holder.Identity
+		var wg sync.WaitGroup
+		for _, tx := range []string{kycTx1, kycTx2} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := st.ApplyKYC(ctx, holder, "admitted", tx, 0); err != nil {
+					t.Error(err)
+				}
+			}()
+		}
+		wg.Wait()
+		var row struct {
+			Txid  string     `bson:"txid"`
+			Prior []kycPrior `bson:"prior"`
+		}
+		if err := db.Collection(KYCRegistryCollection).FindOne(ctx, bson.D{{Key: "identityKey", Value: holder}}).Decode(&row); err != nil {
+			t.Fatal(err)
+		}
+		if len(row.Prior) != 1 || row.Prior[0].Txid == row.Txid {
+			t.Fatalf("round %d: row %s with prior %+v, want the other action on the stack", round, row.Txid, row.Prior)
+		}
+	}
+}
+
+// S18 review P1-2: retiring the claimed registry deploy retires the registry: every identity row
+// (only the claimed chain folds) goes and the claim is released. Another token's retire moves nothing.
+func TestKYCRetireRegistryDeletesItsRowsAndReleasesTheClaim(t *testing.T) {
+	st, _, ctx := kycStore(t)
+	if _, err := st.ClaimKYCRegistryTokenID(ctx, kycTokenA); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{mandalatest.Holder.Identity, mandalatest.Receiver.Identity} {
+		if err := st.ApplyKYC(ctx, key, "admitted", kycTx1, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.RetireKYCRegistry(ctx, kycTokenB); err != nil {
+		t.Fatal(err)
+	}
+	if rows, _ := st.ListKYC(ctx); len(rows) != 2 {
+		t.Fatalf("another token's retire moved rows: %+v", rows)
+	}
+	if err := st.RetireKYCRegistry(ctx, kycTokenA); err != nil {
+		t.Fatal(err)
+	}
+	if rows, _ := st.ListKYC(ctx); len(rows) != 0 {
+		t.Fatalf("rows after the registry's retire = %+v", rows)
+	}
+	if active, _ := st.KYCActive(ctx); active {
+		t.Fatal("membership still active with no registry")
+	}
+	if _, ok, _ := st.KYCRegistryTokenID(ctx); ok {
+		t.Fatal("claim kept")
+	}
+}

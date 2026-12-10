@@ -71,7 +71,8 @@ func asLive(e *RejectError) *RejectError {
 
 // The catalogue: one constructor per TS Reasons key (ts-stack 37468f290
 // packages/overlays/topics/src/mandala/reject.ts:83-148; fact base ts-layers §8),
-// plus the Go-only rInputSpent. Every Reason is a cross-engine contract: never
+// plus the Go-only rInputSpent, rFreezeReissued, rDuplicateInput, rAuthorityHolder,
+// rTwoAuthorities and rRegistryClaimPending. Every Reason is a cross-engine contract: never
 // reword. *big.Int amounts print via String(), so a negative delta prints "-40".
 
 func rInvalidTokenOutput(i uint32, detail string) *RejectError {
@@ -254,6 +255,10 @@ func rNotMember(key string) *RejectError {
 
 func rRegistryExists() *RejectError {
 	return newReject(CodeShape, "%s: registration chain already exists; register is genesis-only", kycRegistryLabel)
+}
+
+func rRegistryClaimPending(claimant string) *RejectError {
+	return asLive(newReject(CodeUnavailable, "the registry claim of %s is pending; retry", claimant))
 }
 
 func rRegistryValue(i uint32) *RejectError {

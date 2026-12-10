@@ -255,6 +255,9 @@ func TestRetireOutputsDebitsOnceRevertsKYCAndReleasesTheClaim(t *testing.T) {
 	if _, err := st.ClaimKYCRegistryTokenID(ctx, tok); err != nil {
 		t.Fatal(err)
 	}
+	if err := st.ApplyKYC(ctx, mandalatest.Receiver.Identity, "admitted", refoldTx(0x82), 0); err != nil { // a later action of the chain
+		t.Fatal(err)
+	}
 
 	n, err := RetireOutputs(ctx, st, tx)
 	if err != nil || n != 2 {
@@ -277,6 +280,9 @@ func TestRetireOutputsDebitsOnceRevertsKYCAndReleasesTheClaim(t *testing.T) {
 	}
 	if _, ok, _ := st.KYCRegistryTokenID(ctx); ok {
 		t.Fatal("the registry claim of the retired deploy was kept")
+	}
+	if active, _ := st.KYCActive(ctx); active {
+		t.Fatal("the retired registry's identity rows were kept")
 	}
 	for i := 0; i < 2; i++ {
 		if bal, _ := st.GetBalance(ctx, holder); bal.Cmp(amt(0)) != 0 {

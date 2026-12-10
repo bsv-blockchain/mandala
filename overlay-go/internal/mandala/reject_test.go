@@ -60,13 +60,14 @@ func TestRejectCatalogue(t *testing.T) {
 		{"notAllowed", rNotAllowed(id, k), CodeAccess, "token " + id + ": " + k + " is not allowlisted (allowlist)"},
 		{"sanctioned", rSanctioned(k), CodeSanctioned, "identity " + k + " is sanctioned"},
 		{"notMember", rNotMember(k), CodeMembership, "identity " + k + " is not an admitted registry member"},
+		{"registryClaimPending", rRegistryClaimPending(id), CodeUnavailable, "the registry claim of " + id + " is pending; retry"},
 		{"registryExists", rRegistryExists(), CodeShape, "tm_mandala_registry: registration chain already exists; register is genesis-only"},
 		{"registryValue", rRegistryValue(1), CodeShape, "output 1: tm_mandala_registry does not admit value outputs"},
 		{"duplicateInput", rDuplicateInput(1, op), CodeShape, "input 1: outpoint " + op + " is spent twice"},
 		{"inputSpent", rInputSpent(op, strings.Repeat("ef", 32)), CodeInputSpent, "input " + op + ": already spent by " + strings.Repeat("ef", 32)},
 	}
-	if len(cases) != 43 {
-		t.Fatalf("catalogue table has %d rows, want 43 (42 constructors, deltaRule twice)", len(cases))
+	if len(cases) != 44 {
+		t.Fatalf("catalogue table has %d rows, want 44 (43 constructors, deltaRule twice)", len(cases))
 	}
 	for _, c := range cases {
 		if c.err.Code != c.code || c.err.Reason != c.reason || c.err.Error() != c.reason || c.err.Topic != "" {

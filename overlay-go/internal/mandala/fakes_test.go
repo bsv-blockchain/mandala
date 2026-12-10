@@ -394,7 +394,7 @@ func (m *memStore) ClaimKYCRegistry(_ context.Context, tokenID string) (string, 
 	if err := m.fail("ClaimKYCRegistry"); err != nil {
 		return "", time.Time{}, err
 	}
-	if m.claim == nil {
+	if m.claim == nil || *m.claim == tokenID { // a first claim, or the claimant re-claiming refreshes
 		m.claim, m.claimAt = &tokenID, time.Now()
 	}
 	return *m.claim, m.claimAt, nil

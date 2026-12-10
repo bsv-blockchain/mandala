@@ -67,7 +67,11 @@ func TestKYCManagerRefusesASecondRegistry(t *testing.T) {
 	d := kycDeploy(t, "Mandala registry")
 	other := newMemStore()
 	other.setClaim(mgrUntouched)
-	_, err := kycRun(t, d, other, nil)
+	_, err := kycRunWith(t, d, other, nil, func(k *KYCTopicDeps) {
+		e := engineFor(KYCTopic, d.Tx, nil)
+		e.coins[strings.TrimSuffix(mgrUntouched, "_0")+".0"] = []byte{0x51} // the claimant's deploy is admitted
+		k.Engine = e
+	})
 	mgrRefusal(t, err, CodeShape, "tm_mandala_registry: registration chain already exists; register is genesis-only", KYCTopic)
 
 	replay := newMemStore()
@@ -266,8 +270,10 @@ func TestKYCManagerClaimsTheRegistryAtAdmission(t *testing.T) {
 	if id, ok, _ := st.KYCRegistryTokenID(context.Background()); !ok || id != brc162.DeployTokenID(first.Txid, 0) {
 		t.Fatalf("claim after the first deploy = %q %v", id, ok)
 	}
-	_, err = kycRun(t, second, st, nil)
-	mgrRefusal(t, err, CodeShape, "tm_mandala_registry: registration chain already exists; register is genesis-only", KYCTopic)
+	_, err = kycRun(t, second, st, nil) // the first is claimed but not yet in the engine: retry
+	if rej := mgrRefusal(t, err, CodeUnavailable, "the registry claim of "+brc162.DeployTokenID(first.Txid, 0)+" is pending; retry", KYCTopic); !rej.Live {
+		t.Fatal("a pending claim is live state")
+	}
 	got, err = kycRun(t, first, st, nil)
 	mgrAdmit(t, got, err, []uint32{0}, []uint32{})
 }
@@ -301,7 +307,24 @@ func TestKYCManagerTakesOverOnlyAStaleUnadmittedClaim(t *testing.T) {
 		t.Fatalf("claim = %s, want taken over by %s", id, own)
 	}
 	_, err = run(time.Now(), false)
-	mgrRefusal(t, err, CodeShape, "tm_mandala_registry: registration chain already exists; register is genesis-only", KYCTopic)
+	mgrRefusal(t, err, CodeUnavailable, "the registry claim of "+stale+"_0 is pending; retry", KYCTopic)
 	_, err = run(old, true)
 	mgrRefusal(t, err, CodeShape, "tm_mandala_registry: registration chain already exists; register is genesis-only", KYCTopic)
+}
+
+// S18 review P1-1: the claimant's resubmit refreshes its claim, so a rival arriving while that
+// resubmit is in flight finds a pending claim (retryable), never a stale one it may take over.
+func TestKYCManagerClaimantResubmitRefreshesTheClaim(t *testing.T) {
+	ctx := context.Background()
+	a, b := kycDeploy(t, "Mandala registry"), kycDeploy(t, "Rival registry")
+	aID := brc162.DeployTokenID(a.Txid, 0)
+	st := newMemStore()
+	st.setClaimAt(aID, time.Now().Add(-2*kycClaimGrace)) // A claimed, its broadcast failed, 20 minutes ago
+	got, err := kycRun(t, a, st, nil)                    // A resubmitted; not yet in the engine
+	mgrAdmit(t, got, err, []uint32{0}, []uint32{})
+	_, err = kycRun(t, b, st, nil)
+	mgrRefusal(t, err, CodeUnavailable, "the registry claim of "+aID+" is pending; retry", KYCTopic)
+	if id, ok, _ := st.KYCRegistryTokenID(ctx); !ok || id != aID {
+		t.Fatalf("claim = %q, want A kept", id)
+	}
 }

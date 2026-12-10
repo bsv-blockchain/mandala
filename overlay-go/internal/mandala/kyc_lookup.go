@@ -52,13 +52,11 @@ func (l *KYCLookupService) OutputAdmittedByTopic(ctx context.Context, p *engine.
 }
 
 // foldAction folds the committed action into the identity's row, only for the claimed registry.
-// The first action of a chain claims again (a lost deploy claim); a rival chain moves nothing.
+// An action never claims: tm_mandala_kyc claims at admission, and a chain whose deploy was evicted
+// (its claim released) or that lost the claim moves nothing.
 func (l *KYCLookupService) foldAction(ctx context.Context, a *lookupAdmitted, env *Envelope) error {
 	action, err := committedActionOf(a.output, env, RegistryKinds)
 	if err != nil || action == nil {
-		return err
-	}
-	if _, err := l.store.ClaimKYCRegistryTokenID(ctx, a.output.TokenID); err != nil {
 		return err
 	}
 	claimed, ok, err := l.store.KYCRegistryTokenID(ctx)
