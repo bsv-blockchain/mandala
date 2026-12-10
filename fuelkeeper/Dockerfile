@@ -14,6 +14,7 @@ FROM gcr.io/distroless/base-debian12:nonroot@sha256:7f0c72cd138b442ae0deeb69c08b
 COPY --from=builder /fuelkeeper /fuelkeeper
 COPY --from=builder --chown=65532:65532 /data /data
 WORKDIR /data
-USER nonroot:nonroot
+# Numeric so Kubernetes runAsNonRoot can verify it without a passwd lookup.
+USER 65532:65532
 EXPOSE 8090
 ENTRYPOINT ["/fuelkeeper"]
