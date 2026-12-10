@@ -372,6 +372,48 @@ func TestOwnerIndexRefoldIsIncrementalAndClearsPending(t *testing.T) {
 	}
 }
 
+// Finding F4: a token stops being pending as soon as its own refold has run, not when the whole refold phase ends, so
+// a slow token A does not hold submits on B that is already done.
+func TestOwnerIndexClearsEachTokenAsItsRefoldEnds(t *testing.T) {
+	ctx := context.Background()
+	f := newOwnerIndexFake()
+	m := NewOwnerIndexMaintenance(f.deps(testLocks()))
+	m.MarkPending([]string{fakeA, fakeB})
+	var aDuringB bool
+	f.onRefold = func(id string) {
+		if id == fakeB {
+			aDuringB = m.Pending(fakeTopicA)
+		}
+	}
+	m.RunOnce(ctx)
+	if aDuringB {
+		t.Fatal("A was still pending while B refolded, after A's refold had returned")
+	}
+}
+
+// Finding F9: a refold that a cancelled run never let finish keeps its token pending (Close mid-boot must not let
+// submits onto an un-refolded token).
+func TestOwnerIndexCancelledRefoldKeepsThePending(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	f := newOwnerIndexFake()
+	locks := testLocks()
+	release, err := locks.Shared(context.Background(), []string{fakeTopicA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	m := NewOwnerIndexMaintenance(f.deps(locks))
+	m.MarkPending([]string{fakeA})
+	go func() {
+		waitForCond(t, "A's refold to wait for its topic", func() bool { return locks.Busy(fakeTopicA) })
+		cancel()
+	}()
+	m.RunOnce(ctx)
+	if !m.Pending(fakeTopicA) {
+		t.Fatal("A is no longer pending, though its refold was cancelled before it ran")
+	}
+}
+
 func TestOwnerIndexFailuresCountUntilARunSucceeds(t *testing.T) {
 	ctx := context.Background()
 	f := newOwnerIndexFake()

@@ -220,11 +220,12 @@ func (m *OwnerIndexMaintenance) shared(topic string) mandala.Section {
 	}
 }
 
-// lockFault reports an error that means the step never got its section (it timed out waiting or ctx ended).
+// lockFault reports an error that means the step did not run to its end: it never got its section (it timed out
+// waiting) or its ctx ended (the run was cancelled, or the section's deadline passed).
 func lockFault(err error) bool {
 	var busy *maintenance.BusyError
 	var wait *maintenance.WaitError
-	return errors.As(err, &busy) || errors.As(err, &wait)
+	return errors.As(err, &busy) || errors.As(err, &wait) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func (m *OwnerIndexMaintenance) run(ctx context.Context) {
@@ -241,7 +242,9 @@ func (m *OwnerIndexMaintenance) run(ctx context.Context) {
 	// 1. Refold, one token's exclusive section at a time.
 	var refoldErrs []error
 	started, refolded := time.Now(), 0
-	unfolded := map[string]bool{} // topics whose refold could not take its section
+	// A token stops being pending as soon as its own refold has returned (finding F4), unless it never ran to its end;
+	// one whose fold faulted goes on as before (its submits are not refused for a fault that maintenance reports).
+	withHistory := map[string]bool{}
 	for _, id := range ids {
 		topic, err := mandala.TokenTopic(id)
 		if err == nil {
@@ -258,8 +261,13 @@ func (m *OwnerIndexMaintenance) run(ctx context.Context) {
 				m.mu.Unlock()
 			}
 		}
-		if err != nil && lockFault(err) {
-			unfolded[topic] = true
+		if topic != "" {
+			withHistory[topic] = true
+			if err == nil || !lockFault(err) {
+				m.mu.Lock()
+				delete(m.pending, topic)
+				m.mu.Unlock()
+			}
 		}
 		if err != nil {
 			refoldErrs = append(refoldErrs, err)
@@ -267,11 +275,10 @@ func (m *OwnerIndexMaintenance) run(ctx context.Context) {
 		}
 	}
 	m.d.Logf("[mandala] owner index refold: %d token(s), %d refolded, in %dms", len(ids), refolded, time.Since(started).Milliseconds())
-	// A token stays pending only while its refold could not run at all; one whose fold faulted goes on as before (its
-	// submits are not refused for a fault that maintenance reports), and one with no history left needs no refold.
+	// A pending token with no history left needs no refold.
 	m.mu.Lock()
 	for topic := range m.pending {
-		if !unfolded[topic] {
+		if !withHistory[topic] {
 			delete(m.pending, topic)
 		}
 	}
