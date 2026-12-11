@@ -71,17 +71,18 @@ func TestNewStoreCreatesEveryIndex(t *testing.T) {
 	ctx := context.Background()
 	_, db := newTestStore(t)
 	want := map[string][]string{
-		OwnersCollection:        {"txid_1_outputIndex_1_topic_1 unique"},
-		TokensCollection:        {"identityKey_1", "tokenId_1", "txid_1_outputIndex_1 unique"},
-		AuthoritiesCollection:   {"topic_1_tokenId_1", "txid_1_outputIndex_1 unique"},
-		LinkageCollection:       {"createdAt_-1", "identityKey_1", "txid_1_outputIndex_1 unique"},
-		BalancesCollection:      {"identityKey_1 unique"},
-		MetadataCollection:      {"tokenId_1 unique"},
-		AssetStatesCollection:   {"tokenId_1 unique"},
-		AdminHistoryCollection:  {"tokenId_1_admitSeq_-1", "tokenId_1_height_1_offset_1_admitSeq_1", "tokenId_1_txid_1_outputIndex_1 unique", "txid_1"},
-		TokenRegistryCollection: {"createdAt_1", "tokenId_1 unique"},
-		KYCRegistryCollection:   {"identityKey_1 unique", "prior.txid_1", "status_1", "txid_1"},
-		AdmissionsCollection:    {"txid_1 unique"},
+		OwnersCollection:           {"txid_1_outputIndex_1_topic_1 unique"},
+		TokensCollection:           {"identityKey_1", "tokenId_1", "txid_1_outputIndex_1 unique"},
+		AuthoritiesCollection:      {"topic_1_tokenId_1", "txid_1_outputIndex_1 unique"},
+		LinkageCollection:          {"createdAt_-1", "identityKey_1", "txid_1_outputIndex_1 unique"},
+		BalancesCollection:         {"identityKey_1 unique"},
+		MetadataCollection:         {"tokenId_1 unique"},
+		AssetStatesCollection:      {"tokenId_1 unique"},
+		AdminHistoryCollection:     {"tokenId_1_admitSeq_-1", "tokenId_1_height_1_offset_1_admitSeq_1", "tokenId_1_txid_1_outputIndex_1 unique", "txid_1"},
+		TokenRegistryCollection:    {"createdAt_1", "tokenId_1 unique"},
+		KYCRegistryCollection:      {"identityKey_1 unique", "prior.txid_1", "status_1", "txid_1"},
+		AdmissionsCollection:       {"restore.spentOutpoints_1", "txid_1 unique"},
+		PendingEvictionsCollection: {"nextCheckAt_1", "txid_1 unique"},
 	}
 	for coll, wantIdx := range want {
 		cur, err := db.Collection(coll).Indexes().List(ctx)

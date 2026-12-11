@@ -9,7 +9,7 @@ import { configureStorage, memoryStorage } from './storage.js'
 import { Beef as SdkBeef, LockingScript as SdkScript, Transaction as SdkTx, Utils as SdkUtils } from '@bsv/sdk'
 import { OVERLAY_KEY, signedSteak } from './__fixtures__/overlaySigner.js'
 
-const OVERLAY = 'http://test-overlay'
+const OVERLAY = 'https://test-overlay'
 
 // A real AtomicBEEF: with the overlay identity key configured (S5), every
 // admitted STEAK entry is verified against the submitted tx's own id.

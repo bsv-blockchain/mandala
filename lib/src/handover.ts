@@ -49,7 +49,7 @@ import { blindingCommit, blindingReserve } from './blindingJournal.js'
 import { guardPositiveAmount } from './submitGuards.js'
 import { decodeToken } from './brc162.js'
 import {
-  admissionReceipt, broadcastAcceptedTx, isAlreadyBroadcast, OverlayRefusedError, submitToOverlay
+  admissionReceipt, broadcastAcceptedTx, broadcastUnjournaled, isAlreadyBroadcast, journalAccepted, OverlayRefusedError, submitToOverlay
 } from './overlay.js'
 import type { Attestation } from './attestation.js'
 import {
@@ -627,7 +627,7 @@ async function settlePipeline (wallet: WalletInterface, a: SettleArgs): Promise<
   // THE COMMIT POINT: the overlay folded this tx in. 'accepted' (with σ) is
   // durable before the broadcast starts; it is never aborted from here.
   const entry = await journalGet(a.txid)
-  await journalPut({
+  const landed = await journalAccepted({
     txid: a.txid,
     stage: 'accepted',
     at: Date.now(),
@@ -636,6 +636,12 @@ async function settlePipeline (wallet: WalletInterface, a: SettleArgs): Promise<
     ...admissionReceipt(admitted)
   })
   await recordOwnSettled(a, attestation)
+  if (!landed) {
+    // No entry: neither reconcile nor a host drain can see it, so broadcast
+    // here whatever `broadcast` says (AcceptedNotDurableError unless posted).
+    await broadcastUnjournaled(wallet, a.txid, entry?.reference)
+    return { status: 'admitted', attestation }
+  }
   if (!a.broadcast) return { status: 'admitted', attestation }
   void broadcastAcceptedTx(wallet, a.txid)
     .then(async posted => {

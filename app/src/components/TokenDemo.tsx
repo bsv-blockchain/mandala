@@ -60,7 +60,7 @@ export default function TokenDemo() {
 
 /** Shown to any identity other than the configured issuer (no holder views, B8). */
 function NotIssuer() {
-  const { identityKey, overlayIdentityKey } = useWallet()
+  const { identityKey, issuerIdentityKey } = useWallet()
   const abbr = (k: string | null): string => k == null ? '—' : `${k.slice(0, 10)}…${k.slice(-6)}`
   return (
     <div className="grid min-h-screen place-items-center px-6">
@@ -76,7 +76,7 @@ function NotIssuer() {
           <dt className="text-subtle-foreground">Connected</dt>
           <dd className="tabular font-mono">{abbr(identityKey)}</dd>
           <dt className="text-subtle-foreground">Issuer</dt>
-          <dd className="tabular font-mono">{abbr(overlayIdentityKey)}</dd>
+          <dd className="tabular font-mono">{abbr(issuerIdentityKey)}</dd>
         </dl>
       </div>
     </div>

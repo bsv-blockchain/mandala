@@ -13,7 +13,6 @@ import (
 	"github.com/gofiber/fiber/v2"
 
 	"github.com/sirdeggen/mandala/overlay-go/internal/arcade"
-	"github.com/sirdeggen/mandala/overlay-go/internal/mandala"
 )
 
 // MerkleProofHandler is the narrow slice of *engine.Engine that POST
@@ -26,26 +25,21 @@ type MerkleProofHandler interface {
 
 var _ MerkleProofHandler = (*engine.Engine)(nil)
 
-// EvictionOutcome is the /arc-ingest terminal-status report (wire contract
-// §9.12); it is declared in the domain package because wiring, which produces
-// it, cannot import this one.
-type EvictionOutcome = mandala.EvictionOutcome
-
-// EvictTx removes an applied transaction from the overlay on a terminal
-// Arcade txStatus — the Go stand-in for the TS /arc-ingest route's
-// Engine.evictAppliedTransaction (which deletes the tx's outputs and
-// notifies each lookup service via OutputEvicted). go-overlay-services
-// v1.3.7's engine exposes no eviction API, so wiring.Build assembles the
-// equivalent from the concrete enginestore + ls_mandala and threads it here.
-type EvictTx func(ctx context.Context, txid string) (EvictionOutcome, error)
+// EvictionQueue is /arc-ingest's view of the eviction worker (wiring.EvictionWorker): it queues a reported
+// transaction for re-checking with Arcade, and says whether a transaction was evicted. The handler itself never
+// evicts.
+type EvictionQueue interface {
+	Enqueue(ctx context.Context, txid, txStatus string) error
+	Evicted(ctx context.Context, txid string) (bool, error)
+}
 
 // registerArcIngestRoutes wires POST /arc-ingest (OverlayExpress.ts
 // ~1578-1653) — the Arcade broadcast-status/proof callback. Callers
 // register this only when Arcade is configured (see WithArcade); a
 // non-empty callbackToken gates every request behind
 // "Authorization: Bearer <token>" or "x-callback-token: <token>".
-func registerArcIngestRoutes(f *fiber.App, h MerkleProofHandler, callbackToken string, evict EvictTx) {
-	f.Post("/arc-ingest", arcIngestHandler(h, callbackToken, evict))
+func registerArcIngestRoutes(f *fiber.App, h MerkleProofHandler, callbackToken string, queue EvictionQueue) {
+	f.Post("/arc-ingest", arcIngestHandler(h, callbackToken, queue))
 }
 
 // arcIngestBody mirrors the JSON body Arcade posts to /arc-ingest
@@ -66,15 +60,21 @@ type arcIngestBody struct {
 // "<txStatus> <extraInfo>" trimmed and bounded to 256 UTF-16 units, so the
 // §9.12 body is the same on both engines.
 //
-// A terminal txStatus evicts the applied transaction via evict (mirroring
-// the TS route's Engine.evictAppliedTransaction — a real @bsv/overlay
-// method that deletes the tx's outputs and notifies lookup services'
-// OutputEvicted; the Go engine has no such API, so the equivalent is
-// assembled in wiring.Build). Eviction success is logged and acknowledged
-// with 200; an eviction error answers 500 so Arcade retries the callback.
-// With a nil evict (eviction not wired) the terminal status is log-only,
-// acknowledged 200 to stop Arcade retrying.
-func arcIngestHandler(h MerkleProofHandler, callbackToken string, evict EvictTx) fiber.Handler {
+// A terminal txStatus (arcade.IsTerminalStatus: REJECTED, INVALID, MALFORMED) is never evicted on the callback's
+// say-so: it is queued (queue.Enqueue) and answered 200 at once with the txid, status and reason. The eviction worker
+// decides later, from Arcade's own record read twice a settle delay apart (wiring.EvictionWorker), and evicts the
+// transaction with its admitted descendants. A doubtful status (arcade.IsDoubtfulStatus: DOUBLE_SPEND_ATTEMPTED,
+// MINED_IN_STALE_BLOCK, anything naming ORPHAN) is queued for the same re-check and answered 202, before the proof
+// branch, so a stale-block merkle path is never ingested. A queue that cannot record the report answers 503 so Arcade
+// re-delivers. With no queue wired a terminal status is log-only (200).
+//
+// A MINED report, or any merkle path, for a transaction this overlay evicted is logged as an ALERT: the eviction was
+// wrong and needs an operator; nothing un-evicts automatically.
+//
+// Divergence from the TS overlay (overlay/src/eviction.ts, not deployed): it evicts at once on overlay-express's wider
+// isTerminalArcStatus set (DOUBLE_SPEND_ATTEMPTED, MINED_IN_STALE_BLOCK, *ORPHAN*) and answers the §9.12 body with
+// restoredOutpoints / restoredTokenRows / alreadyEvicted, which this route no longer knows when it answers.
+func arcIngestHandler(h MerkleProofHandler, callbackToken string, queue EvictionQueue) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		if callbackToken != "" && !hasValidCallbackToken(c, callbackToken) {
 			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
@@ -99,40 +99,49 @@ func arcIngestHandler(h MerkleProofHandler, callbackToken string, evict EvictTx)
 			return errorResponse(c, fiber.StatusBadRequest, "Provider callback txid must be 64 hex characters")
 		}
 
-		if arcade.IsTerminalStatus(body.TxStatus, body.ExtraInfo) {
+		if arcade.IsTerminalStatus(body.TxStatus) {
 			reason := evictionReason(body.TxStatus, body.ExtraInfo)
-			var outcome EvictionOutcome
-			var err error
-			if evict == nil {
+			if queue == nil {
 				log.Printf("arc-ingest: terminal status %q for txid %s (eviction not wired — state left in place)", body.TxStatus, body.Txid)
-			} else if outcome, err = evict(c.UserContext(), body.Txid); err != nil {
-				// Wire contract §9.8: the restore is the whole point of the
-				// eviction, and it runs BEFORE evictedAt is stamped. A failure
-				// here means nothing was stamped and the inputs are still
-				// marked spent, so this is a retryable dependency fault (503)
-				// — Arcade re-delivers and the unwind is attempted again. A
-				// 4xx/5xx-final answer would have Arcade give up on a callback
-				// that must not be lost.
-				log.Printf("arc-ingest: eviction for terminal status %q txid %s failed (nothing stamped, inputs still spent): %v", body.TxStatus, body.Txid, err)
-				return errorResponse(c, fiber.StatusServiceUnavailable, "failed to evict transaction: "+err.Error())
+			} else if err := queue.Enqueue(c.UserContext(), body.Txid, body.TxStatus); err != nil {
+				log.Printf("arc-ingest: terminal status %q for txid %s could not be queued (nothing changed; Arcade will retry): %v", body.TxStatus, body.Txid, err)
+				return errorResponse(c, fiber.StatusServiceUnavailable, "failed to queue the terminal status of "+body.Txid+"; retry")
 			} else {
-				log.Printf("arc-ingest: terminal status %q for txid %s — applied transaction evicted (outpoints=%d tokenRows=%d alreadyEvicted=%v)",
-					body.TxStatus, body.Txid, outcome.RestoredOutpoints, outcome.RestoredTokenRows, outcome.AlreadyEvicted)
+				log.Printf("arc-ingest: terminal status %q for txid %s queued for confirmation", body.TxStatus, body.Txid)
 			}
-			// Wire contract §9.12 — the terminal-status body, identical on
-			// both engines.
 			return c.Status(fiber.StatusOK).JSON(fiber.Map{
 				"status":  "success",
-				"message": "Terminal transaction status processed",
+				"message": "Terminal status queued for confirmation",
 				"data": fiber.Map{
-					"txid":              body.Txid,
-					"txStatus":          body.TxStatus,
-					"reason":            reason,
-					"restoredOutpoints": outcome.RestoredOutpoints,
-					"restoredTokenRows": outcome.RestoredTokenRows,
-					"alreadyEvicted":    outcome.AlreadyEvicted,
+					"txid":     body.Txid,
+					"txStatus": body.TxStatus,
+					"reason":   reason,
 				},
 			})
+		}
+
+		// The status alone can make a callback doubtful (MINED_IN_STALE_BLOCK keeps its 202 even with a merkle path);
+		// extraInfo only when there is no proof to ingest, since Arcade delivers each status once.
+		if arcade.IsDoubtfulStatus(body.TxStatus, "") || (body.MerklePath == "" && arcade.IsDoubtfulStatus(body.TxStatus, body.ExtraInfo)) {
+			if queue != nil {
+				if err := queue.Enqueue(c.UserContext(), body.Txid, body.TxStatus); err != nil {
+					log.Printf("arc-ingest: status %q for txid %s could not be queued for a re-check (Arcade will retry): %v", body.TxStatus, body.Txid, err)
+					return errorResponse(c, fiber.StatusServiceUnavailable, "failed to queue the status of "+body.Txid+"; retry")
+				}
+			}
+			return c.Status(fiber.StatusAccepted).JSON(fiber.Map{
+				"status":  "success",
+				"message": "Non-final status queued for a re-check",
+			})
+		}
+
+		if queue != nil && (body.MerklePath != "" || strings.EqualFold(body.TxStatus, "MINED") || strings.EqualFold(body.TxStatus, "IMMUTABLE")) {
+			if evicted, err := queue.Evicted(c.UserContext(), body.Txid); err != nil {
+				log.Printf("arc-ingest: could not check whether %s (reported %q) was evicted: %v", body.Txid, body.TxStatus, err)
+			} else if evicted {
+				log.Printf("ALERT arc-ingest: %s is reported %q (merklePath=%t) but this overlay EVICTED it; its inputs read unspent here and its bytes are refused. Operator repair needed: nothing un-evicts automatically",
+					body.Txid, body.TxStatus, body.MerklePath != "")
+			}
 		}
 
 		if body.MerklePath == "" {

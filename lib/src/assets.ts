@@ -1,4 +1,4 @@
-import { Utils, WalletInterface } from '@bsv/sdk'
+import { Utils, WalletInterface, WalletProtocol } from '@bsv/sdk'
 import { OVERLAY_IDENTITY_KEY, OVERLAY_IDENTITY_KEY_UNSET, TREASURY_BASKET } from './constants.js'
 import { MandalaActionDetails } from './brc162.js'
 import { outpoint } from './tokens.js'
@@ -9,6 +9,7 @@ import { withIntent } from './txJournal.js'
 import { notifyPutIntent, notifyRemove } from './notifyJournal.js'
 import { runAuthorityTx } from './authority.js'
 import { guardPositiveAmount } from './submitGuards.js'
+import { listAllOutputs } from './walletPaging.js'
 import {
   checkRecipient, deliverIssuerReceipt, handoverBody, issuerReceipt, issuerRecipientOutput, MessageBoxSender,
   requireAttestedOutput
@@ -93,9 +94,33 @@ export function withReason<T extends object> (details: T, reason?: string): T {
   return r ? { ...details, reason: r } : details
 }
 
+/** HMAC protocol for `bankRef` (S15): keyed by the issuer's wallet, per asset. */
+export const BANK_REF_PROTOCOL: WalletProtocol = [2, 'mandala bank reference']
+
 /**
- * Attach the deposit-record hash (R12) as `bankRef` — 64 lowercase hex
- * (32 bytes on chain). Omitted when empty.
+ * The `bankRef` digest of a deposit reference (R12): HMAC-SHA256 under the
+ * issuer's wallet key (BANK_REF_PROTOCOL, keyID = the asset id), 64 lowercase
+ * hex. A bare SHA-256 of a short reference ("BR-1042") is brute-forced by
+ * anyone reading the chain; this one only the issuer's wallet can recompute,
+ * so an auditor checks a reference by asking the issuer to recompute it.
+ */
+export async function bankRefDigest (
+  wallet: Pick<WalletInterface, 'createHmac'>, assetId: string, reference: string
+): Promise<string> {
+  const ref = reference.trim()
+  if (ref === '') throw new TypeError('@bsv/mandala: bankRefDigest needs a non-empty deposit reference')
+  const { hmac } = await wallet.createHmac({
+    data: Utils.toArray(ref, 'utf8'),
+    protocolID: BANK_REF_PROTOCOL,
+    keyID: assetId,
+    counterparty: 'self'
+  })
+  return Utils.toHex(hmac)
+}
+
+/**
+ * Attach the deposit-record digest (R12, `bankRefDigest`) as `bankRef` — 64
+ * lowercase hex (32 bytes on chain). Omitted when empty.
  */
 export function withBankRef<T extends object> (details: T, bankRef?: string): T {
   const r = bankRef?.trim().toLowerCase()
@@ -117,10 +142,9 @@ export function adminAssetFromOutput (
 
 // List the issuer's live admin assets straight from the wallet basket.
 export async function listAdminAssets (wallet: WalletInterface): Promise<AdminAsset[]> {
-  const res = await wallet.listOutputs({
+  const res = await listAllOutputs(wallet, {
     basket: TREASURY_BASKET,
-    includeCustomInstructions: true,
-    limit: 1000
+    includeCustomInstructions: true
   })
   return res.outputs
     .map(o => adminAssetFromOutput(o as { outpoint: string, customInstructions?: string }))
@@ -163,7 +187,7 @@ export interface SubmitAdminActionResult extends AdmissionReceipt {
 }
 
 async function spendableBeef (wallet: WalletInterface, priors: string[]): Promise<number[]> {
-  const list = await wallet.listOutputs({ basket: TREASURY_BASKET, include: 'entire transactions', limit: 1000 })
+  const list = await listAllOutputs(wallet, { basket: TREASURY_BASKET, include: 'entire transactions' })
   if (list.BEEF == null) throw new Error('listOutputs returned no BEEF')
   // Fail fast on a stale auth reference (e.g. spent by a half-failed earlier
   // action) instead of building a doomed tx that dies with a cryptic wallet error.
