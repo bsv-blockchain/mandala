@@ -305,9 +305,14 @@ describe('recoverRegistryAuth hands the wallet AtomicBEEF', () => {
   beforeEach(() => {
     mockFetch.mockReset()
     vi.stubGlobal('fetch', mockFetch)
-    configureMandala({ overlayUrl: 'http://test-overlay' })
-    mockFetch.mockImplementation(async (url: string) => {
-      if (url.endsWith('/admin/registry')) return { ok: true, json: async () => [row] }
+    configureMandala({ overlayUrl: 'http://test-overlay', overlayIdentityKey: '02' + 'cd'.repeat(32) })
+    mockFetch.mockImplementation(async (url: string, init?: { headers?: Record<string, string> }) => {
+      // The registry read is identity-bearing: only a wallet-signed request is answered.
+      if (url.endsWith('/admin/registry')) {
+        return init?.headers?.['X-Mandala-Signature'] === 'beef'
+          ? { ok: true, json: async () => [row] }
+          : { ok: false, status: 401, json: async () => ({ error: 'unauthorized' }) }
+      }
       if (url.includes('/admin/registry/beef/')) return { ok: true, json: async () => ({ beef: tx.toBEEF() }) }
       return { ok: false, json: async () => ({}), text: async () => '' }
     })
@@ -317,7 +322,9 @@ describe('recoverRegistryAuth hands the wallet AtomicBEEF', () => {
   it('converts the overlay’s plain BEEF to AtomicBEEF for the head txid before internalizing', async () => {
     const wallet = {
       listOutputs: vi.fn().mockResolvedValue({ outputs: [], totalOutputs: 0 }),
-      internalizeAction: vi.fn().mockResolvedValue({ accepted: true })
+      internalizeAction: vi.fn().mockResolvedValue({ accepted: true }),
+      getPublicKey: vi.fn().mockResolvedValue({ publicKey: ISSUER }),
+      createSignature: vi.fn().mockResolvedValue({ signature: [0xbe, 0xef] })
     }
     const live = await recoverRegistryAuth({ wallet: wallet as any, issuerIdentityKey: ISSUER })
     expect(live).toMatchObject({ authOutpoint: `${TXID}.0` })

@@ -219,7 +219,7 @@ Codes come only from a genuine topic-manager reject reason, matched by a shared 
 
 **Known quirk on BOTH stacks (this file previously risked implying TS-only; it is not): `ERR_FROZEN` is effectively unreachable in practice.** The pinned TS `@bsv/overlay-topics` manager collapses gates 1 (frozen/evicted input), 2 (paused) and 3 (access-mode) into one thrown string, `"control gate rejected the transaction (paused asset or access mode)"` (`MandalaTopicManager.js` in `overlay/node_modules/@bsv/overlay-topics/dist/mandala/`). Go's own native `topic_manager.go` deliberately reproduces the identical collapsed string for wire parity (`errors.New("control gate rejected the transaction (paused asset or access mode)")`). Since the substring table checks `"paused"` before `"frozen"` on both stacks, and the fixed string always contains `"paused"`, a genuinely frozen-input rejection reports `ERR_PAUSED` on both engines. HTTP behavior (409, retryable) is identical either way, so no wallet-visible bug — only the `code` field is misleading.
 
-**`GET /admin/admission/:txid`** (both stacks now, gated by `ADMIN_API_TOKEN` like `/admin/registry`):
+**`GET /admin/admission/:txid`** (both stacks now, gated like `/admin/registry`: overlay-go takes an issuer-signed request or the `ADMIN_API_TOKEN` bearer and fails closed; the TS reference still takes only the bearer):
 - `200 {txid, outputsToAdmit, admissionSignature, admissionIdentityKey, at}`
 - `410 {status:"error", code:"ERR_EVICTED", ...}` · `400 {status:"error", code:<final code>, ...}` (persisted final refusal) · `404 {status:"error", message:"no admission on record for <txid>"}`
 - Idempotent dupe re-signs from the engine's own applied-transaction proof even when the `mandalaAdmissions` record is missing (FIX C).
@@ -231,7 +231,7 @@ Codes come only from a genuine topic-manager reject reason, matched by a shared 
 
 **Admission record** — new Mongo collection `mandalaAdmissions` on both stacks (`overlay/src/index.ts`'s `admissionsCol`; Go `overlay-go/internal/mandala/admissions.go`'s `AdmissionsCollection`), carrying the restore snapshot plus `refusedCode`/`refusedDescription`/`refusedSpendTxid`/`evictedAt`. Written synchronously **before** the `/submit` response is sent, so a client that got a 200 is guaranteed the very next `GET /admin/admission/:txid` succeeds.
 
-**Env (non-secret):** `ADMIN_API_TOKEN`, `ADMIN_CORS_ORIGINS`, `ARCADE_CALLBACK_TOKEN` — documented in `overlay/.env.example` and `overlay-go/.env.example`.
+**Env:** `ADMIN_API_TOKEN` (overlay-go: optional service bearer, e.g. fuelkeeper's `FK_OVERLAY_ADMIN_TOKEN`; a secret, never a console build arg), `ADMIN_CORS_ORIGINS`, `ARCADE_CALLBACK_TOKEN` — documented in `overlay/.env.example` and `overlay-go/.env.example`.
 
 **`lib/` (`@bsv/mandala`) additions:** `admission.ts` (`admissionDigestV2`, `verifyAdmission`), `bundle.ts` (`AdmissionBundle`, `canonicalBundleId`, pure `cover()`), `OverlayRefusedError` + `createOverlayFacilitator` in `overlay.ts`; σI is now captured on every admin/registry/transfer pipeline call and journaled; `receive.ts` verifies an optional `admission` body field (unverifiable ⇒ treated as absent, not rejected); `configureMandala({basket, storage})` is new. `lib/dist` has been rebuilt.
 
@@ -259,7 +259,7 @@ If admit fails again with “consumed by this action batch”: abort/reject any 
 ## What to do next
 
 1. Services are already up (overlay rebuilt + restarted 2026-09-15 ~23:44 with the wire-contract-v2 build, app + Mongo already running — see Local services). If not: start Mongo, native overlay (`npm run build` in `overlay/` if `dist/` is stale), Vite, ngrok.
-2. Confirm `GET /admin/registry` still points at `dc810603…0` (it did as of the ~23:44 restart — admitSeq 2, now Mongo-persisted so a restart cannot desync it).
+2. Confirm `GET /admin/registry` still points at `dc810603…0` (it did as of the ~23:44 restart — admitSeq 2, now Mongo-persisted so a restart cannot desync it). On overlay-go this route is issuer-signed: read it through the console's Identities page; a bare `curl` gets 401 unless it sends the `ADMIN_API_TOKEN` bearer.
 3. Hard-reload `http://127.0.0.1:5173/issuer/identities` with MetaNet on the overlay-go identity.
 4. If UI says re-attach, click **Re-attach identity chain** (internalize `dc810603…0`). Do **not** Open a new genesis.
 5. Admit `0299e597…` — **still not retried**. Wallet prompt must spend `dc810603…0` and create a new 1-sat registry output.
@@ -295,7 +295,7 @@ Settlement-contract tests (wire contract v2): `cd overlay && npm test -- src/sub
 
 - `overlay/.env`: `HOSTING_URL=https://deggen.ngrok.app`, `SERVER_PRIVATE_KEY` copied from **`overlay-go/.env`** (so overlay signs as `0215643b…`).
 - `app/.env`: `VITE_OVERLAY_URL=https://deggen.ngrok.app`, `VITE_OVERLAY_IDENTITY_KEY=0215643bc656ca42007faa32e94f70050f64a566ffd9e3a2ebc098389936dea57e`.
-- `ADMIN_API_TOKEN` and `ADMIN_CORS_ORIGINS` (documented in both `overlay/.env.example` and `overlay-go/.env.example`) are **unset** in the local overlay, so `/admin/registry`, `/admin/activity` and `/admin/admission/:txid` are unauthenticated. That is fine for local dev; set them before any public demo. `ARCADE_CALLBACK_TOKEN` is **required** now: `overlay/.env` sets `ARCADE_URL`, and since the P0 re-base (overlay-express 2.7.3) the TS overlay refuses to boot with Arcade unless the token is 32–16384 bytes with no trailing newline, and `HOSTING_URL` is an https origin (the ngrok URL qualifies). The ~23:44 2026-09-15 restart log, which showed the token unset and `/arc-ingest` unmounted, predates that and no longer describes a bootable configuration.
+- `ADMIN_API_TOKEN` and `ADMIN_CORS_ORIGINS` (documented in both `overlay/.env.example` and `overlay-go/.env.example`) are **unset** in the local overlay. On overlay-go `/admin/registry`, `/admin/activity` and `/admin/admission/:txid` still require a request signed by the console wallet for a `MANDALA_ISSUER_KEYS` identity (fail closed); the default admin CORS admits the Vite dev origins only when `HOSTING_URL` is itself `localhost`/`127.0.0.1`. With `HOSTING_URL=https://deggen.ngrok.app` (above), `0.0.0.0` or `host.docker.internal`, set `ADMIN_CORS_ORIGINS=http://127.0.0.1:5173,http://localhost:5173` or the console's admin reads are CORS-blocked. `HOSTING_URL` must carry its scheme (`http://` or `https://`): overlay-go refuses to boot without one, because the signed requests are bound to its origin. `ARCADE_CALLBACK_TOKEN` is **required** now: `overlay/.env` sets `ARCADE_URL`, and since the P0 re-base (overlay-express 2.7.3) the TS overlay refuses to boot with Arcade unless the token is 32–16384 bytes with no trailing newline, and `HOSTING_URL` is an https origin (the ngrok URL qualifies). The ~23:44 2026-09-15 restart log, which showed the token unset and `/arc-ingest` unmounted, predates that and no longer describes a bootable configuration.
 - Cancelled earlier: do not try to set admin from pubkey `02210a518b6accdc…` alone.
 
 Network is **main**. Overlay-first, then broadcast (Arcade).
@@ -307,7 +307,7 @@ Network is **main**. Overlay-first, then broadcast (Arcade).
 - `GET /admin/admission/:txid?payloadHash=<hex>` — a persisted refusal is served only on a matching hash; malformed txid → `400 ERR_SHAPE`; empty stored set → 404.
 - Store/provider faults inside any gate → `503 ERR_UNAVAILABLE`, never a final code (fail closed). Guard order both engines: unlinked-token → conflicting-spend → admin-chain → manager; unanchored admin actions reject the whole submission on Go too.
 - TS: per-request verdict scope (AsyncLocalStorage) + in-flight outpoint set (concurrent conflicting spends → one 200, one 503). Eviction stamps `evictedAt` only after the restore succeeded.
-- lib: `cover(tip, bundle, { expectedSignerKey })` — third arg required; `payloadHash()`, `fetchAdmission(url, txid, {payloadHash})`, `'retryable'`/`'stranded'` journal stages, `journalListStranded()`.
+- lib: `cover(tip, bundle, { expectedSignerKey })` — third arg required; `payloadHash()`, `fetchAdmission(url, txid, {payloadHash})` (since lib 0.6.0 `{wallet, payloadHash}`: the wallet is required, only issuer keys get a verdict, 401/403 is `{kind:'unauthorized'}`), `'retryable'`/`'stranded'` journal stages, `journalListStranded()`.
 - Live overlay on :8080 restarted ~00:05 on the v2.1 build (payload hash verified identical across lib/TS/Go). Suites: lib 467, app 53, overlay 339, Go 294 (all green).
 - bsv-wallet: full toolbox suite 3143/3144 (the one failure is `services/capWalletArgs.test.ts`, the maintainer's separate in-flight vault work). `@bsv/mandala` consumed via `file:../demos/mandala/lib` (symlink + lockfile) until published.
 
@@ -333,7 +333,7 @@ Cluster `bsva-us-1`, namespace `mandala-test`, manifests in
 git tag v0.1.0 && git push origin v0.1.0
 ```
 
-Then bump the tags in the flux manifests. `ADMIN_API_TOKEN` is deliberately unset (would have to be baked into the public bundle).
+Then bump the tags in the flux manifests. The console no longer carries any admin token: it signs `/admin/registry`, `/admin/activity` and `/admin/admission/:txid` with the issuer wallet, and overlay-go refuses anything else. The overlay deployment must set `ADMIN_CORS_ORIGINS=https://mandala-test.bsvblockchain.tech` (the default is only `HOSTING_URL`'s own origin), and the issuer wallet's identity key must be in `MANDALA_ISSUER_KEYS`. Set `ADMIN_API_TOKEN` (from SSM, never a build arg) only if a service caller such as fuelkeeper needs `/admin/admission`; it must equal that caller's `FK_OVERLAY_ADMIN_TOKEN`.
 
 Go bump reaches flux only via a new `v*` tag (user-pushed): a dependency or toolchain bump in `overlay-go/` (go-overlay-services v1.3.7, go-sdk v1.7.1, `golang:1.26`) changes nothing deployed until the user pushes a new `v*` tag, the workflow publishes the image, and the flux manifest is bumped to that tag.
 

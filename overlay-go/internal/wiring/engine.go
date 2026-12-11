@@ -89,6 +89,11 @@ type App struct {
 	ServerPrivKeyHex string
 	AdminAPIToken    string
 	AdminCORSOrigins []string
+	// HostingURL (the origin signatures are bound to), IssuerKeys (MANDALA_ISSUER_KEYS) and AdminNonces back the
+	// console's wallet-signed admin requests (S4).
+	HostingURL  string
+	IssuerKeys  []string
+	AdminNonces *AdminNonceStore
 }
 
 // buildOptions carries the injection seams.
@@ -199,6 +204,10 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	if err != nil {
 		return fail(err)
 	}
+	adminNonces, err := NewAdminNonceStore(ctx, db)
+	if err != nil {
+		return fail(err)
+	}
 
 	spends := spendChecker(es, store)
 	deps := mandala.TokenTopicDeps{
@@ -293,6 +302,9 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		ServerPrivKeyHex:          cfg.ServerPrivKeyHex,
 		AdminAPIToken:             cfg.AdminAPIToken,
 		AdminCORSOrigins:          cfg.AdminCORSOrigins,
+		HostingURL:                cfg.HostingURL,
+		IssuerKeys:                cfg.IssuerKeys,
+		AdminNonces:               adminNonces,
 	}
 	return app, nil
 }

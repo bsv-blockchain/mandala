@@ -22,7 +22,6 @@ export interface AppMandalaConfig {
   overlayIdentityKey: string
   issuerIdentityKey: string
   messageBoxUrl: string
-  adminApiToken: string
 }
 
 export type MandalaConfigResult =
@@ -68,6 +67,6 @@ export function readMandalaConfig(env: Record<string, string | undefined>): Mand
   }
   return {
     ok: true,
-    config: { overlayUrl, overlayIdentityKey, issuerIdentityKey, messageBoxUrl, adminApiToken: env.VITE_ADMIN_API_TOKEN ?? '' }
+    config: { overlayUrl, overlayIdentityKey, issuerIdentityKey, messageBoxUrl }
   }
 }

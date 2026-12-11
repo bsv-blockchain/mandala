@@ -237,7 +237,7 @@ export async function recoverRegistryAuth (p: {
   wallet: WalletInterface
   issuerIdentityKey: string
 }): Promise<RegistryAuth | null> {
-  const row = pickRecoverableRegistryRow(await fetchRegistry())
+  const row = pickRecoverableRegistryRow(await fetchRegistry(p.wallet))
   if (row == null) return await listRegistryAuth(p.wallet)
   const op = `${row.txid}.${row.outputIndex}`
   const listed = await listRegistryAuth(p.wallet)

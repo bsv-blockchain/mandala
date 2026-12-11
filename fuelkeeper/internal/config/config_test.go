@@ -60,6 +60,7 @@ func TestLoad_Rejects(t *testing.T) {
 		{"zero denomination", func(m map[string]string) { m["FUEL_D"] = "0" }, "FUEL_D"},
 		{"kmax zero", func(m map[string]string) { m["FUEL_K_MAX"] = "0" }, "FUEL_K_MAX"},
 		{"bad driver", func(m map[string]string) { m["FK_DB_DRIVER"] = "mysql" }, "FK_DB_DRIVER"},
+		{"overlay url without admin token", func(m map[string]string) { m["FK_OVERLAY_URL"] = "https://overlay.example" }, "FK_OVERLAY_ADMIN_TOKEN"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -79,4 +80,13 @@ func TestLoad_EmptyAllowlistIsAllowed(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, cfg.AssetIDs)
 	require.False(t, cfg.AllowsAsset("abababababababababababababababababababababababababababababababab_0"))
+}
+
+func TestLoad_OverlayURLWithAdminToken(t *testing.T) {
+	m := minimal()
+	m["FK_OVERLAY_URL"] = "https://overlay.example/"
+	m["FK_OVERLAY_ADMIN_TOKEN"] = "0123456789abcdef0123456789abcdef"
+	cfg, err := Load(env(m))
+	require.NoError(t, err)
+	require.Equal(t, "https://overlay.example", cfg.OverlayURL)
 }

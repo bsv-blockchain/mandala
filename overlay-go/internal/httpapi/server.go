@@ -38,6 +38,17 @@ func New(app *wiring.App) *fiber.App {
 		WithActivity(app.Store, app.FindRawTxs),
 		WithTokenHosting(app.Tokens.Hosted),
 	}
+	// S4: the console's wallet-signed admin requests. Without a verifier the gated routes accept only the
+	// ADMIN_API_TOKEN bearer, or nothing (fail closed).
+	var nonces AdminNonceStore
+	if app.AdminNonces != nil { // a nil *wiring.AdminNonceStore must stay a nil interface
+		nonces = app.AdminNonces
+	}
+	if v, err := NewAdminRequestVerifier(app.ServerPrivKeyHex, app.HostingURL, app.IssuerKeys, nonces, nil); err == nil {
+		opts = append(opts, WithAdminRequestVerifier(v))
+	} else {
+		log.Printf("httpapi: signed admin requests unavailable, the identity-bearing admin routes accept only ADMIN_API_TOKEN: %v", err)
+	}
 	if app.ServerPrivKeyHex != "" {
 		if s, err := mandala.NewECAdmissionSigner(app.ServerPrivKeyHex); err == nil {
 			opts = append(opts, WithAdmissionSigner(s))
@@ -75,6 +86,7 @@ type serverOptions struct {
 	appliedProof        AppliedAdmissionProof
 	outputBeefWhere     OutputBeefWhereFunc
 	adminAPIToken       string
+	adminVerifier       *AdminRequestVerifier
 	adminCORSOrigins    []string
 	readiness           Readiness
 	sanctionsReadiness  Readiness       // WithSanctionsReadiness
@@ -123,9 +135,15 @@ func WithAdmissionStore(rec AdmissionRecorder, proof AppliedAdmissionProof) Serv
 	}
 }
 
-// WithAdminAPIToken gates the identity-bearing admin routes behind a bearer token (empty = open).
+// WithAdminAPIToken also admits the bearer token on the identity-bearing admin routes (service callers; empty = no
+// bearer is accepted).
 func WithAdminAPIToken(token string) ServerOption {
 	return func(o *serverOptions) { o.adminAPIToken = token }
+}
+
+// WithAdminRequestVerifier admits wallet-signed requests from a trusted issuer on the identity-bearing admin routes.
+func WithAdminRequestVerifier(v *AdminRequestVerifier) ServerOption {
+	return func(o *serverOptions) { o.adminVerifier = v }
 }
 
 // WithAdminCORSOrigins sets the allowed console origins for the gated admin routes.
@@ -177,11 +195,12 @@ func newServer(submitter Submitter, lookuper Lookuper, store AdminStore, ping Pi
 		proof:     o.appliedProof,
 	})
 	registerLookupRoutes(f, lookuper)
-	registerAdminRoutes(f, store, o.outputBeefWhere, o.adminAPIToken)
-	registerAdmissionRoute(f, o.admissionRecorder, o.appliedProof, o.admissionSigner, o.adminAPIToken)
+	adminGate := AdminAuthMiddleware(o.adminAPIToken, o.adminVerifier)
+	registerAdminRoutes(f, store, o.outputBeefWhere, adminGate)
+	registerAdmissionRoute(f, o.admissionRecorder, o.appliedProof, o.admissionSigner, adminGate)
 	registerTokenRoutes(f, store, o.tokenHosting, o.outputBeefWhere) // o.outputBeefWhere: the field WithOutputBeefWhere sets
 	if o.activityLinkage != nil {
-		registerActivityRoute(f, o.activityLinkage, o.activityFindRawTxs, o.adminAPIToken)
+		registerActivityRoute(f, o.activityLinkage, o.activityFindRawTxs, adminGate)
 	}
 	registerHealthRoutes(f, ping, []namedReadiness{
 		{ownerIndexCheckName, o.readiness},
@@ -199,9 +218,17 @@ func newServer(submitter Submitter, lookuper Lookuper, store AdminStore, ping Pi
 	return f
 }
 
+// adminAllowHeaders is the gated routes' Access-Control-Allow-Headers.
+const adminAllowHeaders = "Authorization, Content-Type, " + HeaderAdminIdentity + ", " + HeaderAdminTimestamp + ", " +
+	HeaderAdminNonce + ", " + HeaderAdminSignature
+
+// adminPreflightMaxAge lets a browser reuse a gated route's preflight for 10 minutes: the signed-request headers make
+// every admin read a non-simple request.
+const adminPreflightMaxAge = "600"
+
 // corsMiddleware sets wildcard CORS on every response and answers OPTIONS with 200, except on the identity-bearing
 // admin routes (adminGatedPath), which get narrowed CORS: only an allowed Origin is echoed (with Vary: Origin),
-// Authorization is listed, and Access-Control-Allow-Private-Network is omitted.
+// Authorization and the signed-request headers are listed, and Access-Control-Allow-Private-Network is omitted.
 func corsMiddleware(adminOrigins []string) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		if adminGatedPath(c.Path()) {
@@ -209,8 +236,9 @@ func corsMiddleware(adminOrigins []string) fiber.Handler {
 				c.Set("Access-Control-Allow-Origin", origin)
 				c.Set("Vary", "Origin")
 			}
-			c.Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			c.Set("Access-Control-Allow-Headers", adminAllowHeaders)
 			c.Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+			c.Set("Access-Control-Max-Age", adminPreflightMaxAge)
 			if c.Method() == fiber.MethodOptions {
 				return c.SendStatus(fiber.StatusOK)
 			}

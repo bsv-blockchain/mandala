@@ -8,12 +8,12 @@ const good = { VITE_OVERLAY_URL: 'http://localhost:8082', VITE_OVERLAY_IDENTITY_
 describe('readMandalaConfig (S5: fail closed)', () => {
   it('accepts a complete config', () => {
     const r = readMandalaConfig(good)
-    expect(r).toEqual({ ok: true, config: { overlayUrl: 'http://localhost:8082', overlayIdentityKey: K, issuerIdentityKey: I, messageBoxUrl: 'https://mb.example', adminApiToken: '' } })
+    expect(r).toEqual({ ok: true, config: { overlayUrl: 'http://localhost:8082', overlayIdentityKey: K, issuerIdentityKey: I, messageBoxUrl: 'https://mb.example' } })
   })
 
-  it('passes the optional admin API token through', () => {
-    const r = readMandalaConfig({ ...good, VITE_ADMIN_API_TOKEN: 'tok' })
-    expect(r).toEqual({ ok: true, config: { overlayUrl: 'http://localhost:8082', overlayIdentityKey: K, issuerIdentityKey: I, messageBoxUrl: 'https://mb.example', adminApiToken: 'tok' } })
+  it('never carries an admin token into the bundle (S4: admin reads are wallet-signed)', () => {
+    const r = readMandalaConfig({ ...good, VITE_ADMIN_API_TOKEN: 'tok' } as Record<string, string | undefined>)
+    expect(r).toEqual({ ok: true, config: { overlayUrl: 'http://localhost:8082', overlayIdentityKey: K, issuerIdentityKey: I, messageBoxUrl: 'https://mb.example' } })
   })
 
   it.each([

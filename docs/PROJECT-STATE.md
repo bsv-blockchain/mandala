@@ -630,7 +630,7 @@ code fix here:
 | `GET /admin/asset-auth/:assetId` → `{authOutpoint, authDetails}` | done | done | asset's admin-auth chain head by `(height, offset, admitSeq)`; per-asset counterpart to `/admin/registry` |
 | `GET /admin/asset-auth/beef/:txid?vout=` | done | done | BEEF for a specific admin-auth output |
 | `GET /admin/registry/beef/:txid?vout=` | done | done | Go added this for parity with TS |
-| `GET /admin/admission/:txid` | done | **done — corrected 2026-09-15.** An earlier version of this row (and of `runbook.md`) said Go didn't have this route; that was stale. Go wires `registerAdmissionRoute`/`admissionHandler` in `overlay-go/internal/httpapi/admin.go`, registered in `server.go` | gated by `ADMIN_API_TOKEN` like `/admin/registry`; idempotent dupe re-signs from the engine's own applied-transaction proof even when the `mandalaAdmissions` record is missing (FIX C, both stacks) |
+| `GET /admin/admission/:txid` | done | **done — corrected 2026-09-15.** An earlier version of this row (and of `runbook.md`) said Go didn't have this route; that was stale. Go wires `registerAdmissionRoute`/`admissionHandler` in `overlay-go/internal/httpapi/admin.go`, registered in `server.go` | gated like `/admin/registry` (overlay-go: issuer-signed request or the `ADMIN_API_TOKEN` bearer, fail closed); idempotent dupe re-signs from the engine's own applied-transaction proof even when the `mandalaAdmissions` record is missing (FIX C, both stacks) |
 | `GET /admin/asset-state/:assetId` — `hasFrozenRow` per frozen ref | done | done | whether the frozen coin still has a live token row, i.e. whether a reissue of it can succeed |
 | Admin-chain anchoring (spend history, not key re-derivation) | done — repo-local wrapper (`overlay/src/adminChainGuard.ts`) | done — native (`overlay-go/internal/mandala/topic_manager.go`) | closes the admin-forgery defect; TS wrapper is provisional until ts-stack PR #532 (`@bsv/overlay-topics`) merges and is published |
 | Registry `register` is genesis-only | done | done | identical rule both stacks |
@@ -671,9 +671,11 @@ finding 3 above.
 
 **Accepted risk (TS parity, not a Go-specific gap).** The admin `GET`
 endpoints (`/admin/asset-state`, `/admin/admin-history(-page)`,
-`/admin/admin-summary`, `/admin/activity`) are unauthenticated on both
-servers — this mirrors the TS overlay's own posture, not a regression
-introduced by the port. `POST /arc-ingest` is likewise unauthenticated
+`/admin/admin-summary`) are unauthenticated on both servers — this mirrors
+the TS overlay's own posture, not a regression introduced by the port.
+(`/admin/activity`, `/admin/registry` and `/admin/admission/:txid` are not:
+overlay-go answers them only to an issuer-signed request or its
+`ADMIN_API_TOKEN` bearer, fail closed; see `overlay-go/README.md`.) `POST /arc-ingest` is likewise unauthenticated
 unless `ARCADE_CALLBACK_TOKEN` is set (see "Optional Arcade path" above);
 the demo's threat model accepts this for both.
 

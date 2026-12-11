@@ -5,7 +5,8 @@
  * records (identities declared via revealSpecificKeyLinkage at submission) and
  * the engine's raw-tx store. See overlay/src/activity.ts.
  */
-import { adminAuthHeaders, OVERLAY_URL, OVERLAY_URL_UNSET } from './constants.js'
+import { OVERLAY_URL, OVERLAY_URL_UNSET } from './constants.js'
+import { AdminSigner, adminFetch, adminResponseError } from './adminRequest.js'
 import { parseDecimalAmount } from './amount.js'
 
 export type ActivityKind = 'issue' | 'transfer' | 'self' | 'redeem'
@@ -39,17 +40,19 @@ export interface ActivityPage {
 export const ACTIVITY_PAGE_SIZE = 100
 
 export async function fetchOverlayActivity (
+  wallet: AdminSigner,
   assetId?: string,
   opts: { limit?: number, before?: string } = {}
 ): Promise<ActivityPage> {
   if (OVERLAY_URL === '') throw new Error(OVERLAY_URL_UNSET)
   const params = new URLSearchParams()
-  if (assetId != null && assetId !== '') params.set('assetId', assetId)
+  // The overlay filters on ?tokenId= (the asset id, `<txid>_<vout>`); an ?assetId= would be ignored.
+  if (assetId != null && assetId !== '') params.set('tokenId', assetId)
   params.set('limit', String(opts.limit ?? ACTIVITY_PAGE_SIZE))
   if (opts.before != null) params.set('before', opts.before)
-  // Identity-bearing route (A13): carries the admin bearer token when configured.
-  const res = await fetch(`${OVERLAY_URL}/admin/activity?${params.toString()}`, { headers: adminAuthHeaders() })
-  if (!res.ok) throw new Error(`activity fetch failed: ${res.status}`)
+  // Identity-bearing route (S4): signed by the issuer's wallet (adminRequest.ts).
+  const res = await adminFetch(wallet, `${OVERLAY_URL}/admin/activity?${params.toString()}`)
+  if (!res.ok) throw await adminResponseError(res, 'activity fetch')
   const data = await res.json()
   if (data == null || !Array.isArray(data.entries)) return { entries: [], nextCursor: null }
   // Never coerced (C§0): an entry whose amount is not a decimal string is dropped.

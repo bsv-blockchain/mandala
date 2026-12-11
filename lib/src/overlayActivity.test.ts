@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { PrivateKey, ProtoWallet } from '@bsv/sdk'
 import { configureMandala } from './constants.js'
 import { fetchOverlayActivity, flattenActivityPages, describeActivity, ActivityEntry } from './overlayActivity.js'
 
@@ -17,48 +18,48 @@ const entry = (over: Partial<ActivityEntry>): ActivityEntry => ({
   ...over
 })
 
+const wallet = new ProtoWallet(PrivateKey.fromHex('66'.repeat(32)))
+const OVERLAY_KEY = PrivateKey.fromHex('0a'.repeat(32)).toPublicKey().toString()
+const calledUrl = (): string => mockFetch.mock.calls[0][0]
+const calledHeaders = (): Record<string, string> => mockFetch.mock.calls[0][1].headers
+
 const emptyPage = () => ({ ok: true, json: async () => ({ entries: [], nextCursor: null }) })
 
 describe('fetchOverlayActivity', () => {
   beforeEach(() => {
     mockFetch.mockReset()
-    configureMandala({ overlayUrl: 'http://test-overlay', adminApiToken: '' })
+    configureMandala({ overlayUrl: 'http://test-overlay', overlayIdentityKey: OVERLAY_KEY })
   })
 
   it('requests a bounded page and no assetId filter when none given', async () => {
     mockFetch.mockResolvedValueOnce(emptyPage())
-    await fetchOverlayActivity()
-    expect(mockFetch).toHaveBeenCalledWith('http://test-overlay/admin/activity?limit=100', { headers: {} })
+    await fetchOverlayActivity(wallet)
+    expect(calledUrl()).toBe('http://test-overlay/admin/activity?limit=100')
   })
 
-  it('encodes assetId, limit, and the cursor into the query string', async () => {
+  it('encodes the asset id as the overlay tokenId filter, the limit and the cursor into the query string', async () => {
     mockFetch.mockResolvedValueOnce(emptyPage())
-    await fetchOverlayActivity('tx id.0', { limit: 50, before: '2026-07-07T00:00:00.000Z' })
-    expect(mockFetch).toHaveBeenCalledWith(
-      'http://test-overlay/admin/activity?assetId=tx+id.0&limit=50&before=2026-07-07T00%3A00%3A00.000Z',
-      { headers: {} }
-    )
+    await fetchOverlayActivity(wallet, 'tx id.0', { limit: 50, before: '2026-07-07T00:00:00.000Z' })
+    expect(calledUrl()).toBe('http://test-overlay/admin/activity?tokenId=tx+id.0&limit=50&before=2026-07-07T00%3A00%3A00.000Z')
   })
 
-  it('sends the admin bearer token once configured (identity-bearing route)', async () => {
-    configureMandala({ adminApiToken: 'tok' })
+  it('signs the request with the wallet, never a bearer token (identity-bearing route)', async () => {
     mockFetch.mockResolvedValueOnce(emptyPage())
-    await fetchOverlayActivity('a.0')
-    expect(mockFetch).toHaveBeenCalledWith(
-      'http://test-overlay/admin/activity?assetId=a.0&limit=100',
-      { headers: { Authorization: 'Bearer tok' } }
-    )
+    await fetchOverlayActivity(wallet, 'a.0')
+    expect(calledHeaders()['X-Mandala-Identity']).toBe(PrivateKey.fromHex('66'.repeat(32)).toPublicKey().toString())
+    expect(calledHeaders()['X-Mandala-Signature']).toMatch(/^30[0-9a-f]+$/)
+    expect(calledHeaders().Authorization).toBeUndefined()
   })
 
   it('throws before fetching when configureMandala has not set the overlay URL', async () => {
     configureMandala({ overlayUrl: '' })
-    await expect(fetchOverlayActivity('a.0')).rejects.toThrow(/configureMandala/)
+    await expect(fetchOverlayActivity(wallet, 'a.0')).rejects.toThrow(/configureMandala/)
     expect(mockFetch).not.toHaveBeenCalled()
   })
 
   it('returns parsed page with cursor', async () => {
     mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ entries: [{ ...entry({}), amount: '30' }], nextCursor: 'c1' }) })
-    const page = await fetchOverlayActivity('a.0')
+    const page = await fetchOverlayActivity(wallet, 'a.0')
     expect(page.entries).toHaveLength(1)
     expect(page.nextCursor).toBe('c1')
   })
@@ -74,7 +75,7 @@ describe('fetchOverlayActivity', () => {
         nextCursor: null
       })
     })
-    const page = await fetchOverlayActivity('a.0')
+    const page = await fetchOverlayActivity(wallet, 'a.0')
     expect(page.entries.map(e => e.txid)).toEqual(['ok', 'max'])
     expect(page.entries[0].amount).toBe(7n)
     expect(page.entries[0].assetId).toBe('a.0')
@@ -86,12 +87,17 @@ describe('fetchOverlayActivity', () => {
 
   it('throws on a non-ok response', async () => {
     mockFetch.mockResolvedValueOnce({ ok: false, status: 500 })
-    await expect(fetchOverlayActivity('a.0')).rejects.toThrow('500')
+    await expect(fetchOverlayActivity(wallet, 'a.0')).rejects.toThrow('500')
+  })
+
+  it('names a clock-skew 401', async () => {
+    mockFetch.mockResolvedValueOnce({ ok: false, status: 401, json: async () => ({ error: 'unauthorized', code: 'ERR_ADMIN_CLOCK_SKEW' }) })
+    await expect(fetchOverlayActivity(wallet, 'a.0')).rejects.toThrow(/clock/)
   })
 
   it('returns an empty page for a malformed body', async () => {
     mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ nope: true }) })
-    expect(await fetchOverlayActivity('a.0')).toEqual({ entries: [], nextCursor: null })
+    expect(await fetchOverlayActivity(wallet, 'a.0')).toEqual({ entries: [], nextCursor: null })
   })
 })
 

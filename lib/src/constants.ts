@@ -33,15 +33,11 @@ export const TREASURY_BASKET = 'mandala treasury'
 export let OVERLAY_URL = ''
 export let OVERLAY_IDENTITY_KEY = ''
 export let MESSAGEBOX_URL = ''
-/** Bearer token for the overlay's identity-bearing /admin routes (registry, activity, admission). */
-export let ADMIN_API_TOKEN = ''
 
 export interface MandalaEndpoints {
   overlayUrl?: string
   overlayIdentityKey?: string
   messageBoxUrl?: string
-  /** Sent as `Authorization: Bearer …` on /admin/registry and /admin/activity, never on the public audit routes. */
-  adminApiToken?: string
   /**
    * Durable key/value store for the journals (D3c). Omit on the web — the
    * default adapter uses localStorage. React Native has no localStorage, so a
@@ -61,7 +57,6 @@ export function configureMandala (endpoints: MandalaEndpoints): void {
   if (endpoints.overlayUrl != null) OVERLAY_URL = endpoints.overlayUrl
   if (endpoints.overlayIdentityKey != null) OVERLAY_IDENTITY_KEY = endpoints.overlayIdentityKey
   if (endpoints.messageBoxUrl != null) MESSAGEBOX_URL = endpoints.messageBoxUrl
-  if (endpoints.adminApiToken != null) ADMIN_API_TOKEN = endpoints.adminApiToken
   if (endpoints.storage != null) configureStorage(endpoints.storage)
 }
 
@@ -80,8 +75,3 @@ export const OVERLAY_URL_UNSET =
  */
 export const OVERLAY_IDENTITY_KEY_UNSET =
   '@bsv/mandala: overlay identity key is not configured — call configureMandala({ overlayIdentityKey })'
-
-/** Headers for the identity-bearing /admin routes; empty until a token is configured. */
-export function adminAuthHeaders (): Record<string, string> {
-  return ADMIN_API_TOKEN === '' ? {} : { Authorization: `Bearer ${ADMIN_API_TOKEN}` }
-}
