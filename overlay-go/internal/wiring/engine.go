@@ -1,7 +1,7 @@
 // Package wiring assembles the Mandala overlay on BRC-162 with token topics on one overlay: Mongo, the v3 mandala
 // store and verifier, the static registry (tm_mandala / ls_mandala) and KYC (tm_mandala_kyc / ls_mandala_kyc) topics,
-// the TokenTopics registrar that alone creates tm_color_<id> / ls_color_<id>, the in-repo engine.Storage (enginestore), the two
-// maintenance gates and the host seams /submit and /arc-ingest use. The overlay neither syncs with peers nor
+// the TokenTopics registrar that alone creates tm_color_<id> / ls_color_<id>, the in-repo engine.Storage (enginestore), the
+// per-topic maintenance locks and the host seams /submit and /arc-ingest use. The overlay neither syncs with peers nor
 // advertises (token-topics design §14 A1.1).
 package wiring
 
@@ -54,19 +54,23 @@ type Config struct {
 	EvictionSettleDelay time.Duration
 }
 
-// App is the wired application: the engine, the Mandala stores, the registrar, the gates and the host seams httpapi
+// App is the wired application: the engine, the Mandala stores, the registrar, the locks and the host seams httpapi
 // serves from.
 type App struct {
-	Engine        *engine.Engine
-	Store         *mandala.Store
-	EngineStore   *enginestore.Store
-	Verifier      *mandala.Verifier
-	Mongo         *mongo.Database
-	Tokens        *TokenTopics
-	Registry      *mandala.TokenRegistryTopicManager
-	Gate          *maintenance.Gate
-	ReconcileLock *maintenance.Gate
-	// OwnerIndex runs the boot and interval refold + reconcile and answers the readiness check.
+	Engine      *engine.Engine
+	Store       *mandala.Store
+	EngineStore *enginestore.Store
+	Verifier    *mandala.Verifier
+	Mongo       *mongo.Database
+	Tokens      *TokenTopics
+	Registry    *mandala.TokenRegistryTopicManager
+	// Locks are the per-topic shared/exclusive locks: submits take their topics shared, evictions and the owner-index
+	// steps take one token's topic exclusively (finding P1).
+	Locks *maintenance.Locks
+	// SubmitGate is what /submit holds for the whole request: its topics' shared slots, refused (retryable) while a
+	// named token still waits for its first refold since boot.
+	SubmitGate *SubmitGate
+	// OwnerIndex runs the boot and interval refold, sweep, balance rebuild and reconcile and answers the readiness check.
 	OwnerIndex *OwnerIndexMaintenance
 
 	ArcadeEnabled       bool
@@ -243,27 +247,27 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		HostingURL:   cfg.HostingURL,
 	})
 
-	gate := maintenance.NewGate(maintenance.DefaultDrainTimeout)
-	reconcileLock := maintenance.NewGate(maintenance.DefaultDrainTimeout)
+	locks := maintenance.NewLocks(maintenance.DefaultDrainTimeout)
 	tokens := NewTokenTopics(eng, cfg.TokenAllowlist, cfg.TokenAllowlistSet, tokenTopicFactory(deps, verifier, store, es))
 	ownerIndex := NewOwnerIndexMaintenance(OwnerIndexDeps{
-		Gate:                gate,
-		ReconcileLock:       reconcileLock,
+		Locks:               locks,
 		TokenIDsWithHistory: store.TokenIDsWithHistory,
-		RebuildState: func(ctx context.Context, tokenID string) error {
-			return mandala.RebuildState(ctx, store, tokenID, "")
+		RefoldToken: func(ctx context.Context, tokenID, since string, exclusive mandala.Section) (string, error) {
+			stamp, _, err := mandala.RefoldToken(ctx, store, tokenID, since, exclusive)
+			return stamp, err
 		},
-		Reconcile: func(ctx context.Context, topic string) (mandala.ReconcileResult, error) {
-			return mandala.ReconcileOwnerIndex(ctx, mandala.ReconcileDeps{Store: store, Engine: es, Topic: topic})
+		Reconcile: func(ctx context.Context, topic string, shared mandala.Section) (mandala.ReconcileResult, error) {
+			return mandala.ReconcileOwnerIndex(ctx, mandala.ReconcileDeps{Store: store, Engine: es, Topic: topic, Shared: shared})
 		},
 		Topics: ownerIndexTopics(tokens),
 		Logf:   log.Printf,
-		SweepOwnerIndex: func(ctx context.Context) (int, error) {
-			return mandala.SweepOwnerIndex(ctx, mandala.SweepDeps{Store: store, Engine: es, Spends: spends, Applied: es, TokenIDs: tokens.Registered()})
+		SweepOwnerIndex: func(ctx context.Context, tokenID string, exclusive mandala.Section) (int, error) {
+			return mandala.SweepOwnerIndex(ctx, mandala.SweepDeps{Store: store, Engine: es, Spends: spends, Applied: es, TokenIDs: []string{tokenID},
+				Exclusive: func(ctx context.Context, _ string, fn func(context.Context) error) error { return exclusive(ctx, fn) }})
 		},
 		RebuildBalances: store.RebuildBalances,
 	})
-	evictD := evictDeps{es: es, store: store, quiesce: maintenance.ReconcileThenSubmit(reconcileLock, gate), tracker: tracker}
+	evictD := evictDeps{es: es, store: store, locks: locks, tracker: tracker}
 	evict := evictTx(evictD)
 	var evictions *EvictionWorker
 	if txStatus != nil {
@@ -280,8 +284,8 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		Mongo:                     db,
 		Tokens:                    tokens,
 		Registry:                  registry,
-		Gate:                      gate,
-		ReconcileLock:             reconcileLock,
+		Locks:                     locks,
+		SubmitGate:                &SubmitGate{locks: locks, pending: ownerIndex.Pending},
 		OwnerIndex:                ownerIndex,
 		ArcadeEnabled:             cfg.ArcadeURL != "",
 		ArcadeCallbackToken:       cfg.ArcadeCallbackToken,
@@ -298,10 +302,14 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	return app, nil
 }
 
-// Start runs the boot union (TT §6.2.1), then the registry's boot repair (D-21), then the boot refold + reconcile over
-// the topics it registered (before the overlay listens), then arms the 30-minute interval and, with Arcade, the eviction
-// worker. A boot-union or repair
-// fault fails boot; an owner-index fault only degrades readiness.
+// Start runs the boot union (TT §6.2.1) and the registry's boot repair (D-21), marks every token with admin history
+// pending, and starts the owner-index maintenance in the background: its first run (refold, sweep, balances,
+// reconcile; O(history) and O(outputs)) begins at once, and the 30-minute interval follows; with Arcade, the eviction
+// worker starts too. It returns without waiting for that run (finding P2): the caller listens at once, readiness reads
+// degraded until the run ends, and a submit naming a pending token, or a read of it (httpapi.WithTokenPending), gets a
+// retryable 503 until that token's refold has run. What Start does before it returns is a read of the registry, the
+// journal topics, the metadata and the history's token ids, so a known token never answers unknown-topic (Review
+// Focus 4). A fault in any of those fails boot; an owner-index fault only degrades readiness.
 func (a *App) Start(ctx context.Context) error {
 	if _, err := a.Tokens.Boot(ctx, a.Store.AllRegistryTokenIDs, journalTokenIDs(a.Store)); err != nil {
 		return fmt.Errorf("wiring: start: %w", err)
@@ -313,7 +321,11 @@ func (a *App) Start(ctx context.Context) error {
 	if len(restored) > 0 {
 		log.Printf("wiring: restored %d lost token registry record(s): %v", len(restored), restored)
 	}
-	a.OwnerIndex.RunOnce(ctx)
+	withHistory, err := a.Store.TokenIDsWithHistory(ctx)
+	if err != nil {
+		return fmt.Errorf("wiring: start: tokens with admin history: %w", err)
+	}
+	a.OwnerIndex.MarkPending(withHistory)
 	a.OwnerIndex.Start(OwnerIndexInterval)
 	if a.Evictions != nil {
 		a.Evictions.Start(EvictionCheckInterval)
@@ -321,10 +333,35 @@ func (a *App) Start(ctx context.Context) error {
 	return nil
 }
 
-// Close stops the owner-index interval and the eviction worker. It never disconnects Mongo; the caller owns the client.
+// SubmitGate is /submit's hold on its topics (httpapi.SubmitGate): a shared slot on every named topic, after refusing
+// a topic whose token still waits for its first refold since boot.
+type SubmitGate struct {
+	locks   *maintenance.Locks
+	pending func(topic string) bool
+}
+
+// errTokenPending is a named token whose first refold since boot has not run; the submit is retryable.
+type errTokenPending struct{ topic string }
+
+func (e *errTokenPending) Error() string {
+	return fmt.Sprintf("%s is still being checked after a restart; retry", e.topic)
+}
+
+// Enter takes topics shared (maintenance.Locks.Shared) unless one is pending. release is idempotent.
+func (g *SubmitGate) Enter(ctx context.Context, topics []string) (release func(), err error) {
+	for _, topic := range topics {
+		if g.pending != nil && g.pending(topic) {
+			return nil, &errTokenPending{topic: topic}
+		}
+	}
+	return g.locks.Shared(ctx, topics)
+}
+
+// Close stops the owner-index maintenance (cancelling a run in flight and waiting for it to end) and the eviction
+// worker. It never disconnects Mongo; the caller owns the client.
 func (a *App) Close() {
 	if a.OwnerIndex != nil {
-		a.OwnerIndex.Stop()
+		a.OwnerIndex.Close()
 	}
 	if a.Evictions != nil {
 		a.Evictions.Stop()

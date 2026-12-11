@@ -608,7 +608,8 @@ func (s *Store) AdmittedOutputIndexes(ctx context.Context, topic, txid string) (
 // is still unread). Its reach is every topic, so it may only run where the
 // transaction's spends are void on every topic (V-15 audit); its callers are
 // wiring's broadcast-failure compensation, which skips a txid applied on any
-// topic (V-14), and wiring's terminal-status eviction, which runs quiesced.
+// topic (V-14), and wiring's terminal-status eviction, which holds every topic
+// the transaction touched exclusively.
 // MarkUTXOsAsSpent's CAS rollback does not use it. Returns the number of
 // documents modified (0 when nothing matched — re-running is a harmless no-op).
 func (s *Store) UnmarkSpentBySpendTxid(ctx context.Context, spendTxid string) (int64, error) {
@@ -752,6 +753,20 @@ func (s *Store) HasEngineFootprint(ctx context.Context, txid string) (bool, erro
 	}
 	n, err = s.outputs.CountDocuments(ctx, bson.D{{Key: "spendTxid", Value: txid}}, options.Count().SetLimit(1))
 	return n > 0, err
+}
+
+// OutputTopics lists, sorted and once each, every topic holding an output document of txid; []string{} when none.
+// Not part of engine.Storage — terminal-status eviction locks these topics before it deletes the outputs.
+func (s *Store) OutputTopics(ctx context.Context, txid string) ([]string, error) {
+	var topics []string
+	if err := s.outputs.Distinct(ctx, "topic", bson.D{{Key: "txid", Value: txid}}).Decode(&topics); err != nil {
+		return nil, err
+	}
+	if topics == nil {
+		topics = []string{}
+	}
+	slices.Sort(topics)
+	return topics, nil
 }
 
 // DeleteOutputsByTxid removes every output document of txid across all

@@ -134,8 +134,8 @@ func TestBuildRegistersOnlyTheStaticTopicsAndNoSync(t *testing.T) {
 	if app.Store == nil || app.EngineStore == nil || app.Verifier == nil || app.Tokens == nil || app.Registry == nil {
 		t.Fatalf("incomplete App: %+v", app)
 	}
-	if app.Gate == nil || app.ReconcileLock == nil || app.Gate == app.ReconcileLock {
-		t.Fatal("Build must create two distinct gates (submit gate, reconcile lock)")
+	if app.Locks == nil || app.SubmitGate == nil || app.SubmitGate.locks != app.Locks {
+		t.Fatal("Build must create the per-topic locks and the submit gate over them")
 	}
 	if app.PrepareSubmitCompensation == nil || app.AppliedAdmissionProof == nil || app.FindRawTxs == nil || app.OutputBeefWhere == nil {
 		t.Fatal("the always-set seams must be wired without Arcade")
@@ -229,6 +229,9 @@ func TestBuildWithArcadeURLDefaultsBroadcasterAndTracker(t *testing.T) {
 	}
 	if _, ok := app.Engine.ChainTracker.(*arcade.Chaintracks); !ok {
 		t.Fatalf("Engine.ChainTracker = %T, want *arcade.Chaintracks", app.Engine.ChainTracker)
+	}
+	if app.Evictions == nil || app.Evictions.d.locks != app.Locks {
+		t.Fatal("the eviction worker must take the per-topic locks submits and maintenance take")
 	}
 }
 

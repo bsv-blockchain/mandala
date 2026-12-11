@@ -13,8 +13,8 @@ import (
 	"github.com/sirdeggen/mandala/overlay-go/internal/mandala"
 )
 
-func registerLookupRoutes(f *fiber.App, l Lookuper) {
-	f.Post("/lookup", lookupHandler(l))
+func registerLookupRoutes(f *fiber.App, l Lookuper, pending TokenPending) {
+	f.Post("/lookup", lookupHandler(l, pending))
 }
 
 // lookupRequestBody mirrors the shape the TS overlay validates against
@@ -34,8 +34,9 @@ type lookupRequestBody struct {
 // intentionally never read — we always answer application/json, which is
 // one of the two encodings the TS LookupResolver accepts (switched on
 // response Content-Type), and the binary aggregation mode is out of
-// scope for this port.
-func lookupHandler(l Lookuper) fiber.Handler {
+// scope for this port. A token's ls_color_<id> service answers a retryable 503 while the token is pending its first
+// refold since boot (finding F2).
+func lookupHandler(l Lookuper, pending TokenPending) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		var req lookupRequestBody
 		if err := json.Unmarshal(c.Body(), &req); err != nil {
@@ -43,6 +44,11 @@ func lookupHandler(l Lookuper) fiber.Handler {
 		}
 		if req.Service == "" || req.Query == nil {
 			return errorResponse(c, fiber.StatusBadRequest, "invalid request: body must contain \"service\" (string) and \"query\" fields")
+		}
+		if pending != nil {
+			if id, ok := tokenIDOfLookup(req.Service); ok && pending(id) {
+				return verdictResponse(c, verdictUnavailable, pendingMessage(id), "")
+			}
 		}
 
 		answer, err := l.Lookup(c.UserContext(), &lookup.LookupQuestion{
@@ -67,6 +73,13 @@ func lookupHandler(l Lookuper) fiber.Handler {
 		}
 		return c.Status(fiber.StatusOK).JSON(wire)
 	}
+}
+
+// tokenIDOfLookup maps "ls_color_<hex>_0" back to its token id ("<hex>_0", 66 bytes).
+func tokenIDOfLookup(service string) (string, bool) {
+	id := service[max(0, len(service)-66):]
+	l, err := mandala.TokenLookup(id)
+	return id, err == nil && l == service
 }
 
 // lookupRefusal classifies a lookup error by type, never by message: a refusal of the question itself (a

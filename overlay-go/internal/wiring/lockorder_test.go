@@ -1,15 +1,17 @@
 package wiring
 
 // Review Focus 3 (Q3 plan): a double-clicked deploy beside maintenance. Two
-// identical deploy submits each hold the submit gate's shared slot, call
-// TokenTopics.Ensure for the same token and run the real engine Submit on its
-// topic, while an owner-index refold asks for the gate's exclusive section.
-// Lock order under test: gate shared slot -> registrar mutex; the exclusive
-// section waits for both slots and never calls Ensure.
+// identical deploy submits each hold their topics' shared slots (tm_mandala and
+// the new token's topic), call TokenTopics.Ensure for the same token and run the
+// real engine Submit on its topic, while an owner-index refold asks for that
+// token's topic exclusively. Lock order under test: the quiesce guard, then the
+// topics in canonical order (maintenance.Locks), then the registrar mutex; the
+// exclusive section waits for both submits and never calls Ensure.
 
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,7 +37,8 @@ func TestLockOrderConcurrentDeploysWithMaintenance(t *testing.T) {
 
 	factory := &countingFactory{}
 	tokens := NewTokenTopics(eng, nil, false, factory.build)
-	gate := maintenance.NewGate(5 * time.Second) // a deadlock surfaces as *BusyError inside the 10 s deadline
+	locks := maintenance.NewLocks(5 * time.Second) // a deadlock surfaces as *BusyError inside the 10 s deadline
+	gate := &SubmitGate{locks: locks}
 
 	var released atomic.Int32
 	entered := make(chan struct{}, 2)
@@ -43,7 +46,7 @@ func TestLockOrderConcurrentDeploysWithMaintenance(t *testing.T) {
 	results := make(chan error, 2)
 	for range 2 {
 		go func() {
-			release, err := gate.Enter(ctx)
+			release, err := gate.Enter(ctx, []string{topic, mandala.MandalaTopic})
 			if err != nil {
 				results <- err
 				return
@@ -64,7 +67,7 @@ func TestLockOrderConcurrentDeploysWithMaintenance(t *testing.T) {
 			}()
 		}()
 	}
-	// Barrier: both shared slots are held before maintenance asks for the gate,
+	// Barrier: both shared slots are held before maintenance asks for the topic,
 	// so writer preference cannot keep either submit out.
 	for range 2 {
 		select {
@@ -78,17 +81,26 @@ func TestLockOrderConcurrentDeploysWithMaintenance(t *testing.T) {
 	releasesSeen.Store(-1)
 	exclusiveErr := make(chan error, 1)
 	go func() {
-		exclusiveErr <- gate.Exclusive(ctx, func(context.Context) error {
+		exclusiveErr <- locks.WithExclusive(ctx, []string{topic}, func(context.Context) error {
 			releasesSeen.Store(released.Load())
 			return nil
 		})
 	}()
-	for !gate.Busy() {
+	for !locks.Busy(topic) {
 		select {
 		case <-ctx.Done():
 			t.Fatal("the exclusive section never started waiting")
 		case <-time.After(time.Millisecond):
 		}
+	}
+	// The queued exclusive holds back only this token's topic: a submit naming another token and tm_mandala
+	// (an unrelated deploy) gets in at once.
+	other, cancelOther := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancelOther()
+	if release, err := gate.Enter(other, []string{mandala.TokenTopicOfTxid(strings.Repeat("9", 64)), mandala.MandalaTopic}); err != nil {
+		t.Fatalf("an unrelated deploy waited for maintenance on %s: %v", topic, err)
+	} else {
+		release()
 	}
 	close(proceed)
 
