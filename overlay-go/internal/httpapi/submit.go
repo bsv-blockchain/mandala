@@ -47,7 +47,9 @@ type AppliedAdmissionProof func(ctx context.Context, txid string) (map[string][]
 // and returns the compensation run only on a broadcast failure (wiring.prepareSubmitCompensation).
 type PrepareSubmitCompensation func(ctx context.Context, beef []byte, topics []string) (compensate func(context.Context) error, restore *mandala.RestoreSnapshot, err error)
 
-// submitDeps are POST /submit's collaborators. Task 23 adds the deploy hook and the maintenance gate here.
+// submitDeps are POST /submit's collaborators: the engine, broadcast-failure compensation, and the admission
+// signer, record, and applied proof. The maintenance gate and the deploy hook are /submit middleware
+// (WithSubmitGate, WithDeployHook).
 type submitDeps struct {
 	submitter Submitter
 	prepare   PrepareSubmitCompensation
@@ -56,8 +58,14 @@ type submitDeps struct {
 	proof     AppliedAdmissionProof
 }
 
-func registerSubmitRoutes(f *fiber.App, d submitDeps) {
-	f.Post("/submit", submitHandler(d))
+// registerSubmitRoutes mounts POST /submit. before runs in order ahead of the core handler: the maintenance gate
+// (step 0), then the host rules (steps 2a and 2b), when newServer configured them. They are route handlers, so they
+// run only for the path Fiber matches to POST /submit.
+func registerSubmitRoutes(f *fiber.App, d submitDeps, before ...fiber.Handler) {
+	handlers := make([]fiber.Handler, 0, len(before)+1)
+	handlers = append(handlers, before...)
+	handlers = append(handlers, submitHandler(d))
+	f.Post("/submit", handlers...)
 }
 
 // submitHandler is POST /submit on v3 (steps numbered as in the plan's Task 20 order).
@@ -490,11 +498,9 @@ func hostRuleVerdict(code mandala.Code) Verdict {
 // they never run beside a submit, and a waiting exclusive section holds new submits back (writer preference).
 // Lock order (Global Constraints): this shared slot is taken BEFORE the registrar mutex (Ensure, in
 // submitHostRulesMiddleware) and released after it; Ensure never waits on the gate; the gate is not re-entrant.
+// It is a handler of POST /submit, so a path that route does not match (a prefix such as /submitX) takes no slot.
 func submitGateMiddleware(g SubmitGate) fiber.Handler {
 	return func(c *fiber.Ctx) error {
-		if c.Method() != fiber.MethodPost {
-			return c.Next()
-		}
 		release, err := g.Enter(c.UserContext())
 		if err != nil {
 			return verdictResponse(c, hostRuleVerdict(mandala.CodeUnavailable), "maintenance gate unavailable: "+err.Error(), "")
@@ -514,12 +520,10 @@ type hostRules struct {
 
 // submitHostRulesMiddleware runs /submit steps 2a and 2b for submits that name tm_mandala. It re-reads X-Topics,
 // the CompactSize framing and the BEEF itself and hands every malformed request to the core handler (c.Next), so
-// Task 20's steps 1-2 keep their answers and the wire order is 1-2 → 2a → 2b → 3-10.
+// Task 20's steps 1-2 keep their answers and the wire order is 1-2 → 2a → 2b → 3-10. It is a handler of POST
+// /submit, so a path that route does not match (a prefix such as /submitX) is never seen here.
 func submitHostRulesMiddleware(h hostRules) fiber.Handler {
 	return func(c *fiber.Ctx) error {
-		if c.Method() != fiber.MethodPost {
-			return c.Next()
-		}
 		topics, ok := hostRuleTopics(c.Get("X-Topics"))
 		if !ok || !slices.Contains(topics, mandala.MandalaTopic) {
 			return c.Next()
@@ -580,36 +584,19 @@ func submitHostRulesMiddleware(h hostRules) fiber.Handler {
 	}
 }
 
-// hostRuleTopics parses X-Topics as the core does (a JSON array of strings); ok is false when the core would refuse it.
+// hostRuleTopics parses X-Topics through parseTopicsHeader (step 1). ok is false when that helper would refuse
+// the header, so steps 2a and 2b never see a topic list step 1 would reject.
 func hostRuleTopics(header string) ([]string, bool) {
-	if header == "" {
-		return nil, false
-	}
-	var topics []string
-	if err := json.Unmarshal([]byte(header), &topics); err != nil {
-		return nil, false
-	}
-	return topics, true
+	topics, problem := parseTopicsHeader(header)
+	return topics, problem == ""
 }
 
-// hostRuleSplitBody splits the body exactly as the core's step 2 (canonical CompactSize BEEF length, then the
-// off-chain values); ok is false when the core would refuse the framing.
+// hostRuleSplitBody splits the body through splitSubmitBody (step 2). ok is false when that helper would refuse
+// the framing, so steps 2a and 2b never see a body step 2 would reject.
 func hostRuleSplitBody(c *fiber.Ctx) (beef, offChain []byte, ok bool) {
-	body := c.Body()
-	if c.Get("x-includes-off-chain-values") != "true" {
-		return body, nil, true
-	}
-	r := bytes.NewReader(body)
-	n, err := readVarInt(r)
-	if err != nil {
-		return nil, nil, false
-	}
-	consumed := len(body) - r.Len()
-	if n > uint64(len(body)-consumed) {
-		return nil, nil, false
-	}
-	end := consumed + int(n)
-	return body[consumed:end], body[end:], true
+	var problem string
+	beef, offChain, problem = splitSubmitBody(c.Body(), c.Get("x-includes-off-chain-values") == "true")
+	return beef, offChain, problem == ""
 }
 
 // hostRuleParseBeef is the core's txid derivation (transaction.ParseBeef: the atomic subject, else the parsed tx).
