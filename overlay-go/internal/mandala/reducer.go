@@ -44,6 +44,18 @@ func foldIsFrozen(frozen []FrozenRef, outpoint string) bool {
 	return false
 }
 
+// foldIsEvicted reports whether the outpoint was already evicted by a reissue. An evicted coin is
+// gone from the supply view; re-freezing it would let it be re-reissued and mint replacement units
+// a second time (audit finding 2), so freezeOutput treats it as a no-op.
+func foldIsEvicted(evicted []string, outpoint string) bool {
+	for _, e := range evicted {
+		if strings.ToLower(e) == outpoint {
+			return true
+		}
+	}
+	return false
+}
+
 func foldUnfrozen(frozen []FrozenRef, outpoint string) []FrozenRef {
 	out := make([]FrozenRef, 0, len(frozen))
 	for _, f := range frozen {
@@ -98,6 +110,11 @@ func FoldAction(prev AssetAdminState, d AdminDetails, fc FoldContext) AssetAdmin
 		}
 		op := strings.ToLower(d.Outpoint)
 		if foldIsFrozen(s.FrozenOutpoints, op) {
+			break
+		}
+		// An evicted (already-reissued) coin must never be re-frozen: a second freeze followed by a
+		// second reissue would mint replacement units again and inflate supply (audit finding 2).
+		if foldIsEvicted(s.EvictedOutpoints, op) {
 			break
 		}
 		ref := FrozenRef{Outpoint: op, Amount: zeroAmount()}
