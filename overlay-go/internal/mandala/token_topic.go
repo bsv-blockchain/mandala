@@ -98,6 +98,9 @@ func (m *TokenTopicManager) identify(ctx context.Context, beef *transaction.Beef
 	if tx == nil {
 		return fail(fmt.Errorf("%s: transaction %s not found in beef", m.topic, txid))
 	}
+	if err := requireUnminedSubject(tx); err != nil {
+		return fail(err)
+	}
 	txidHex := txid.String()
 	if journal && m.deps.Spends != nil {
 		if err := requireUnspent(ctx, m.deps.Spends, m.topic, tx, txidHex, previousCoins); err != nil {
@@ -160,6 +163,19 @@ func (m *TokenTopicManager) identify(ctx context.Context, beef *transaction.Beef
 		OutputsToAdmit: admittedOutputIndices(v.Outputs),
 		CoinsToRetain:  retainedInputIndices(v.Inputs),
 	}, nil
+}
+
+// requireUnminedSubject refuses a subject transaction that carries a merkle path (audit finding 1).
+// go-sdk's spv.Verify skips a transaction's input script checks when its merkle path verifies, and
+// in scripts-only mode the chain tracker accepts every root — so a merkle path smuggled in on a
+// submitted transaction would let anyone spend any coin with an invalid signature. A wallet submits
+// an unmined transaction; a mined one reaches the node through merkle-proof ingestion, never this
+// admission path. Ancestry transactions may still carry merkle paths; only the subject is judged.
+func requireUnminedSubject(tx *transaction.Transaction) error {
+	if tx != nil && tx.MerklePath != nil {
+		return rSubjectMerklePath()
+	}
+	return nil
 }
 
 // requireUnspent is the conflicting-spend guard (D-6), shared by every token topic and tm_mandala_kyc

@@ -63,6 +63,9 @@ func (m *KYCTopicManager) identify(ctx context.Context, beef *transaction.Beef, 
 	if tx == nil {
 		return none, fmt.Errorf("%s: transaction %s not found in beef", KYCTopic, txid)
 	}
+	if err := requireUnminedSubject(tx); err != nil {
+		return none, err
+	}
 	txidHex := txid.String()
 	// V-17: a double spend of the registry authority is a final ERR_INPUT_SPENT naming the competitor,
 	// checked before the envelope as on the token topics; the transaction's own mark passes.
