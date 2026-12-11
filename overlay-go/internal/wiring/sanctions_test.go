@@ -157,25 +157,24 @@ func TestSanctionsListSeesEqualSizeInPlaceRewrites(t *testing.T) {
 func TestSanctionsListBackstopRereadsAnUnchangedStat(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sanctions.json")
 	clock := &fakeClock{t: time.Now().Add(time.Hour)} // every mtime is long past: never racy
-	// Load keyG, then rewrite in place with key2G; retry until the rewrite kept the stat the provider cached.
-	var s *SanctionsList
-	statKept := false
-	for i := 0; i < 200 && !statKept; i++ {
-		writeFile(t, path, listOf(keyG))
-		s = mustList(t, path, clock.now, nil)
-		cached, err := os.Stat(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		writeFile(t, path, listOf(key2G))
-		after, err := os.Stat(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		statKept = os.SameFile(cached, after) && after.Size() == cached.Size() && after.ModTime().Equal(cached.ModTime())
+	// Load keyG, then rewrite in place with key2G and put the cached mtime back (same inode, same size), so the
+	// stat the provider cached still matches however fine the file system's mtime is.
+	writeFile(t, path, listOf(keyG))
+	s := mustList(t, path, clock.now, nil)
+	cached, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !statKept {
-		t.Fatal("no in-place rewrite kept (inode, size, mtime) in 200 tries; the file system's mtime is too fine to stage this")
+	writeFile(t, path, listOf(key2G))
+	if err := os.Chtimes(path, cached.ModTime(), cached.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(cached, after) || after.Size() != cached.Size() || !after.ModTime().Equal(cached.ModTime()) {
+		t.Fatal("could not stage an in-place rewrite that keeps (inode, size, mtime)")
 	}
 	wantScreen(t, s, keyG, true) // stat unchanged and not racy: the cached list stands until the backstop
 	clock.add(sanctionsRereadEvery)
