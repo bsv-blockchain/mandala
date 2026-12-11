@@ -357,7 +357,7 @@ export ISSUER_ROOT_KEY=<32-byte hex — the issuer's wallet root key, SSM in pro
 export FK_API_KEY=<random string, at least 32 chars>
 export FK_NETWORK=test
 export FK_STORAGE_CONFIG=./fuelkeeper-infra.yaml   # path to the yaml below
-export FUEL_ASSET_IDS=                             # comma list of "<64 hex>.<vout>" genesis outpoints, or empty = nothing eligible yet
+export FUEL_ASSET_IDS=                             # comma list of 1Color token ids "<64 hex deploy txid>_0", or empty = nothing eligible yet
 ```
 
 A few you would plausibly change for a local run (defaults shown; full surface
