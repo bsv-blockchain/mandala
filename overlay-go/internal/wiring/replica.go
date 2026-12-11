@@ -253,7 +253,12 @@ func (r *Replica) step(ctx context.Context) error {
 		if g.Epoch != epoch && epoch != 0 {
 			r.endTenure(nil)
 		}
-		if err := r.h.acquired(ctx); err != nil {
+		// Under transMu: an end of the last tenure (the deadline timer's) must have halted its maintenance before the
+		// pending set is marked again, or a cut-off run could clear what this marks.
+		r.transMu.Lock()
+		err := r.h.acquired(ctx)
+		r.transMu.Unlock()
+		if err != nil {
 			r.giveBack(g.Epoch)
 			return fmt.Errorf("lease epoch %d: %w", g.Epoch, err)
 		}
