@@ -510,17 +510,21 @@ type stubCompensation struct {
 	compensateCalls int
 	gotBeef         []byte
 	gotTopics       []string
+	gotCtxErr       error // the compensation ctx's Err when it ran
+	gotFence        bool  // what its fence read when it ran
 }
 
-func (s *stubCompensation) prepare(_ context.Context, beef []byte, topics []string) (func(context.Context) error, *mandala.RestoreSnapshot, error) {
+func (s *stubCompensation) prepare(_ context.Context, beef []byte, topics []string) (func(context.Context, func() bool) error, *mandala.RestoreSnapshot, error) {
 	s.prepareCalls++
 	s.gotBeef = append([]byte(nil), beef...)
 	s.gotTopics = append([]string(nil), topics...)
 	if s.prepareErr != nil {
 		return nil, nil, s.prepareErr
 	}
-	return func(context.Context) error {
+	return func(ctx context.Context, fence func() bool) error {
 		s.compensateCalls++
+		s.gotCtxErr = ctx.Err()
+		s.gotFence = fence()
 		return s.compensateErr
 	}, s.restore, nil
 }

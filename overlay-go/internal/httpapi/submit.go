@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"slices"
+	"time"
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -44,7 +45,7 @@ type AppliedAdmissionProof func(ctx context.Context, txid string) (map[string][]
 
 // PrepareSubmitCompensation snapshots a submit's inputs before Engine.Submit (the restore snapshot the record keeps)
 // and returns the compensation run only on a broadcast failure (wiring.prepareSubmitCompensation).
-type PrepareSubmitCompensation func(ctx context.Context, beef []byte, topics []string) (compensate func(context.Context) error, restore *mandala.RestoreSnapshot, err error)
+type PrepareSubmitCompensation func(ctx context.Context, beef []byte, topics []string) (compensate func(ctx context.Context, fence func() bool) error, restore *mandala.RestoreSnapshot, err error)
 
 // submitDeps are POST /submit's collaborators. Task 23 adds the deploy hook and the maintenance gate here.
 type submitDeps struct {
@@ -53,6 +54,7 @@ type submitDeps struct {
 	signer    mandala.AdmissionSigner
 	recorder  AdmissionRecorder
 	proof     AppliedAdmissionProof
+	discover  TokenDiscovery // nil: an unhosted topic is final
 }
 
 func registerSubmitRoutes(f *fiber.App, d submitDeps) {
@@ -76,9 +78,19 @@ func submitHandler(d submitDeps) fiber.Handler {
 		ctx := mandala.WithOffChainValues(c.UserContext(), offChain)
 		txid, txidErr := txidFromBeef(beef)
 
-		// 3. Every named topic must be hosted before anything is read or written (G6, A1.3).
+		// 3. Every named topic must be hosted before anything is read or written (G6, A1.3). A token topic not hosted
+		// yet is looked up in Mongo once (a deploy the previous writer admitted since this replica's last topic poll).
+		// A fault in that look-up is a retryable 503.
 		for _, topic := range topics {
-			if !d.submitter.HasTopicManager(topic) {
+			if d.submitter.HasTopicManager(topic) {
+				continue
+			}
+			found, err := d.discovered(ctx, topic)
+			if err != nil {
+				log.Printf("submit: token topic re-check of %s failed: %v", topic, err)
+				return verdictResponse(c, verdictUnavailable, "topic "+topic+" could not be looked up; retry", "")
+			}
+			if !found {
 				return verdictResponse(c, verdictShape, unknownTopicDescription+": "+topic, "")
 			}
 		}
@@ -100,7 +112,7 @@ func submitHandler(d submitDeps) fiber.Handler {
 		}
 
 		// 6. Snapshot before the engine can mark anything spent.
-		var compensate func(context.Context) error
+		var compensate func(context.Context, func() bool) error
 		var restore *mandala.RestoreSnapshot
 		if d.prepare != nil {
 			var err error
@@ -117,19 +129,29 @@ func submitHandler(d submitDeps) fiber.Handler {
 			}
 		}
 
-		// 8. The engine.
+		// 8. The engine, only while the writer tenure that admitted the request still holds (the fence re-check; the
+		// end of the tenure also cancels ctx).
+		if !writerFenceHolds(ctx) {
+			return notWriter(c)
+		}
 		steak, err := d.submitter.Submit(ctx, overlay.TaggedBEEF{Beef: beef, Topics: topics, OffChainValues: offChain}, engine.SubmitModeCurrent, nil)
 
-		// 9. A refusal or a fault.
+		// 9. A refusal or a fault. The writes after the engine run on a ctx detached from the request (the end of the
+		// tenure cancels the request, and the client may have gone) and bounded; the compensation gets the fence and,
+		// once the tenure has ended, hands itself to the next writer instead of writing. A refusal is persisted only
+		// while the fence holds (a retry on the next writer reproduces it).
 		if err != nil {
+			wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postEngineWriteTimeout)
+			defer cancel()
+			fence := func() bool { return writerFenceHolds(ctx) }
 			if compensate != nil && arcade.IsBroadcastFailureErr(err) {
-				if cerr := compensate(ctx); cerr != nil {
-					log.Printf("submit: broadcast-failure compensation failed (state may need manual repair): submit=%v compensation=%v", err, cerr)
+				if cerr := compensate(wctx, fence); cerr != nil {
+					log.Printf("submit: broadcast-failure compensation not run here: submit=%v compensation=%v", err, cerr)
 				}
 			}
 			sv := VerdictForSubmitError(err)
-			if sv.Persistable() && d.recorder != nil && txidErr == nil {
-				if perr := d.recorder.MarkRefused(ctx, mandala.Refusal{
+			if sv.Persistable() && d.recorder != nil && txidErr == nil && fence() {
+				if perr := d.recorder.MarkRefused(wctx, mandala.Refusal{
 					Txid: txid, Code: sv.Verdict.Code, Description: sv.Description, SpendTxid: sv.SpendTxid, PayloadHash: payloadHash, Topic: sv.Topic,
 				}); perr != nil {
 					log.Printf("submit: persisting final verdict %s for %s failed: %v", sv.Verdict.Code, txid, perr)
@@ -161,6 +183,23 @@ func submitHandler(d submitDeps) fiber.Handler {
 		}
 		return c.Status(fiber.StatusOK).JSON(entries)
 	}
+}
+
+// postEngineWriteTimeout bounds the writes /submit makes after a failed engine call (compensation, refusal record).
+const postEngineWriteTimeout = 10 * time.Second
+
+// discovered reports whether topic is a token topic Discover found in Mongo and registered (an error: the look-up
+// failed).
+func (d submitDeps) discovered(ctx context.Context, topic string) (bool, error) {
+	id, ok := mandala.TokenIDOfTopic(topic)
+	if !ok || d.discover == nil {
+		return false, nil
+	}
+	found, err := d.discover(ctx, id)
+	if err != nil || !found {
+		return false, err
+	}
+	return d.submitter.HasTopicManager(topic), nil
 }
 
 // parseTopicsHeader reads X-Topics as a JSON array of strings and deduplicates it, keeping first positions.

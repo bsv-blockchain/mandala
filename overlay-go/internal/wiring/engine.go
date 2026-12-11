@@ -22,6 +22,7 @@ import (
 
 	"github.com/sirdeggen/mandala/overlay-go/internal/arcade"
 	"github.com/sirdeggen/mandala/overlay-go/internal/enginestore"
+	"github.com/sirdeggen/mandala/overlay-go/internal/lease"
 	"github.com/sirdeggen/mandala/overlay-go/internal/maintenance"
 	"github.com/sirdeggen/mandala/overlay-go/internal/mandala"
 )
@@ -52,6 +53,14 @@ type Config struct {
 	// EvictionSettleDelay is the least time between the two REJECTED reads of Arcade an eviction needs
 	// (EVICTION_SETTLE_DELAY; 0 means DefaultEvictionWorkerConfig's 10 minutes).
 	EvictionSettleDelay time.Duration
+	// InstanceID names this replica in the writer lease (OVERLAY_INSTANCE_ID; "" means DefaultInstanceID()).
+	InstanceID string
+	// LeaseTTL and LeaseRenewInterval time the writer lease (OVERLAY_LEASE_TTL, OVERLAY_LEASE_RENEW_INTERVAL; 0 means
+	// DefaultLeaseTTL and DefaultLeaseRenewInterval). The TTL must be at least three renewal intervals.
+	LeaseTTL           time.Duration
+	LeaseRenewInterval time.Duration
+	// TopicPollInterval is how often a replica re-reads the token topics from Mongo (0 means DefaultTopicPollInterval).
+	TopicPollInterval time.Duration
 }
 
 // App is the wired application: the engine, the Mandala stores, the registrar, the locks and the host seams httpapi
@@ -78,11 +87,14 @@ type App struct {
 	// Evictions queues the transactions Arcade reports final-rejected or doubtful and decides, on its own timer,
 	// which to evict (EvictionWorker). Set only with Arcade; Start arms it.
 	Evictions *EvictionWorker
+	// Replica holds or follows the writer lease: only its writer admits /submit and /arc-ingest and runs the owner-index
+	// maintenance and the eviction worker. Start starts it.
+	Replica *Replica
 
 	// PrepareSubmitCompensation snapshots a submit's inputs before Engine.Submit and returns the broadcast-failure
 	// compensation (prepareSubmitCompensation). Always set: the snapshot is also what the admission record keeps for
 	// a later eviction.
-	PrepareSubmitCompensation func(ctx context.Context, beef []byte, topics []string) (compensate func(context.Context) error, restore *mandala.RestoreSnapshot, err error)
+	PrepareSubmitCompensation func(ctx context.Context, beef []byte, topics []string) (compensate func(ctx context.Context, fence func() bool) error, restore *mandala.RestoreSnapshot, err error)
 	// EvictTx evicts txid and its admitted descendants now (evictTx with no recorded closure and no plan), refusing a
 	// closure that holds a stored merkle proof. It asks Arcade nothing: production evictions go through Evictions,
 	// which decides first. Always set.
@@ -167,6 +179,27 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		}
 	}
 
+	leaseTTL, leaseRenew, topicPoll := cfg.LeaseTTL, cfg.LeaseRenewInterval, cfg.TopicPollInterval
+	if leaseTTL <= 0 {
+		leaseTTL = DefaultLeaseTTL
+	}
+	if leaseRenew <= 0 {
+		leaseRenew = DefaultLeaseRenewInterval
+	}
+	if topicPoll <= 0 {
+		topicPoll = DefaultTopicPollInterval
+	}
+	if leaseTTL < 3*leaseRenew {
+		return nil, fmt.Errorf("wiring: the lease TTL (%s) must be at least three renewal intervals (%s)", leaseTTL, leaseRenew)
+	}
+	instanceID := cfg.InstanceID
+	if instanceID == "" {
+		instanceID = DefaultInstanceID()
+	}
+	if !ValidInstanceID(instanceID) {
+		return nil, fmt.Errorf("wiring: instance id %q is not 1-128 letters, digits, '.', '_', ':' or '-' starting with a letter or digit", instanceID)
+	}
+
 	client, err := mongo.Connect(options.Client().ApplyURI(cfg.MongoURL))
 	if err != nil {
 		return nil, fmt.Errorf("wiring: mongo connect: %w", err)
@@ -249,6 +282,14 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 
 	locks := maintenance.NewLocks(maintenance.DefaultDrainTimeout)
 	tokens := NewTokenTopics(eng, cfg.TokenAllowlist, cfg.TokenAllowlistSet, tokenTopicFactory(deps, verifier, store, es))
+	tokens.known = func(ctx context.Context, tokenID string) (bool, error) {
+		rec, err := store.FindRegistryRecord(ctx, tokenID)
+		return rec != nil, err
+	}
+	leaseStore, err := lease.New(db, leaseTTL, leaseTTL-leaseRenew)
+	if err != nil {
+		return fail(fmt.Errorf("wiring: %w", err))
+	}
 	ownerIndex := NewOwnerIndexMaintenance(OwnerIndexDeps{
 		Locks:               locks,
 		TokenIDsWithHistory: store.TokenIDsWithHistory,
@@ -289,7 +330,7 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		OwnerIndex:                ownerIndex,
 		ArcadeEnabled:             cfg.ArcadeURL != "",
 		ArcadeCallbackToken:       cfg.ArcadeCallbackToken,
-		PrepareSubmitCompensation: prepareSubmitCompensation(es, store),
+		PrepareSubmitCompensation: prepareSubmitCompensation(es, store, db.Collection(OwedCompensationsCollection)),
 		EvictTx:                   directEvict(evict),
 		Evictions:                 evictions,
 		AppliedAdmissionProof:     appliedAdmissionProof(es),
@@ -299,38 +340,99 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		AdminAPIToken:             cfg.AdminAPIToken,
 		AdminCORSOrigins:          cfg.AdminCORSOrigins,
 	}
+	app.Replica = newReplica(leaseStore, instanceID, leaseTTL, leaseRenew, topicPoll, replicaHooks{
+		acquired:   app.acquired,
+		begin:      app.beginWriter,
+		end:        app.endWriter,
+		pending:    ownerIndex.PendingTopics,
+		syncTopics: app.syncTopics,
+	}, log.Printf)
 	return app, nil
 }
 
-// Start runs the boot union (TT §6.2.1) and the registry's boot repair (D-21), marks every token with admin history
-// pending, and starts the owner-index maintenance in the background: its first run (refold, sweep, balances,
-// reconcile; O(history) and O(outputs)) begins at once, and the 30-minute interval follows; with Arcade, the eviction
-// worker starts too. It returns without waiting for that run (finding P2): the caller listens at once, readiness reads
-// degraded until the run ends, and a submit naming a pending token, or a read of it (httpapi.WithTokenPending), gets a
-// retryable 503 until that token's refold has run. What Start does before it returns is a read of the registry, the
-// journal topics, the metadata and the history's token ids, so a known token never answers unknown-topic (Review
-// Focus 4). A fault in any of those fails boot; an owner-index fault only degrades readiness.
+// Start runs the boot union (TT §6.2.1) so a known token never answers unknown-topic (Review Focus 4), then starts the
+// replica (Replica.Start): it takes the writer lease if it is free, and alone on the database it always is, so a single
+// replica is the writer when Start returns, as before the lease existed. Becoming the writer (beginWriter) runs the
+// registry's boot repair (D-21), marks every token with admin history pending and starts the owner-index maintenance in
+// the background: its first run (refold, sweep, balances, reconcile; O(history) and O(outputs)) begins at once, and the
+// 30-minute interval follows; with Arcade, the eviction worker starts too. Start returns without waiting for that run
+// (finding P2): the caller listens at once, readiness reads degraded until the run ends, and a submit naming a pending
+// token, or a read of it (httpapi.WithTokenPending), gets a retryable 503 until that token's refold has run. A fault in
+// the boot union, the history read or the repair fails boot; an owner-index fault only degrades readiness. A replica
+// that finds the lease held is a reader: it serves reads and polls the token topics, and the renewal loop makes it the
+// writer when the lease frees up.
 func (a *App) Start(ctx context.Context) error {
-	if _, err := a.Tokens.Boot(ctx, a.Store.AllRegistryTokenIDs, journalTokenIDs(a.Store)); err != nil {
+	if _, err := a.Tokens.Boot(ctx, a.topicSources()...); err != nil {
 		return fmt.Errorf("wiring: start: %w", err)
+	}
+	if err := a.Replica.Start(ctx); err != nil {
+		return fmt.Errorf("wiring: start: %w", err)
+	}
+	return nil
+}
+
+// topicSources are the persisted token-topic sources: the registry records and the owner journal's topics.
+func (a *App) topicSources() []TokenIDSource {
+	return []TokenIDSource{a.Store.AllRegistryTokenIDs, journalTokenIDs(a.Store)}
+}
+
+// syncTopics is the replica's topic poll: the boot union again (Ensure skips what is hosted).
+func (a *App) syncTopics(ctx context.Context) error {
+	_, err := a.Tokens.Boot(ctx, a.topicSources()...)
+	return err
+}
+
+// acquired readies a new lease epoch: every token with admin history is pending again (as at a restart) until its
+// refold under this tenure has run, and the replica publishes that set for the readers.
+func (a *App) acquired(ctx context.Context) error {
+	withHistory, err := a.Store.TokenIDsWithHistory(ctx)
+	if err != nil {
+		return fmt.Errorf("tokens with admin history: %w", err)
+	}
+	a.OwnerIndex.Begin(withHistory)
+	return nil
+}
+
+// beginWriter is the start of a tenure: the token topics are synced (a deploy the previous writer admitted after this
+// replica's last poll), the registry's lost records restored (D-21; writer only, so it never races an eviction's
+// delete), the compensations an earlier writer handed off run (repairOwedCompensations), and the maintenance started.
+func (a *App) beginWriter(ctx context.Context) error {
+	if err := a.syncTopics(ctx); err != nil {
+		return err
 	}
 	restored, err := mandala.NewTokenRegistryLookupService(a.Verifier, a.Store).RestoreMissingRecords(ctx)
 	if err != nil {
-		return fmt.Errorf("wiring: start: restore registry records: %w", err)
+		return fmt.Errorf("restore registry records: %w", err)
 	}
 	if len(restored) > 0 {
 		log.Printf("wiring: restored %d lost token registry record(s): %v", len(restored), restored)
 	}
-	withHistory, err := a.Store.TokenIDsWithHistory(ctx)
-	if err != nil {
-		return fmt.Errorf("wiring: start: tokens with admin history: %w", err)
+	if err := repairOwedCompensations(ctx, a.EngineStore, a.Store, a.Mongo.Collection(OwedCompensationsCollection), log.Printf); err != nil {
+		return err
 	}
-	a.OwnerIndex.MarkPending(withHistory)
 	a.OwnerIndex.Start(OwnerIndexInterval)
 	if a.Evictions != nil {
 		a.Evictions.Start(EvictionCheckInterval)
 	}
 	return nil
+}
+
+// endWriter is the end of a tenure: the maintenance and the eviction worker stop, their work in flight cancelled and
+// waited for. Idempotent.
+func (a *App) endWriter() {
+	a.OwnerIndex.Halt()
+	if a.Evictions != nil {
+		a.Evictions.Halt()
+	}
+}
+
+// TokenPending reports whether reads and submits of topic's token are held back: the holder of the lease answers from
+// its own pending set, a reader from the set the writer last published.
+func (a *App) TokenPending(topic string) bool {
+	if a.Replica != nil && a.Replica.Started() && !a.Replica.Holding() {
+		return a.Replica.ReaderPending(topic)
+	}
+	return a.OwnerIndex.Pending(topic)
 }
 
 // SubmitGate is /submit's hold on its topics (httpapi.SubmitGate): a shared slot on every named topic, after refusing
@@ -357,14 +459,22 @@ func (g *SubmitGate) Enter(ctx context.Context, topics []string) (release func()
 	return g.locks.Shared(ctx, topics)
 }
 
-// Close stops the owner-index maintenance (cancelling a run in flight and waiting for it to end) and the eviction
-// worker. It never disconnects Mongo; the caller owns the client.
-func (a *App) Close() {
+// Close is Shutdown(true): every request this App admitted has ended.
+func (a *App) Close() { a.Shutdown(true) }
+
+// Shutdown ends the replica (its tenure, then the lease, freed for the next writer; released cleanly only when drained
+// and no takeover delay was owed, Replica.Close), then stops the owner-index maintenance (cancelling a run in flight and
+// waiting for it to end) and the eviction worker. drained false (the listener did not drain in time) makes the next
+// writer wait the takeover delay. It never disconnects Mongo; the caller owns the client. Idempotent.
+func (a *App) Shutdown(drained bool) {
+	if a.Replica != nil {
+		a.Replica.Close(drained)
+	}
 	if a.OwnerIndex != nil {
 		a.OwnerIndex.Close()
 	}
 	if a.Evictions != nil {
-		a.Evictions.Stop()
+		a.Evictions.Halt()
 	}
 }
 

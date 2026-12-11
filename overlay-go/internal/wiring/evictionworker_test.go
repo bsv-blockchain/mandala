@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1031,5 +1032,69 @@ func TestWorkerEvictsUnderThePerTopicLocks(t *testing.T) {
 	}
 	if !slices.Contains(held, topic) || slices.Contains(held, other) {
 		t.Fatalf("locked %v, want %s and not %s", held, topic, other)
+	}
+}
+
+// W18: Halt stops the chain, cancels the pass in flight and returns only once it has: a writer whose tenure ended
+// never evicts afterwards.
+func TestWorkerHaltCancelsAndWaitsForThePassInFlight(t *testing.T) {
+	app := evictionApp(t, "mandala3_test_worker_halt")
+	ctx := context.Background()
+	entered, released := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	var returned atomic.Bool
+	query := func(qctx context.Context, txid string) (arcade.TxStatus, error) {
+		once.Do(func() { close(entered) })
+		<-qctx.Done()
+		<-released
+		returned.Store(true)
+		return arcade.TxStatus{}, qctx.Err()
+	}
+	w := newEvictionWorker(app.Store, app.EngineStore, evictDeps{es: app.EngineStore, store: app.Store}, query, workerCfg, time.Now, func(string, ...any) {})
+	if err := w.Enqueue(ctx, strings.Repeat("e1", 32), "REJECTED"); err != nil {
+		t.Fatal(err)
+	}
+	w.Start(time.Millisecond)
+	<-entered
+	halted := make(chan struct{})
+	go func() {
+		w.Halt()
+		close(halted)
+	}()
+	select {
+	case <-halted:
+		t.Fatal("Halt returned while the pass was still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(released) // the query saw its ctx cancelled (it could not get here otherwise)
+	<-halted
+	if !returned.Load() {
+		t.Fatal("Halt returned before the pass did")
+	}
+	if w.armed() {
+		t.Fatal("the chain is still armed after Halt")
+	}
+}
+
+// F17: a pass whose ctx is cancelled stops at the next entry instead of handling the rest of its batch.
+func TestWorkerPassStopsAtCancellation(t *testing.T) {
+	app := evictionApp(t, "mandala3_test_worker_pass_cancel")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var queries atomic.Int32
+	query := func(context.Context, string) (arcade.TxStatus, error) {
+		queries.Add(1)
+		cancel()
+		return arcade.TxStatus{}, arcade.ErrNotFound
+	}
+	w := newEvictionWorker(app.Store, app.EngineStore, evictDeps{es: app.EngineStore, store: app.Store}, query, workerCfg, time.Now, func(string, ...any) {})
+	for _, fill := range []string{"e2", "e3", "e4"} {
+		if err := w.Enqueue(context.Background(), strings.Repeat(fill, 32), "REJECTED"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.RunOnce(ctx)
+	if n := queries.Load(); n != 1 {
+		t.Fatalf("a cancelled pass queried Arcade %d times, want 1", n)
 	}
 }

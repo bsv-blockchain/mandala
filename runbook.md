@@ -310,6 +310,8 @@ git tag v0.1.0 && git push origin v0.1.0
 
 Then bump the tags in the flux manifests. `ADMIN_API_TOKEN` is deliberately unset (would have to be baked into the public bundle).
 
+**overlay-go replicas.** More than one overlay-go pod may share the Mongo: one holds the writer lease (`mandalaWriterLease`) and admits `/submit`, `/arc-ingest` and mutating `/admin` calls and runs all maintenance; the others serve `/lookup` and the read routes and answer writes 503 `ERR_UNAVAILABLE` `not the writer; retry` (Arcade re-delivers on 503, the client retries). Correctness never depends on the ingress, but writes are cheaper on the writer: if the ingress can, route `/submit`, `/arc-ingest` and non-GET `/admin` to a separate Service whose readiness probe is `GET /health/writer` (200 only on the writer); keep `/health/ready` (stays 200 on readers, reports `role`) for the read Service. `OVERLAY_INSTANCE_ID` defaults to the hostname (the pod name, unique and stable across a restart of the pod); never give two live pods the same id. A rolling restart hands over at once when the shutdown drains in time (it releases the lease); a crashed or partitioned writer is replaced after `OVERLAY_LEASE_TTL` plus one more TTL (default 15s + 15s), during which writes answer 503, and a crashed writer that restarts under its own id takes the lease back after TTL minus one renewal interval (default 10s). A compensation the old writer could not run is handed to the next one (`mandalaOwedCompensations`; an entry that stays there means its repair keeps failing: see the writer's log). Keep Mongo's clock NTP-slewed, not stepped. Each new writer marks every token with admin history pending until its refold, so those tokens' reads answer 503 briefly after a failover, on every replica. fuelkeeper is NOT replicated: run exactly one (see "fuelKeeper local run").
+
 Go bump reaches flux only via a new `v*` tag (user-pushed): a dependency or toolchain bump in `overlay-go/` (go-overlay-services v1.3.7, go-sdk v1.7.1, `golang:1.26`) changes nothing deployed until the user pushes a new `v*` tag, the workflow publishes the image, and the flux manifest is bumped to that tag.
 
 ## Token-fee P0 deploy check
@@ -342,7 +344,8 @@ draft/consume/settle/sweep flow directly.
 "spent" readings, rule 4's observations and the pool-drain snapshot are
 in-process memory, the pool keeper assumes it is the only one fanning out,
 and the default store is a SQLite file. A restart only delays those
-decisions. In the cluster (P5) the NetworkPolicy must cover `FK_API_PORT`
+decisions. overlay-go's writer lease does not cover the keeper: more overlay
+replicas still means one keeper. In the cluster (P5) the NetworkPolicy must cover `FK_API_PORT`
 (default 8090) as well as the storage port: only the overlay pods may reach
 the API, only the console and the keeper's own pod the storage server.
 

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +25,13 @@ import (
 // seamStores opens both stores on a fresh test database (no Build: the seams are plain functions over them).
 func seamStores(t *testing.T, name string) (*enginestore.Store, *mandala.Store) {
 	t.Helper()
+	_, es, store := seamDB(t, name)
+	return es, store
+}
+
+// seamDB is seamStores with the database they live in.
+func seamDB(t *testing.T, name string) (*mongo.Database, *enginestore.Store, *mandala.Store) {
+	t.Helper()
 	db := testmongo.DB(t, name)
 	es, err := enginestore.New(db)
 	if err != nil {
@@ -33,7 +41,7 @@ func seamStores(t *testing.T, name string) (*enginestore.Store, *mandala.Store) 
 	if err != nil {
 		t.Fatalf("mandala.NewStore: %v", err)
 	}
-	return es, store
+	return db, es, store
 }
 
 func seamHash(t *testing.T, fill byte) *chainhash.Hash {

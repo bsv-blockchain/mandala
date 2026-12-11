@@ -65,6 +65,53 @@ func TestLoadConfigEvictionSettleDelay(t *testing.T) {
 	}
 }
 
+// The replica variables: OVERLAY_INSTANCE_ID is passed through when it is a valid id ("" lets wiring.Build use the
+// hostname);
+// OVERLAY_LEASE_TTL and OVERLAY_LEASE_RENEW_INTERVAL are positive Go durations (unset = wiring's defaults), and the TTL
+// must be at least three renewal intervals once both are known.
+func TestLoadConfigReplicaVariables(t *testing.T) {
+	cfg, err := loadConfig(envMap(requiredEnv()))
+	if err != nil || cfg.InstanceID != "" || cfg.LeaseTTL != 0 || cfg.LeaseRenewInterval != 0 {
+		t.Fatalf("unset: %+v, %v", cfg, err)
+	}
+	vars := requiredEnv()
+	vars["OVERLAY_INSTANCE_ID"] = "overlay-0"
+	vars["OVERLAY_LEASE_TTL"] = "30s"
+	vars["OVERLAY_LEASE_RENEW_INTERVAL"] = "10s"
+	cfg, err = loadConfig(envMap(vars))
+	if err != nil || cfg.InstanceID != "overlay-0" || cfg.LeaseTTL != 30*time.Second || cfg.LeaseRenewInterval != 10*time.Second {
+		t.Fatalf("set: %+v, %v", cfg, err)
+	}
+	for _, bad := range []string{"$HOSTNAME", "$(POD_NAME)", "-x", "a b", strings.Repeat("x", 129)} {
+		vars := requiredEnv()
+		vars["OVERLAY_INSTANCE_ID"] = bad
+		if _, err := loadConfig(envMap(vars)); err == nil || !strings.Contains(err.Error(), "OVERLAY_INSTANCE_ID") {
+			t.Fatalf("OVERLAY_INSTANCE_ID=%q: err %v, want a refusal naming the variable", bad, err)
+		}
+	}
+	for _, name := range []string{"OVERLAY_LEASE_TTL", "OVERLAY_LEASE_RENEW_INTERVAL"} {
+		for _, bad := range []string{"soon", "-5s", "0"} {
+			vars := requiredEnv()
+			vars[name] = bad
+			if _, err := loadConfig(envMap(vars)); err == nil || !strings.Contains(err.Error(), name) {
+				t.Fatalf("%s=%q: err %v, want a refusal naming the variable", name, bad, err)
+			}
+		}
+	}
+	for _, pair := range [][2]string{{"10s", "5s"}, {"10s", ""}, {"", "6s"}} {
+		vars := requiredEnv()
+		if pair[0] != "" {
+			vars["OVERLAY_LEASE_TTL"] = pair[0]
+		}
+		if pair[1] != "" {
+			vars["OVERLAY_LEASE_RENEW_INTERVAL"] = pair[1]
+		}
+		if _, err := loadConfig(envMap(vars)); err == nil || !strings.Contains(err.Error(), "three") {
+			t.Fatalf("TTL %q renew %q: err %v, want the 3:1 refusal", pair[0], pair[1], err)
+		}
+	}
+}
+
 func TestLoadConfigMissingRequiredVarFails(t *testing.T) {
 	vars := requiredEnv()
 	delete(vars, "NODE_NAME")
@@ -238,7 +285,7 @@ func TestRunBootsBeforeItListensAndClosesAfterShutdown(t *testing.T) {
 		"httpapi.New(app)",
 		`fiberApp.Listen(":" + port)`,
 		"fiberApp.ShutdownWithContext(",
-		"stop(shutdownCtx)",
+		"stop(shutdownCtx, shutdownErr == nil)",
 	} {
 		i := strings.Index(body, s)
 		if i < 0 {

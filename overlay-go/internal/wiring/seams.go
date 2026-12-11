@@ -2,12 +2,17 @@ package wiring
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/sirdeggen/mandala/overlay-go/internal/enginestore"
 	"github.com/sirdeggen/mandala/overlay-go/internal/mandala"
@@ -78,8 +83,13 @@ func appliedAdmissionProof(es *enginestore.Store) func(ctx context.Context, txid
 // a successful broadcast), so nothing is undone; a fault reading the applied topics undoes nothing either. Otherwise
 // the transaction's spends are unmarked (every topic) and the owner rows of coins that are live again come back from
 // the journal.
-func prepareSubmitCompensation(es *enginestore.Store, store *mandala.Store) func(ctx context.Context, beef []byte, topics []string) (func(context.Context) error, *mandala.RestoreSnapshot, error) {
-	return func(ctx context.Context, beefBytes []byte, topics []string) (func(context.Context) error, *mandala.RestoreSnapshot, error) {
+//
+// fence is the writer's tenure check (nil: always holds), made before each write. Once it fails the old writer writes
+// nothing more of the compensation: it records a hand-off in owed (keyed by the spend txid, idempotent, on a
+// short detached ctx) and returns ErrCompensationHandedOff; the next writer runs the compensation when it begins
+// (repairOwedCompensations). With owed nil the compensation is simply abandoned with the error.
+func prepareSubmitCompensation(es *enginestore.Store, store *mandala.Store, owed *mongo.Collection) func(ctx context.Context, beef []byte, topics []string) (func(context.Context, func() bool) error, *mandala.RestoreSnapshot, error) {
+	return func(ctx context.Context, beefBytes []byte, topics []string) (func(context.Context, func() bool) error, *mandala.RestoreSnapshot, error) {
 		_, tx, id, err := transaction.ParseBeef(beefBytes)
 		if err != nil || tx == nil {
 			// Engine.Submit parses the same bytes first and refuses them before marking anything.
@@ -97,28 +107,97 @@ func prepareSubmitCompensation(es *enginestore.Store, store *mandala.Store) func
 			spent = append(spent, fmt.Sprintf("%s.%d", in.SourceTXID.String(), in.SourceTxOutIndex))
 		}
 		restore := &mandala.RestoreSnapshot{SpentOutpoints: spent}
-		named := append([]string(nil), topics...)
-		return func(ctx context.Context) error {
-			// Any applied topic, named by this submit or not: UnmarkSpentBySpendTxid filters on spendTxid alone,
-			// so it would also unmark the spends of a topic an earlier submit committed.
-			applied, err := es.AppliedTopics(ctx, spendTxid)
-			if err != nil {
-				return fmt.Errorf("wiring: applied topics of %s: %w", spendTxid, err)
+		named := strings.Join(topics, ",")
+		return func(ctx context.Context, fence func() bool) error {
+			if fence == nil {
+				fence = func() bool { return true }
 			}
-			if len(applied) > 0 {
-				log.Printf("wiring: skipping compensation: %s is already applied on %s (resubmit naming %s)",
-					spendTxid, strings.Join(applied, ","), strings.Join(named, ","))
-				return nil
+			err := compensateSpend(ctx, es, store, spendTxid, spent, named, fence)
+			if !errors.Is(err, errFenceLost) {
+				return err
 			}
-			if _, err := es.UnmarkSpentBySpendTxid(ctx, spendTxid); err != nil {
-				return fmt.Errorf("wiring: unmark spends of %s: %w", spendTxid, err)
+			if owed == nil {
+				return fmt.Errorf("%w (no hand-off store): %s", ErrCompensationHandedOff, spendTxid)
 			}
-			if _, err := restoreLiveInputs(ctx, es, store, restore.SpentOutpoints); err != nil {
-				return fmt.Errorf("wiring: restore inputs spent by %s: %w", spendTxid, err)
+			hctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), owedCompensationTimeout)
+			defer cancel()
+			if _, err := owed.UpdateOne(hctx, bson.D{{Key: "_id", Value: spendTxid}},
+				bson.D{{Key: "$set", Value: bson.D{{Key: "spent", Value: spent}, {Key: "named", Value: named}}}},
+				options.UpdateOne().SetUpsert(true)); err != nil {
+				return fmt.Errorf("wiring: handing the compensation of %s to the next writer failed (its inputs stay marked; repair by hand): %w", spendTxid, err)
 			}
-			return nil
+			return fmt.Errorf("%w: %s", ErrCompensationHandedOff, spendTxid)
 		}, restore, nil
 	}
+}
+
+// OwedCompensationsCollection holds the compensations a writer could not finish because its tenure ended
+// (prepareSubmitCompensation); the next writer runs them when it begins.
+const OwedCompensationsCollection = "mandalaOwedCompensations"
+
+// owedCompensationTimeout bounds the hand-off write of a writer whose tenure ended.
+const owedCompensationTimeout = 5 * time.Second
+
+// ErrCompensationHandedOff: the writer's tenure ended before its compensation could run; the next writer runs it.
+var ErrCompensationHandedOff = errors.New("wiring: tenure ended; compensation handed to the next writer")
+
+var errFenceLost = errors.New("fence lost")
+
+// compensateSpend is the compensation's body (prepareSubmitCompensation), checking fence before each write.
+func compensateSpend(ctx context.Context, es *enginestore.Store, store *mandala.Store, spendTxid string, spent []string, named string, fence func() bool) error {
+	// Any applied topic, named by this submit or not: UnmarkSpentBySpendTxid filters on spendTxid alone,
+	// so it would also unmark the spends of a topic an earlier submit committed.
+	applied, err := es.AppliedTopics(ctx, spendTxid)
+	if err != nil {
+		return fmt.Errorf("wiring: applied topics of %s: %w", spendTxid, err)
+	}
+	if len(applied) > 0 {
+		log.Printf("wiring: skipping compensation: %s is already applied on %s (resubmit naming %s)",
+			spendTxid, strings.Join(applied, ","), named)
+		return nil
+	}
+	if !fence() {
+		return errFenceLost
+	}
+	if _, err := es.UnmarkSpentBySpendTxid(ctx, spendTxid); err != nil {
+		return fmt.Errorf("wiring: unmark spends of %s: %w", spendTxid, err)
+	}
+	if !fence() {
+		return errFenceLost
+	}
+	if _, err := restoreLiveInputs(ctx, es, store, spent); err != nil {
+		return fmt.Errorf("wiring: restore inputs spent by %s: %w", spendTxid, err)
+	}
+	return nil
+}
+
+// repairOwedCompensations runs, at the start of a tenure and before anything is admitted, every compensation an
+// earlier writer handed off (prepareSubmitCompensation), and deletes each hand-off once it ran. The fence is ctx (the
+// tenure's): a tenure that ends midway leaves the rest for the next one.
+func repairOwedCompensations(ctx context.Context, es *enginestore.Store, store *mandala.Store, owed *mongo.Collection, logf func(string, ...any)) error {
+	cur, err := owed.Find(ctx, bson.D{})
+	if err != nil {
+		return fmt.Errorf("wiring: owed compensations: %w", err)
+	}
+	var docs []struct {
+		ID    string   `bson:"_id"`
+		Spent []string `bson:"spent"`
+		Named string   `bson:"named"`
+	}
+	if err := cur.All(ctx, &docs); err != nil {
+		return fmt.Errorf("wiring: owed compensations: %w", err)
+	}
+	fence := func() bool { return ctx.Err() == nil }
+	for _, d := range docs {
+		if err := compensateSpend(ctx, es, store, d.ID, d.Spent, d.Named, fence); err != nil {
+			return fmt.Errorf("wiring: owed compensation of %s: %w", d.ID, err)
+		}
+		if _, err := owed.DeleteOne(ctx, bson.D{{Key: "_id", Value: d.ID}}); err != nil {
+			return fmt.Errorf("wiring: owed compensation of %s ran, clearing it failed: %w", d.ID, err)
+		}
+		logf("wiring: ran the compensation of %s an earlier writer handed off", d.ID)
+	}
+	return nil
 }
 
 // journalTokenIDs is the boot union's second source (TT §6.2.1): every token whose topic appears in the owner journal,

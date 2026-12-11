@@ -99,6 +99,9 @@ func NewStore(db *mongo.Database) (*Store, error) {
 	uniq := func() *options.IndexOptionsBuilder { return options.Index().SetUnique(true) }
 	indexes := []storeIndexSpec{
 		{s.owners, OwnersCollection, mongo.IndexModel{Keys: storeAsc("txid", "outputIndex", "topic"), Options: uniq()}},
+		// DistinctOwnerTopics (the boot union and every replica's topic poll) reads the topic alone: without an index
+		// leading with it, each poll is a collection scan.
+		{s.owners, OwnersCollection, mongo.IndexModel{Keys: storeAsc("topic")}},
 		{s.tokens, TokensCollection, mongo.IndexModel{Keys: storeAsc("txid", "outputIndex"), Options: uniq()}},
 		{s.tokens, TokensCollection, mongo.IndexModel{Keys: storeAsc("tokenId")}},
 		{s.tokens, TokensCollection, mongo.IndexModel{Keys: storeAsc("identityKey")}},

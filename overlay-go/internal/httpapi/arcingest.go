@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"crypto/subtle"
+	"errors"
 	"log"
 	"strings"
 	"unicode/utf16"
@@ -159,7 +160,18 @@ func arcIngestHandler(h MerkleProofHandler, callbackToken string, queue Eviction
 		if err != nil {
 			return errorResponse(c, fiber.StatusBadRequest, "invalid merklePath: "+err.Error())
 		}
-		if err := h.HandleNewMerkleProof(c.UserContext(), txid, proof); err != nil {
+		// A writer whose tenure ended (or a request cancelled with it) answers a retryable 503, before the proof is
+		// written and when the write failed, so Arcade re-delivers to the next writer; only a refusal of the proof
+		// itself is a 400.
+		ctx := c.UserContext()
+		if !writerFenceHolds(ctx) || ctx.Err() != nil {
+			return notWriter(c)
+		}
+		if err := h.HandleNewMerkleProof(ctx, txid, proof); err != nil {
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || !writerFenceHolds(ctx) {
+				log.Printf("arc-ingest: the proof of %s was cut off (%v); Arcade will retry", body.Txid, err)
+				return notWriter(c)
+			}
 			return errorResponse(c, fiber.StatusBadRequest, err.Error())
 		}
 

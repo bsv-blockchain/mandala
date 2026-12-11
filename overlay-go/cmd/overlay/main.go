@@ -2,7 +2,9 @@
 // one overlay. It reads config from the environment and fails fast on any bad variable, assembles the engine with
 // wiring.Build, runs the boot (App.Start: the token-topic boot union, which must finish before it listens, and the
 // owner-index boot run, which starts in the background), builds the Fiber app with httpapi.New and serves it on $PORT
-// (default 8080), shutting down gracefully on SIGINT/SIGTERM.
+// (default 8080), shutting down gracefully on SIGINT/SIGTERM. Shutdown drains the listener before it closes the App: the
+// writer lease is released cleanly only when the drain finished in time, otherwise the next writer waits the takeover
+// delay.
 package main
 
 import (
@@ -58,10 +60,11 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("wiring.Build: %w", err)
 	}
-	// stop releases what Build and Start acquired (the owner-index timer, the Mongo client). Every exit path after
-	// Build calls it exactly once.
-	stop := func(ctx context.Context) error {
-		app.Close()
+	// stop releases what Build and Start acquired (the writer lease, the owner-index timer, the Mongo client). Every exit
+	// path after Build calls it exactly once; drained says no request this replica admitted is still running (false
+	// after a listener shutdown that timed out: the next writer then waits the takeover delay).
+	stop := func(ctx context.Context, drained bool) error {
+		app.Shutdown(drained)
 		return app.Mongo.Client().Disconnect(ctx)
 	}
 
@@ -70,7 +73,7 @@ func run() error {
 	// the listener (finding P2): it runs in the background, /health/live answers at once, /health/ready reads degraded
 	// until it ends, and a submit naming a token whose refold has not run yet gets a retryable 503.
 	if err := app.Start(context.Background()); err != nil {
-		_ = stop(context.Background())
+		_ = stop(context.Background(), true)
 		return fmt.Errorf("boot: %w", err)
 	}
 
@@ -82,12 +85,13 @@ func run() error {
 	// VITE_OVERLAY_IDENTITY_KEY must hold.
 	priv, err := ec.PrivateKeyFromHex(cfg.ServerPrivKeyHex)
 	if err != nil {
-		_ = stop(context.Background())
+		_ = stop(context.Background(), true)
 		return fmt.Errorf("SERVER_PRIVATE_KEY: %w", err)
 	}
 	log.Printf(
-		"mandala overlay-go: node=%s network=%s arcade=%s mongo_db=%s identity=%s tokens=%d port=%s",
+		"mandala overlay-go: node=%s network=%s arcade=%s mongo_db=%s identity=%s tokens=%d port=%s instance=%s role=%s",
 		cfg.NodeName, cfg.Network, arcadeState, app.Mongo.Name(), priv.PubKey().ToDERHex(), len(app.Tokens.Registered()), port,
+		app.Replica.ID(), app.Replica.Role(),
 	)
 
 	fiberApp := httpapi.New(app)
@@ -107,7 +111,7 @@ func run() error {
 	case err, ok := <-serverErr:
 		ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
-		_ = stop(ctx)
+		_ = stop(ctx, false)
 		if ok && err != nil {
 			return fmt.Errorf("listen: %w", err)
 		}
@@ -119,7 +123,7 @@ func run() error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	shutdownErr := fiberApp.ShutdownWithContext(shutdownCtx)
-	if err := stop(shutdownCtx); err != nil && shutdownErr == nil {
+	if err := stop(shutdownCtx, shutdownErr == nil); err != nil && shutdownErr == nil {
 		return fmt.Errorf("mongo disconnect: %w", err)
 	}
 	if shutdownErr != nil {
@@ -190,6 +194,35 @@ func loadConfig(getenv envLookup) (wiring.Config, error) {
 			return wiring.Config{}, fmt.Errorf("EVICTION_SETTLE_DELAY must be a positive Go duration such as 10m, got %q", raw)
 		}
 		cfg.EvictionSettleDelay = d
+	}
+
+	// The writer lease (one replica writes, every replica reads). OVERLAY_INSTANCE_ID must be unique per replica and
+	// stable across its restarts; blank lets wiring.Build use the hostname.
+	cfg.InstanceID = getenv("OVERLAY_INSTANCE_ID")
+	if cfg.InstanceID != "" && !wiring.ValidInstanceID(cfg.InstanceID) {
+		return wiring.Config{}, fmt.Errorf("OVERLAY_INSTANCE_ID must be 1-128 letters, digits, '.', '_', ':' or '-' starting with a letter or digit, got %q", cfg.InstanceID)
+	}
+	for _, d := range []struct {
+		name string
+		dst  *time.Duration
+	}{{"OVERLAY_LEASE_TTL", &cfg.LeaseTTL}, {"OVERLAY_LEASE_RENEW_INTERVAL", &cfg.LeaseRenewInterval}} {
+		if raw := getenv(d.name); raw != "" {
+			v, err := time.ParseDuration(raw)
+			if err != nil || v <= 0 {
+				return wiring.Config{}, fmt.Errorf("%s must be a positive Go duration such as 15s, got %q", d.name, raw)
+			}
+			*d.dst = v
+		}
+	}
+	ttl, renew := cfg.LeaseTTL, cfg.LeaseRenewInterval
+	if ttl == 0 {
+		ttl = wiring.DefaultLeaseTTL
+	}
+	if renew == 0 {
+		renew = wiring.DefaultLeaseRenewInterval
+	}
+	if ttl < 3*renew {
+		return wiring.Config{}, fmt.Errorf("OVERLAY_LEASE_TTL (%s) must be at least three OVERLAY_LEASE_RENEW_INTERVAL (%s)", ttl, renew)
 	}
 
 	// A13: ADMIN_API_TOKEN gates the identity-bearing admin routes; ADMIN_CORS_ORIGINS narrows their CORS

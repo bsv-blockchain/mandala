@@ -12,6 +12,8 @@ import (
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
+
 	"github.com/sirdeggen/mandala/overlay-go/internal/mandala"
 	"github.com/sirdeggen/mandala/overlay-go/internal/mandalatest"
 )
@@ -102,7 +104,7 @@ func TestAppliedAdmissionProofListsEveryAppliedTopic(t *testing.T) {
 
 func TestPrepareSubmitCompensationSnapshotsEveryInput(t *testing.T) {
 	es, store := seamStores(t, "mandala3_test_wiring_prepare")
-	prep := prepareSubmitCompensation(es, store)
+	prep := prepareSubmitCompensation(es, store, nil)
 	a, b := seamHash(t, 0x61), seamHash(t, 0x62)
 	beef, _ := seamSpendTx(t, transaction.Outpoint{Txid: *a, Index: 0}, transaction.Outpoint{Txid: *b, Index: 3})
 
@@ -135,11 +137,11 @@ func TestCompensationUnmarksAndRestoresOnlyLiveCoins(t *testing.T) {
 	seamMarkSpent(t, es, topicA, src, 0, txid)       // marked by this submit before its broadcast failed
 	seamMarkSpent(t, es, topicA, src, 1, competitor) // held by a live competitor
 
-	compensate, _, err := prepareSubmitCompensation(es, store)(ctx, beef, []string{topicA})
+	compensate, _, err := prepareSubmitCompensation(es, store, nil)(ctx, beef, []string{topicA})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := compensate(ctx); err != nil {
+	if err := compensate(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
 	if live, err := es.IsUnspent(ctx, topicA, src.String(), 0); err != nil || !live {
@@ -176,11 +178,11 @@ func TestCompensationIsSkippedWhenAnyNamedTopicIsApplied(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	compensate, _, err := prepareSubmitCompensation(es, store)(ctx, beef, []string{topicA, topicB})
+	compensate, _, err := prepareSubmitCompensation(es, store, nil)(ctx, beef, []string{topicA, topicB})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := compensate(ctx); err != nil {
+	if err := compensate(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
 	if by, _ := es.SpendStateOf(ctx, topicA, src.String(), 0); by != txid.String() {
@@ -214,16 +216,16 @@ func TestCompensationIsSkippedWhenAnUnnamedTopicIsApplied(t *testing.T) {
 	}
 	seamMarkSpent(t, es, topicB, srcB, 0, txid) // the retry, marked on tm_<b> before its broadcast failed
 
-	compensate, _, err := prepareSubmitCompensation(es, store)(ctx, beef, []string{topicB})
+	compensate, _, err := prepareSubmitCompensation(es, store, nil)(ctx, beef, []string{topicB})
 	if err != nil {
 		t.Fatal(err)
 	}
 	cctx, cancel := context.WithCancel(ctx)
 	cancel()
-	if err := compensate(cctx); err == nil {
+	if err := compensate(cctx, nil); err == nil {
 		t.Fatal("a fault reading the applied topics must surface, not compensate")
 	}
-	if err := compensate(ctx); err != nil {
+	if err := compensate(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {
@@ -284,5 +286,72 @@ func TestFactoryTokenTopicCarriesTheSharedSpendChecker(t *testing.T) {
 	}
 	if want := "input " + dep.Txid + ".0: already spent by " + first.Txid; rej.Reason != want {
 		t.Fatalf("reason = %q, want %q", rej.Reason, want)
+	}
+}
+
+// F6: a compensation whose tenure ended before it could write is not run by the old writer: the inputs stay marked and
+// the compensation is handed to the next writer, whose begin runs it (repairOwedCompensations) and clears the hand-off.
+// One whose fence is lost between its writes hands the rest over too.
+func TestCompensationAfterTheTenureEndedIsHandedToTheNextWriter(t *testing.T) {
+	db, es, store := seamDB(t, "mandala3_test_wiring_compensate_handoff")
+	ctx := context.Background()
+	topicA := seamTopic("a")
+	src := seamHash(t, 0x91)
+	beef, txid := seamSpendTx(t, transaction.Outpoint{Txid: *src, Index: 0})
+	seamSeedCoin(t, es, topicA, src, 0)
+	if err := store.RecordOwners(ctx, []mandala.OwnerRecord{seamValueJournal(src.String(), 0, topicA, 40)}); err != nil {
+		t.Fatal(err)
+	}
+	seamMarkSpent(t, es, topicA, src, 0, txid)
+
+	owed := db.Collection(OwedCompensationsCollection)
+	compensate, _, err := prepareSubmitCompensation(es, store, owed)(ctx, beef, []string{topicA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := compensate(ctx, func() bool { return false }); !errors.Is(err, ErrCompensationHandedOff) {
+		t.Fatalf("compensate after the fence was lost = %v, want ErrCompensationHandedOff", err)
+	}
+	if by, _ := es.SpendStateOf(ctx, topicA, src.String(), 0); by != txid.String() {
+		t.Fatalf("the old writer unmarked the input: spent by %q", by)
+	}
+	if n, _ := owed.CountDocuments(ctx, bson.D{}); n != 1 {
+		t.Fatalf("%d hand-offs recorded, want 1", n)
+	}
+
+	if err := repairOwedCompensations(ctx, es, store, owed, func(string, ...any) {}); err != nil {
+		t.Fatal(err)
+	}
+	if live, err := es.IsUnspent(ctx, topicA, src.String(), 0); err != nil || !live {
+		t.Fatalf("the next writer did not unmark the input: live=%v %v", live, err)
+	}
+	if row, _ := store.GetTokenRow(ctx, src.String(), 0); row == nil || row.Amount.Cmp(amt(40)) != 0 {
+		t.Fatalf("the next writer did not restore the row: %+v", row)
+	}
+	if n, _ := owed.CountDocuments(ctx, bson.D{}); n != 0 {
+		t.Fatalf("%d hand-offs left after the repair, want 0", n)
+	}
+
+	// the fence lost between the unmark and the restore: the rest is handed off as well
+	src2 := seamHash(t, 0x92)
+	beef2, txid2 := seamSpendTx(t, transaction.Outpoint{Txid: *src2, Index: 0})
+	seamSeedCoin(t, es, topicA, src2, 0)
+	if err := store.RecordOwners(ctx, []mandala.OwnerRecord{seamValueJournal(src2.String(), 0, topicA, 5)}); err != nil {
+		t.Fatal(err)
+	}
+	seamMarkSpent(t, es, topicA, src2, 0, txid2)
+	compensate, _, _ = prepareSubmitCompensation(es, store, owed)(ctx, beef2, []string{topicA})
+	checks := 0
+	if err := compensate(ctx, func() bool { checks++; return checks < 2 }); !errors.Is(err, ErrCompensationHandedOff) {
+		t.Fatalf("compensate cut midway = %v, want ErrCompensationHandedOff", err)
+	}
+	if row, _ := store.GetTokenRow(ctx, src2.String(), 0); row != nil {
+		t.Fatalf("the restore ran after the fence was lost: %+v", row)
+	}
+	if err := repairOwedCompensations(ctx, es, store, owed, func(string, ...any) {}); err != nil {
+		t.Fatal(err)
+	}
+	if row, _ := store.GetTokenRow(ctx, src2.String(), 0); row == nil {
+		t.Fatal("the next writer did not finish the cut-off compensation")
 	}
 }

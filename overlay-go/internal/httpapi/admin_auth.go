@@ -68,6 +68,8 @@ func AdminAuthMiddleware(token string) fiber.Handler {
 // narrowing takes effect automatically the day it lands — matching it now is
 // harmless since no route currently answers under that prefix.
 func adminGatedPath(path string) bool {
+	// As Fiber routes it: any case, trailing slashes ignored.
+	path = strings.TrimRight(strings.ToLower(path), "/")
 	return path == "/admin/registry" || path == "/admin/activity" || strings.HasPrefix(path, "/admin/admission/")
 }
 

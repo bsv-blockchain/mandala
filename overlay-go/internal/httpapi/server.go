@@ -37,11 +37,15 @@ func New(app *wiring.App) *fiber.App {
 		WithSubmitGate(app.SubmitGate),
 		WithActivity(app.Store, app.FindRawTxs),
 		WithTokenHosting(app.Tokens.Hosted),
+		WithTokenDiscovery(app.Tokens.Discover),
+	}
+	if app.Replica != nil {
+		opts = append(opts, WithWriterLease(replicaLease{app.Replica}))
 	}
 	if app.OwnerIndex != nil {
 		opts = append(opts, WithTokenPending(func(tokenID string) bool {
 			topic, err := mandala.TokenTopic(tokenID)
-			return err == nil && app.OwnerIndex.Pending(topic)
+			return err == nil && app.TokenPending(topic)
 		}))
 	}
 	if app.ServerPrivKeyHex != "" {
@@ -87,6 +91,8 @@ type serverOptions struct {
 	activityFindRawTxs  FindRawTxsFunc  // WithActivity (Task 24)
 	tokenHosting        TokenHosting    // WithTokenHosting (Task 24)
 	tokenPending        TokenPending    // WithTokenPending
+	tokenDiscovery      TokenDiscovery  // WithTokenDiscovery
+	writerLease         WriterLease     // WithWriterLease
 }
 
 // ServerOption customizes newServer without changing its required parameters.
@@ -162,6 +168,9 @@ func newServer(submitter Submitter, lookuper Lookuper, store AdminStore, ping Pi
 
 	f := fiber.New(fiber.Config{BodyLimit: bodyLimit})
 	f.Use(corsMiddleware(o.adminCORSOrigins))
+	if o.writerLease != nil {
+		mountWriterGate(f, o.writerLease, o.arcadeEnabled && o.arcCallbackToken != "")
+	}
 	if o.submitGate != nil {
 		f.Use("/submit", submitGateMiddleware(o.submitGate))
 	}
@@ -180,15 +189,16 @@ func newServer(submitter Submitter, lookuper Lookuper, store AdminStore, ping Pi
 		signer:    o.admissionSigner,
 		recorder:  o.admissionRecorder,
 		proof:     o.appliedProof,
+		discover:  o.tokenDiscovery,
 	})
-	registerLookupRoutes(f, lookuper, o.tokenPending)
+	registerLookupRoutes(f, lookuper, o.tokenPending, o.tokenDiscovery)
 	registerAdminRoutes(f, store, o.outputBeefWhere, o.adminAPIToken)
 	registerAdmissionRoute(f, o.admissionRecorder, o.appliedProof, o.admissionSigner, o.adminAPIToken)
-	registerTokenRoutes(f, store, o.tokenHosting, o.tokenPending, o.outputBeefWhere) // o.outputBeefWhere: the field WithOutputBeefWhere sets
+	registerTokenRoutes(f, store, o.tokenHosting, o.tokenPending, o.tokenDiscovery, o.outputBeefWhere) // o.outputBeefWhere: the field WithOutputBeefWhere sets
 	if o.activityLinkage != nil {
 		registerActivityRoute(f, o.activityLinkage, o.activityFindRawTxs, o.adminAPIToken)
 	}
-	registerHealthRoutes(f, ping, o.readiness)
+	registerHealthRoutes(f, ping, o.readiness, o.writerLease)
 	if o.arcadeEnabled {
 		// An unauthenticated /arc-ingest would let anyone trigger an eviction: refuse to mount it without a token.
 		if o.arcCallbackToken == "" {

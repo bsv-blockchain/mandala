@@ -281,7 +281,11 @@ func TestUnhostedTopicLeavesNothingAndTheSameBytesAdmitOnceHosted(t *testing.T) 
 	dep, topic := f.deploy(t, "USD")
 	iss := mandalatest.Issue(t, dep, 0, mandalatest.Issuer, mandalatest.Holder, 100)
 
-	// A second process on the same database that has not registered the token (no Start, no Ensure).
+	// A second process on the same database that has not registered the token (no Start, no Ensure) and finds no
+	// registry record for it either (a replica re-checks Mongo once before it answers unknown-topic).
+	if err := f.app.Store.DeleteRegistryRecord(ctx, dep.Txid+"_0"); err != nil {
+		t.Fatal(err)
+	}
 	g := openFlowApp(t, flowConfig(node))
 	status, body := g.post(t, iss, topic)
 	if status != http.StatusBadRequest || body["code"] != CodeShape || body["retryable"] != false || body["description"] != "unknown-topic: "+topic {

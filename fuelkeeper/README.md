@@ -126,6 +126,8 @@ observations and the pool-drain snapshot live in process memory, the pool
 keeper assumes it is the only one fanning out, and the default store is a
 SQLite file. Both the storage port and `FK_API_PORT` must be reachable only
 from inside the cluster (NetworkPolicy), never from a public ingress.
+overlay-go's writer lease does not cover the keeper: scaling the overlay to
+several replicas leaves this at one.
 
 ## Test
 

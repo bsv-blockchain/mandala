@@ -357,6 +357,8 @@ func TestE2ERestartReRegistersFromTheBootUnion(t *testing.T) {
 	if got := second.app.Tokens.Registered(); !slices.Equal(got, want) {
 		t.Fatalf("Registered() after restart = %v, want %v (B from the owner journal)", got, want)
 	}
+	// The boot refold runs in the background; until it has, a submit naming B is a retryable 503 (finding P2).
+	<-second.app.OwnerIndex.FirstRun()
 	trB := mandalatest.Transfer(t, issB, 1, R, 200)
 	e2eSigma(t, tmB, trB.Txid, e2eAdmit(t, second, trB, tmB)[tmB], []uint32{0, 1})
 	tokens := e2eTokens(t, second)

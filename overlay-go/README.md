@@ -54,7 +54,7 @@ silent 0 or a truncated value.
 
 | Route | Access | Notes |
 |---|---|---|
-| `POST /submit` | public | Holds a shared slot on each topic it names (see Maintenance below); pairing rule and deploy hook; typed verdicts; an unhosted topic answers 400 `unknown-topic: <name>`. A topic held by maintenance or an eviction past the wait bound, or a token whose first refold after a restart has not run yet, answers 503 `ERR_UNAVAILABLE` (retryable). |
+| `POST /submit` | public | Holds a shared slot on each topic it names (see Maintenance below); pairing rule and deploy hook; typed verdicts; an unhosted topic (after one registry re-check for a token topic) answers 400 `unknown-topic: <name>`. A reader answers 503 `not the writer; retry`. A topic held by maintenance or an eviction past the wait bound, or a token whose first refold after a restart has not run yet, answers 503 `ERR_UNAVAILABLE` (retryable). |
 | `POST /lookup` | public | Outputs only, each item with its `txid` (read from the AtomicBEEF header). `ls_color_<assetId>` takes the Mandala keys (`metadataTokenId`, `authoritiesTokenId`, `tokenId`, `txid` + `outputIndex`) and the `color-spendability` / `color-admission` queries (`version` 1, 1-1000 unique lowercase `<txid>.<vout>` outpoints). An invalid or unsupported query, or an unknown service (`unknown-topic`), answers 400 (final); any other lookup error, a store fault or an engine fault while hydrating the answer on any lookup service, answers 503 `ERR_UNAVAILABLE` (retryable). |
 | `GET /admin/tokens?limit&skip` | public | The registry list with a `hosted` flag (`limit` 1–100, `skip` 0–100000). |
 | `GET /admin/authorities/:tokenId`, `/admin/asset-state/:tokenId`, `/admin/admin-history/:tokenId`, `/admin/admin-history-page/:tokenId?limit&offset`, `/admin/admin-summary/:tokenId` | public | 400 `invalid tokenId`; 404 `token not hosted`. |
@@ -62,7 +62,8 @@ silent 0 or a truncated value.
 | `GET /admin/registry/beef/:txid?vout=` | public | KYC registry outputs. |
 | `GET /admin/registry`, `/admin/activity?tokenId&limit&before`, `/admin/admission/:txid?payloadHash=` | `ADMIN_API_TOKEN` | Narrowed CORS. |
 | `POST /arc-ingest` | Arcade callback token | Mounted only with Arcade and a non-empty token. Never evicts directly: `REJECTED`/`INVALID`/`MALFORMED` is queued (200) and `DOUBLE_SPEND_ATTEMPTED`/`MINED_IN_STALE_BLOCK`/`*ORPHAN*` queued for a re-check (202; an orphan `extraInfo` makes a callback doubtful only when it carries no merkle path); a failed queue write answers 503. The eviction worker evicts only after two `REJECTED` reads of `GET $ARCADE_URL/tx/{txid}` at least `EVICTION_SETTLE_DELAY` apart, with the admitted descendants, and never a closure holding a stored merkle proof the chain tracker still accepts or a descendant Arcade reports mined; a descendant Arcade reports `SEEN` defers it. A terminal status for an already-evicted txid re-runs its eviction steps (the repair). See runbook, "Go eviction". A `MINED` report for an evicted txid logs an `ALERT`; nothing un-evicts automatically. |
-| `GET /health`, `/health/live`, `/health/ready` | public | Liveness is the process alone. Readiness includes the `mandala-owner-index` check, degraded until the first maintenance run after boot ends. |
+| `GET /health`, `/health/live`, `/health/ready` | public | Liveness is the process alone. Readiness reports the replica's `role` (`writer` or `reader`); on the writer it includes the `mandala-owner-index` check, degraded until the first maintenance run of its tenure ends. A reader runs no maintenance, skips that check and stays ready. |
+| `GET /health/writer` | public | 200 on the writer, 503 on a reader: the probe for an ingress that routes writes to the writer (see Replicas below). |
 
 ### Maintenance and boot
 
@@ -93,9 +94,57 @@ whose broadcast never returns) holds up:
 Maintenance of one token otherwise never holds submits on another.
 
 At boot `App.Start` registers the token topics (registry and journal reads) before the listener starts, so a known
-token never answers `unknown-topic`. The first maintenance run starts in the background. Until a token with admin
+token never answers `unknown-topic`, then takes the writer lease if it is free (Replicas below). The writer's first
+maintenance run starts in the background. Until a token with admin
 history has been refolded, a submit naming it, its `ls_color_<assetId>` lookups and its `:tokenId` reads answer a
 retryable 503 (its stored state may be one a crash left stale).
+
+### Replicas
+
+Any number of replicas can share one database: one is the writer, the others read (`internal/lease`,
+`wiring.Replica`). The writer holds a lease document in `mandalaWriterLease` (holder, epoch, expiry), renewed every
+`OVERLAY_LEASE_RENEW_INTERVAL` by one conditional update; expiry is judged on Mongo's clock only. The write routes are
+gated on the routes themselves, so every spelling Fiber routes to them (any case, a trailing slash) is gated. Alone on a database a
+replica takes the lease at boot and behaves as before. Only the writer admits `POST /submit`, accepts `POST /arc-ingest`
+and mutating `/admin` routes, and runs the owner-index maintenance (refold, sweep, balance rebuild, reconcile), the
+eviction worker and the registry repair. A reader answers those writes 503 `ERR_UNAVAILABLE` `not the writer; retry`
+(retryable, `Retry-After: 1`; Arcade re-delivers on a 503) and serves `/lookup` and every read route.
+
+Fencing. The writer stops admitting, cancels what it admitted and halts its maintenance at its local deadline, TTL
+minus one renewal interval after it sent the last renewal Mongo granted (measured on its monotonic clock), or at once
+when a renewal is refused. Another replica can take the lease only after it expired on Mongo's clock, and then waits
+one more TTL before it writes, unless the lease was released cleanly: a graceful shutdown drains the listener, stops
+the maintenance and releases the lease, so the next replica takes over within a renewal interval. The release is clean
+only when the drain finished within its 10 s and the replica owed no takeover delay itself; otherwise the lease is
+freed marked not released and the next writer waits the delay. A writer's start (topic sync, repairs) runs while it
+keeps renewing, and it admits nothing until that has finished. A submit and an `/arc-ingest` proof re-check the tenure
+just before their engine call; a lost tenure answers a retryable 503. A broadcast-failure compensation that finds the
+tenure ended leaves the inputs marked and hands itself to the next writer (`mandalaOwedCompensations`), which runs it
+before it admits anything.
+
+Instance ids. `OVERLAY_INSTANCE_ID` defaults to the hostname, which is stable across a restart of the same container
+or pod. Each process also draws a random nonce, and only the process that took the lease renews it. A restarted
+replica whose id holds the lease takes it back once the lease has gone unrenewed for TTL minus one renewal interval,
+the point by which its predecessor has stopped on its own clock, and owes no takeover delay. Give every replica its own
+id: two live processes with one id cannot renew each other's lease, but one takes over from the other without the
+delay once the other stops renewing, so the stopped one's cut-off writes are not covered. Clock assumptions: Mongo's clock does not step forward by more than a renewal
+interval within a TTL; each replica's monotonic clock runs within a third of Mongo's rate and keeps counting while the
+process is paused. The window the lease cannot close: a writer paused for more than a TTL between that re-check and
+one of its writes lands that write after the new writer started.
+
+Token topics. Every replica re-reads the registry and journal every 5 s and registers new tokens; a lookup, submit or
+`:tokenId` read of a token it does not host yet looks for its registry record once before it answers `unknown-topic`
+or 404, so a deploy admitted through the writer is served everywhere at once. Each new tenure marks every token with
+admin history pending, as a restart does; the writer publishes its pending set, stamped with its epoch, when it takes
+the lease and with each renewal, and readers hold those tokens' reads back on it. While the lease is not live, or its
+epoch has not published yet, a reader holds back every token's reads. A reader rereads the lease each renewal
+interval, so its view is up to a renewal interval old. A reader cannot tell a crashed writer from a live one until the
+lease expires: after a writer crash it goes on serving with the crashed writer's last pending set for up to a TTL
+plus a renewal interval (default 20 s), then holds every token back until the next writer has published its own set.
+
+Correctness never depends on the ingress; it is only cheaper to send writes (`/submit`, `/arc-ingest`, mutating
+`/admin`) to the replica whose `/health/writer` answers 200, e.g. a separate writer Service using it as readiness.
+fuelkeeper stays a single replica (runbook).
 
 | Variable | Required | Meaning |
 |---|---|---|
@@ -105,6 +154,8 @@ retryable 503 (its stored state may be one a crash left stale).
 | `MANDALA_ISSUER_KEYS` | yes | JSON array of trusted issuer identity keys. |
 | `MANDALA_TOKEN_ALLOWLIST` | no | JSON array of deploy txids to host; unset follows every token, `[]` hosts none. |
 | `PORT` | no | Listen port, default `8080`. |
+| `OVERLAY_INSTANCE_ID` | no | This replica's name in the writer lease: unique per replica, stable across its restarts; 1-128 letters, digits, `.`, `_`, `:` or `-`, starting with a letter or digit. Default: the hostname. |
+| `OVERLAY_LEASE_TTL`, `OVERLAY_LEASE_RENEW_INTERVAL` | no | Writer lease timing, Go durations, default `15s` and `5s`. The TTL must be at least three renewal intervals. |
 | `ARCADE_*`, `CHAINTRACKS_*`, `ADMIN_API_TOKEN`, `ADMIN_CORS_ORIGINS` | no | See `.env.example`. |
 
 ## Toolchain
@@ -436,8 +487,10 @@ overlay-go/
                                 §6.6 store, attested v1 / σI v3 admission record, fold/refold, reconciler, KYC registry
   internal/mandalatest/      — importable test kit: parties, BEEF/envelope builders, deploy/issue/transfer flows
   internal/maintenance/      — per-topic shared/exclusive locks and the quiesce
+  internal/lease/            — the Mongo writer lease (one writer, every replica reads)
   internal/enginestore/      — in-repo engine.Storage Mongo implementation
-  internal/wiring/           — Build: engine, TokenTopics registrar, boot union, eviction, owner-index maintenance
+  internal/wiring/           — Build: engine, TokenTopics registrar, boot union, eviction, owner-index maintenance,
+                                the Replica (writer lease, topic poll)
   internal/httpapi/          — Fiber server: /submit (host rules, typed verdicts), /lookup, admin and token routes
   internal/activity/         — the /admin/activity feed
   internal/arcade/           — optional Arcade broadcaster + chaintracks client
