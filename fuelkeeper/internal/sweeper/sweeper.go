@@ -1,6 +1,7 @@
 // Package sweeper is the fuelKeeper housekeeping loop (spec §4.7). Every
 // tick runs rules 0-4 in order against the reservation store, then the §4.8
-// pool watch:
+// pool watch, then (WithRequestPrune) deletes request nonces past the replay
+// window:
 //
 //	0  reserving past expires_at → re-run detach+verify: spendable →
 //	   released(needs_recheck=0); definitively not spendable → dropped; any
@@ -10,8 +11,12 @@
 //	   service must first call a proven pool row (one the wallet lists as
 //	   spendable) unspent, or rule 2 is skipped for the tick (an error or a
 //	   "spent" canary answer also raises alert=chain_check_untrusted).
-//	   unspent → needs_recheck=0; spent → acted on only after a second "spent"
-//	   reading at least 10 min after the first (in-process memory; a later
+//	   unspent → needs_recheck=0, and a row whose draft committed stays
+//	   watched: re-checked again after a gap that doubles from 10 min to
+//	   24 h, until its fuel is spent or the row leaves released (its signed
+//	   draft is spendable for as long as the fuel is); spent → acted on only
+//	   after a second "spent" reading at least 10 min after the first
+//	   (in-process memory; a later
 //	   unspent reading clears it): spent_external + alert, and deny the last
 //	   requester only when that CAS actually moved the row and the row carries
 //	   no txid (a row with a txid came from an eviction or a rule-4 release:
@@ -65,13 +70,18 @@ const (
 	// Rule2ConfirmGap is the minimum spacing of the two "spent" readings
 	// rule 2 needs before it marks a row spent_external (or denies anyone).
 	Rule2ConfirmGap = 10 * time.Minute
+	// Rule2WatchMinGap and Rule2WatchMaxGap bound how often rule 2 re-checks
+	// a released row it has already cleared: a signed draft stays spendable
+	// for as long as its fuel is, so a cleared row is watched until the fuel
+	// is spent or the row leaves `released`. The gap doubles after every
+	// unspent reading, from the minimum up to the maximum, so a watched row
+	// costs at most one chain lookup per Rule2WatchMaxGap once it settles.
+	Rule2WatchMinGap = 10 * time.Minute
+	Rule2WatchMaxGap = 24 * time.Hour
 	// spentMemoryTTL bounds how long a first "spent" reading is kept for a
 	// row rule 2 has not come back to (only reachable with a recheck queue
 	// longer than one batch). Forgetting a reading only delays a verdict.
 	spentMemoryTTL = 24 * time.Hour
-	// poolWatchLimit is the pool listing size the §4.8 watch counts.
-	poolWatchLimit = 10000
-
 	// recheckBatch bounds rule 2's chain lookups per tick (WhatsOnChain is
 	// rate limited; the rest wait for the next tick).
 	recheckBatch = 100
@@ -129,6 +139,10 @@ type Sweeper struct {
 	basket                                    string
 	poolTarget, lowWaterPercent, denomination uint64
 
+	// requestKeep is how long fuel_requests rows are kept (WithRequestPrune);
+	// 0 never prunes.
+	requestKeep time.Duration
+
 	mu sync.Mutex // serializes Tick and guards the in-process memory below
 	// firstUnspent is rule 4's first 404+unspent observation per txid. It is
 	// in-process only: a restart forgets it, which only delays a release by
@@ -161,6 +175,13 @@ func WithPoolWatch(basket string, poolTarget, lowWaterPercent, denomination uint
 	return func(s *Sweeper) {
 		s.basket, s.poolTarget, s.lowWaterPercent, s.denomination = basket, poolTarget, lowWaterPercent, denomination
 	}
+}
+
+// WithRequestPrune makes every tick delete fuel_requests rows older than
+// keep (store.PruneRequests). keep must cover the request verifier's ts
+// window and the drafter's in-flight TTL.
+func WithRequestPrune(keep time.Duration) Option {
+	return func(s *Sweeper) { s.requestKeep = keep }
 }
 
 // New returns a Sweeper. A nil checker means chain.Disabled (rule 2 then
@@ -239,7 +260,7 @@ func (s *Sweeper) Tick(ctx context.Context) error {
 		fn   func(context.Context) error
 	}{
 		{"rule0", s.rule0}, {"rule1", s.rule1}, {"rule2", s.rule2}, {"rule3", s.rule3}, {"rule4", s.rule4},
-		{"poolwatch", s.poolWatch},
+		{"poolwatch", s.poolWatch}, {"prune", s.pruneRequests},
 	}
 	var errs []error
 	for _, r := range rules {
@@ -323,8 +344,11 @@ func (s *Sweeper) rule1(ctx context.Context) error {
 // (a concurrent /settle repair wins the race and nobody is denied) and the
 // row carries no txid. A txid means the row was released by an eviction or
 // by rule 4 after the requester's tx was consumed: the chain spend is most
-// likely that very tx having mined anyway, so the keeper alerts (a /settle
-// repairs the row) but does not punish the requester.
+// likely that very tx having mined anyway, so the keeper alerts but does not
+// punish the requester. /settle repairs the row only if the overlay now
+// answers 200 for the txid (a rule-4 404 release the overlay later admitted);
+// after an eviction (410) or a final refusal (400) it never does, and the fee
+// is recovered by hand (README, "Evicted transactions that mined").
 func (s *Sweeper) rule2(ctx context.Context) error {
 	rows, err := s.st.RecheckPending(ctx, s.recheckBatch)
 	if err != nil {
@@ -379,7 +403,7 @@ func (s *Sweeper) rule2(ctx context.Context) error {
 			}
 			continue
 		}
-		moved, err := s.st.SetRechecked(ctx, r.Outpoint, unspent)
+		moved, err := s.st.SetRechecked(ctx, r.Outpoint, unspent, watchGap(r))
 		if err != nil {
 			errs = append(errs, fmt.Errorf("recheck %s: %w", r.Outpoint, err))
 			continue // a confirmed spent reading is kept for the next tick
@@ -392,7 +416,8 @@ func (s *Sweeper) rule2(ctx context.Context) error {
 			log.Info("sweeper: released fuel is unspent on chain; cleared (its last holder may still submit late)")
 		case r.Txid != "":
 			log.Error("sweeper: fuel released after its tx was consumed (eviction or rule 4) is spent on chain; "+
-				"the tx most likely mined anyway, so the requester is not denied; /settle repairs the row",
+				"the tx most likely mined anyway, so the requester is not denied; /settle repairs the row only if the overlay "+
+				"now admits the tx, otherwise recover the fee by hand (README, \"Evicted transactions that mined\")",
 				"alert", AlertSpentExternal, "firstReading", first.UTC().Format(time.RFC3339))
 		case r.FeeScript == "":
 			// The draft never reached Commit (a short draft's survivors or a
@@ -423,6 +448,19 @@ func (s *Sweeper) rule2(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// watchGap is the next re-check gap for r after an unspent reading. A row
+// whose draft committed handed a signature out that stays spendable while the
+// fuel is, so it is watched: the gap doubles from Rule2WatchMinGap up to
+// Rule2WatchMaxGap. A row released before its draft committed never had a
+// signature issued and is not watched (0).
+func watchGap(r store.Reservation) int64 {
+	if r.FeeScript == "" {
+		return 0
+	}
+	minGap, maxGap := int64(Rule2WatchMinGap/time.Second), int64(Rule2WatchMaxGap/time.Second)
+	return min(max(2*r.RecheckGap, minGap), maxGap)
 }
 
 // chainTrusted is rule 2's canary. Before any verdict is taken from the chain
@@ -682,10 +720,10 @@ func (s *Sweeper) poolWatch(ctx context.Context) error {
 	var errs []error
 
 	available, rows := -1, -1
-	if pool, err := s.src.ListProven(ctx, s.basket, poolWatchLimit, 0); err != nil {
-		errs = append(errs, fmt.Errorf("list pool: %w", err))
+	if n, err := s.src.CountProven(ctx, s.basket, 0); err != nil {
+		errs = append(errs, fmt.Errorf("count pool: %w", err))
 	} else {
-		available = len(pool)
+		available = n
 		if low := s.poolTarget * s.lowWaterPercent / 100; uint64(available) < low {
 			log.Error("sweeper: proven fuel is below the low-water mark", "alert", AlertLowWater,
 				"available", available, "lowWater", low, "poolTarget", s.poolTarget)
@@ -722,6 +760,21 @@ func (s *Sweeper) poolWatch(ctx context.Context) error {
 		s.lastWatch = &poolSnapshot{available: available, rows: rows}
 	}
 	return errors.Join(errs...)
+}
+
+// pruneRequests deletes nonce rows past the keep window (WithRequestPrune).
+func (s *Sweeper) pruneRequests(ctx context.Context) error {
+	if s.requestKeep <= 0 {
+		return nil
+	}
+	n, err := s.st.PruneRequests(ctx, s.requestKeep)
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		s.logger.Debug("sweeper: pruned request nonces past the replay window", "rows", n)
+	}
+	return nil
 }
 
 // balanceFloor is 20·d·target, saturating instead of wrapping.

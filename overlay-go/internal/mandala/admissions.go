@@ -255,7 +255,8 @@ type RestoreSnapshot struct {
 	SpentOutpoints []string `bson:"spentOutpoints" json:"spentOutpoints"`
 }
 
-// EvictionOutcome is what one eviction reports to /arc-ingest (wire contract §9.12).
+// EvictionOutcome is what one eviction reports to its caller (the eviction worker logs it; the /arc-ingest body of
+// wire contract §9.12 no longer carries it on Go, which queues and answers before anything is evicted).
 type EvictionOutcome struct {
 	RestoredOutpoints int  `json:"restoredOutpoints"`
 	RestoredTokenRows int  `json:"restoredTokenRows"`
@@ -276,7 +277,8 @@ type AdmissionRecord struct {
 	RefusedSpendTxid     string                    `bson:"refusedSpendTxid,omitempty"`
 	RefusedAt            string                    `bson:"refusedAt,omitempty"`
 	RefusedPayloadHash   string                    `bson:"refusedPayloadHash,omitempty"`
-	RefusedTopic         string                    `bson:"refusedTopic,omitempty"` // V-6
+	RefusedTopic         string                    `bson:"refusedTopic,omitempty"`     // V-6
+	RefusedStateFree     bool                      `bson:"refusedStateFree,omitempty"` // persisted since S11, which never persists a Live refusal
 	EvictedAt            string                    `bson:"evictedAt,omitempty"`
 	Pending              bool                      `bson:"pending,omitempty"`
 	Restore              *RestoreSnapshot          `bson:"restore,omitempty"`
@@ -286,6 +288,20 @@ type AdmissionRecord struct {
 // topic entry.
 func (r *AdmissionRecord) Admitted() bool {
 	return r != nil && !r.Pending && r.EvictedAt == "" && r.RefusedCode == "" && len(r.Admissions) > 0
+}
+
+// liveCapableCodes are the codes a Live refusal (S11) can carry.
+var liveCapableCodes = []string{string(CodeConservation), string(CodeAuthority), string(CodeShape)}
+
+// ReplayableRefusal reports a persisted refusal for payloadHash that may answer from the record.
+// One persisted before S11 (no refusedStateFree) with a code a Live refusal can carry may be a
+// state-dependent verdict (a child submitted before its parent), so it is re-evaluated instead;
+// a fresh refusal replaces it, marked.
+func (r *AdmissionRecord) ReplayableRefusal(payloadHash string) bool {
+	if r == nil || r.RefusedCode == "" || r.RefusedPayloadHash != payloadHash {
+		return false
+	}
+	return r.RefusedStateFree || !slices.Contains(liveCapableCodes, r.RefusedCode)
 }
 
 // Refusal is one final refusal to persist (A1.3), scoped to the payload it was earned with.
@@ -386,6 +402,17 @@ func (s *Store) RecordAdmission(ctx context.Context, rec AdmissionRecord) error 
 }
 
 func (s *Store) recordProvisional(ctx context.Context, rec AdmissionRecord) error {
+	// A fresh txid, the common case, is one insert; any record already there (E11000 on the unique txid) takes
+	// the read-then-write path below.
+	fresh := bson.D{{Key: "txid", Value: rec.Txid}, {Key: "topics", Value: admUniqueTopics(rec.Topics)}, {Key: "pending", Value: true}}
+	if merged := MergeRestoreSnapshot(nil, rec.Restore); merged != nil {
+		fresh = append(fresh, bson.E{Key: "restore", Value: merged})
+	}
+	fresh = append(fresh, bson.E{Key: "at", Value: rec.At})
+	_, err := s.admissions.InsertOne(ctx, fresh)
+	if !mongo.IsDuplicateKeyError(err) {
+		return err
+	}
 	for attempt := 0; attempt < 3; attempt++ {
 		prior, err := s.GetAdmission(ctx, rec.Txid)
 		if err != nil {
@@ -424,7 +451,19 @@ func (s *Store) recordProvisional(ctx context.Context, rec AdmissionRecord) erro
 		}
 		// An admission or eviction landed after the read: re-read and take the other shape.
 	}
-	return nil
+	// The record must be durable before the engine runs: never report a write that did not land.
+	return fmt.Errorf("admission record of %s: provisional write lost every race", rec.Txid)
+}
+
+// admUniqueTopics is topics deduplicated, first positions kept: what $addToSet $each stores on a new record.
+func admUniqueTopics(topics []string) []string {
+	out := make([]string, 0, len(topics))
+	for _, t := range topics {
+		if !slices.Contains(out, t) {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 func (s *Store) recordFinal(ctx context.Context, rec AdmissionRecord) error {
@@ -519,6 +558,7 @@ func (s *Store) MarkRefused(ctx context.Context, r Refusal) error {
 		{Key: "refusedDescription", Value: r.Description},
 		{Key: "refusedPayloadHash", Value: r.PayloadHash},
 		{Key: "refusedAt", Value: IsoStamp(time.Now())},
+		{Key: "refusedStateFree", Value: true}, // S11: never a Live refusal (Persistable); see ReplayableRefusal
 	}
 	unset := bson.D{}
 	for _, f := range []struct{ key, value string }{{"refusedSpendTxid", r.SpendTxid}, {"refusedTopic", r.Topic}} {

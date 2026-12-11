@@ -153,7 +153,7 @@ beforeEach(async () => {
   await journalClear()
   await notifyClear()
   await blindingClear()
-  configureMandala({ overlayUrl: 'http://o', overlayIdentityKey: OVERLAY_KEY })
+  configureMandala({ overlayUrl: 'https://o', overlayIdentityKey: OVERLAY_KEY })
   // resolveAssetState (frozen/evicted filter) answers 503: no exclusions.
   vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503, json: async () => ({}) })))
   ATT = await attest([0, 1])

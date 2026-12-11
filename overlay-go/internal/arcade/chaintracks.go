@@ -3,9 +3,11 @@ package arcade
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
@@ -17,6 +19,29 @@ type chaintracksHeader struct {
 	Height     uint32 `json:"height"`
 	Hash       string `json:"hash"`
 	MerkleRoot string `json:"merkleRoot"`
+}
+
+// DefaultChaintracksTimeout bounds one header or height request when NewChaintracks builds its own client. The engine
+// passes the submit's context to IsValidRootForHeight, and this caps each call within it (S10).
+const DefaultChaintracksTimeout = 10 * time.Second
+
+// ErrSubmitBudget refuses a header lookup that would run into SubmitReserve. Verification fails before anything is
+// written, so the submit answers a retryable fault instead of having its broadcast or commit cut.
+var ErrSubmitBudget = errors.New("chaintracks: submit budget exhausted before verification finished")
+
+// withinBudget cuts ctx SubmitReserve before its deadline, so header lookups (any number of them, one per proven
+// ancestor) never use the time the broadcast and the commit need. A ctx without a deadline is left alone.
+func withinBudget(ctx context.Context) (context.Context, context.CancelFunc, error) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return ctx, func() {}, nil
+	}
+	left := time.Until(deadline) - SubmitReserve
+	if left <= 0 {
+		return nil, nil, ErrSubmitBudget
+	}
+	cut, cancel := context.WithTimeout(ctx, left)
+	return cut, cancel, nil
 }
 
 // Chaintracks is a go-chaintracks-compatible HTTP client implementing
@@ -33,10 +58,10 @@ var _ chaintracker.ChainTracker = (*Chaintracks)(nil)
 // (e.g. baseURL "https://arcade.example/chaintracks", prefix "/v2"). A
 // trailing slash on baseURL and a missing/trailing slash on prefix are
 // normalized the same way ChaintracksProvider.ts's trimUrl/trimPrefix do;
-// client defaults to http.DefaultClient when nil.
+// a nil client gets one with DefaultChaintracksTimeout.
 func NewChaintracks(baseURL, prefix string, client *http.Client) *Chaintracks {
 	if client == nil {
-		client = http.DefaultClient
+		client = &http.Client{Timeout: DefaultChaintracksTimeout}
 	}
 	return &Chaintracks{
 		baseURL: trimTrailingSlash(baseURL) + normalizePrefix(prefix),
@@ -76,6 +101,11 @@ func (c *Chaintracks) IsValidRootForHeight(ctx context.Context, root *chainhash.
 // headerForHeight fetches {baseURL}/header/height/{height}; a 404 reports
 // (nil, nil) — no error, just "no such header".
 func (c *Chaintracks) headerForHeight(ctx context.Context, height uint32) (*chaintracksHeader, error) {
+	ctx, cancel, err := withinBudget(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/header/height/%d", c.baseURL, height), nil)
 	if err != nil {
 		return nil, err

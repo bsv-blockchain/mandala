@@ -48,6 +48,11 @@ describe('createMandalaOverlayProvider: construction', () => {
     const f = fakeFetch({ status: 200, body: LIST })
     expect(() => createMandalaOverlayProvider({ url: '', identityKey: K, fetch: f as any })).toThrow(TypeError)
     expect(() => createMandalaOverlayProvider({ url: 'ftp://x', identityKey: K, fetch: f as any })).toThrow(TypeError)
+    // Review P2-4: the S12 https rule applies here too.
+    for (const url of ['http://overlay.example', 'http://127.1:8080', 'http://evil.example\\@localhost']) {
+      expect(() => createMandalaOverlayProvider({ url, identityKey: K, fetch: f as any }), url).toThrow(TypeError)
+    }
+    expect(() => createMandalaOverlayProvider({ url: 'http://localhost:8080', identityKey: K, fetch: f as any })).not.toThrow()
     expect(() => createMandalaOverlayProvider({ url: URL_, identityKey: '', fetch: f as any })).toThrow(TypeError)
     expect(() => createMandalaOverlayProvider({ url: URL_, identityKey: K.toUpperCase(), fetch: f as any })).toThrow(TypeError)
     // 66 hex but not on the curve
@@ -98,9 +103,11 @@ describe('createMandalaOverlayProvider: lookups (C§6)', () => {
     expect(f.calls).toHaveLength(1)
   })
 
-  it('503 ⇒ ColorProviderError ERR_UNAVAILABLE, retryable, transport', async () => {
+  // Review P2-5: a typed answer proves the overlay is reachable, so it never
+  // opens the offline path (the receive.ts rule, isTransportFailure).
+  it('a typed 503 ⇒ ColorProviderError ERR_UNAVAILABLE, retryable, not transport', async () => {
     const e = await caught(provider(fakeFetch({ status: 503, body: { status: 'error', code: 'ERR_UNAVAILABLE', retryable: true, description: 'store down' } })).spendability(ID, [`${TXID}.0`]))
-    expect(e).toMatchObject({ name: 'ColorProviderError', code: 'ERR_UNAVAILABLE', retryable: true, transport: true })
+    expect(e).toMatchObject({ name: 'ColorProviderError', code: 'ERR_UNAVAILABLE', retryable: true, transport: false })
     expect(e.message).toBe('[ColorProviderError] mandala overlay refused (ERR_UNAVAILABLE, retryable): store down')
   })
 
@@ -117,8 +124,12 @@ describe('createMandalaOverlayProvider: lookups (C§6)', () => {
     expect(e.message).toBe('[ColorProviderError] mandala overlay refused (ERR_SHAPE): Invalid lookup query: outpoints')
   })
 
-  it('a typed ERR_UNAVAILABLE lookup answer is transport whatever its status', async () => {
-    expect(await caught(provider(fakeFetch({ status: 400, body: { status: 'error', code: 'ERR_UNAVAILABLE', retryable: true, description: 'x' } })).spendability(ID, [`${TXID}.0`])))
+  it('a typed ERR_UNAVAILABLE lookup answer is never transport, whatever its status; an untyped 5xx is', async () => {
+    for (const status of [400, 500, 503]) {
+      expect(await caught(provider(fakeFetch({ status, body: { status: 'error', code: 'ERR_UNAVAILABLE', retryable: true, description: 'x' } })).spendability(ID, [`${TXID}.0`])), String(status))
+        .toMatchObject({ code: 'ERR_UNAVAILABLE', retryable: true, transport: false })
+    }
+    expect(await caught(provider(fakeFetch({ status: 503, raw: 'Service Unavailable' })).spendability(ID, [`${TXID}.0`])))
       .toMatchObject({ code: 'ERR_UNAVAILABLE', retryable: true, transport: true })
   })
 
@@ -228,13 +239,22 @@ describe('createMandalaOverlayProvider: submit (C§6 framing and verdicts)', () 
       .toMatchObject({ code: 'ERR_EVICTED', retryable: false, transport: false })
   })
 
-  it('5xx (typed or not), an untyped 4xx, a typed ERR_UNAVAILABLE, a fetch failure, a timeout and a non-JSON 200 are transport', async () => {
+  it('a typed 5xx or a typed ERR_UNAVAILABLE is ERR_UNAVAILABLE, retryable, never transport', async () => {
+    for (const reply of [
+      { status: 503, body: { status: 'error', code: 'ERR_UNAVAILABLE', retryable: true, description: 'busy' } },
+      { status: 500, body: { status: 'error', code: 'ERR_CONSERVATION', retryable: false, description: 'x' } },
+      { status: 400, body: { status: 'error', code: 'ERR_UNAVAILABLE', retryable: true, description: 'later' } }
+    ] satisfies Reply[]) {
+      const e = await caught(provider(fakeFetch(reply)).submit([TOPIC], BEEF, [9]))
+      expect(e, JSON.stringify(reply)).toMatchObject({ name: 'ColorProviderError', code: 'ERR_UNAVAILABLE', retryable: true, transport: false })
+    }
+  })
+
+  it('an untyped 5xx, an untyped 4xx, a fetch failure, a timeout and a non-JSON 200 are transport', async () => {
     const cases: Array<[Reply, number?]> = [
-      [{ status: 503, body: { status: 'error', code: 'ERR_UNAVAILABLE', retryable: true, description: 'busy' } }],
-      [{ status: 500, body: { status: 'error', code: 'ERR_CONSERVATION', retryable: false, description: 'x' } }],
       [{ status: 502, raw: 'Bad Gateway' }],
+      [{ status: 503, body: { message: 'upstream down' } }],
       [{ status: 404, raw: 'Not Found' }],
-      [{ status: 400, body: { status: 'error', code: 'ERR_UNAVAILABLE', retryable: true, description: 'later' } }],
       ['throw'],
       ['hang', 10],
       [{ status: 200, raw: 'not json' }]

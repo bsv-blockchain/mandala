@@ -6,7 +6,7 @@ vi.stubGlobal('fetch', mockFetch)
 
 // Mock import.meta.env so constants resolve cleanly in tests
 vi.mock('./constants', () => ({
-  OVERLAY_URL: 'http://test-overlay'
+  OVERLAY_URL: 'https://test-overlay'
 }))
 
 import { resolveAssetState } from './adminState.js'
@@ -51,7 +51,7 @@ describe('resolveAssetState', () => {
     expect(result?.blockedIdentities).toEqual(['key1'])
     expect(result?.evictedOutpoints).toEqual(['txid2.1'])
     expect(mockFetch).toHaveBeenCalledWith(
-      'http://test-overlay/admin/asset-state/abc123.0'
+      'https://test-overlay/admin/asset-state/abc123.0'
     )
   })
 
@@ -100,7 +100,7 @@ describe('resolveAssetState', () => {
     // encodeURIComponent('deadbeef.3') === 'deadbeef.3' (dots are not encoded)
     // but the function should still call with the assetId
     expect(mockFetch).toHaveBeenCalledWith(
-      'http://test-overlay/admin/asset-state/deadbeef.3'
+      'https://test-overlay/admin/asset-state/deadbeef.3'
     )
   })
 

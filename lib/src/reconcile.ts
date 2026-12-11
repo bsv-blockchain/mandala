@@ -61,7 +61,7 @@
  */
 import { Utils, WalletInterface } from '@bsv/sdk'
 import {
-  admissionReceipt, broadcastAcceptedTx, isAlreadyBroadcast, isOutcomeUnknown, OverlayRefusedError, submitToOverlay
+  admissionReceipt, broadcastAcceptedTx, broadcastUnjournaled, isAlreadyBroadcast, journalAccepted, isOutcomeUnknown, isUnjournaledAdmitted, OverlayRefusedError, submitToOverlay
 } from './overlay.js'
 import {
   isHandoverEntry, JournalEntry, journalGet, journalList, journalPut, journalRemove, INTENT_TTL_MS
@@ -534,6 +534,8 @@ async function sweepStuckNoSendActions (
     const reference = typeof rawRef === 'string' && rawRef !== '' ? rawRef : undefined
     if (txid != null && seenTxids.has(txid)) continue
     if (reference != null && seenRefs.has(reference)) continue
+    // Admitted, but its 'accepted' entry never landed (full store): never ours to abort.
+    if (isUnjournaledAdmitted(txid, reference)) continue
     const createdAt = actionCreatedAt(a)
     if (createdAt == null) continue
     const age = now - createdAt
@@ -639,8 +641,19 @@ async function retryRefused (
       ...(entry.reference != null ? { reference: entry.reference } : {}),
       ...admissionReceipt(admitted)
     }
-    await journalPut(accepted)
+    const landed = await journalAccepted(accepted)
     resubmitted.push(entry.txid)
+    if (!landed) {
+      // No 'accepted' entry, so no host drain sees it: broadcast here even
+      // under { broadcast: false }. On failure the old 'retryable' entry is
+      // still stored and the next pass replays the (idempotent) submit.
+      try {
+        await broadcastUnjournaled(wallet, entry.txid, entry.reference)
+      } catch (e) {
+        console.warn(`[mandala] ${entry.txid} was admitted on re-submit but neither journaled nor broadcast; the next pass retries:`, e)
+      }
+      return
+    }
     await broadcastAccepted(accepted)
   } catch (e) {
     // S5: an unconfigured overlay (URL or identity key) never sent the bytes

@@ -27,7 +27,7 @@ import (
 const (
 	reservingTTL = 60
 	draftTTL     = 600
-	assetID      = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd.0"
+	assetID      = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd_0"
 	poolBasket   = "fuel"
 )
 
@@ -288,7 +288,7 @@ func (e *env) draft(t *testing.T, who string, n int) (string, []fuel.Row) {
 	reqID, rows := e.claim(t, who, n)
 	pairs := make([]store.CommitPair, n)
 	for i, r := range rows {
-		pairs[i] = store.CommitPair{Outpoint: r.Outpoint, FeeScript: "76a914" + hex.EncodeToString([]byte(r.Outpoint))[:40] + "88ac", KeyID: "fee-" + r.Outpoint, FeeAmount: "20"}
+		pairs[i] = store.CommitPair{Outpoint: r.Outpoint, FeeScript: "76a914" + hex.EncodeToString([]byte(r.Outpoint))[:40] + "88ac", FeePrefix: "pre", FeeSuffix: "suf", FeeAmount: "20"}
 		require.NoError(t, e.fake.Detach(e.ctx, r.Outpoint))
 	}
 	_, err := e.st.Commit(e.ctx, reqID, pairs, draftTTL)
@@ -444,7 +444,7 @@ func TestRule0_RowThatMovedOnIsUntouched(t *testing.T) {
 	op := rows[0].Outpoint
 	e.c.add((reservingTTL + 1) * time.Second)
 	e.src.onDetach = func(string) {
-		n, err := e.st.Commit(e.ctx, req, []store.CommitPair{{Outpoint: op, FeeScript: "00", KeyID: "k", FeeAmount: "20"}}, draftTTL)
+		n, err := e.st.Commit(e.ctx, req, []store.CommitPair{{Outpoint: op, FeeScript: "00", FeePrefix: "pre", FeeSuffix: "suf", FeeAmount: "20"}}, draftTTL)
 		require.NoError(t, err)
 		require.EqualValues(t, 1, n)
 		ok, err := e.st.Claim(e.ctx, store.Candidate{Outpoint: op, Satoshis: 1000, FuelScript: "00", FuelBeef: "00",
@@ -1120,6 +1120,7 @@ func TestPoolWatch_LowWater(t *testing.T) {
 	e.fake.Balance = 1_000_000
 	e.tick(t) // 1 proven row < 6
 	require.Equal(t, 1, e.alerts(AlertLowWater))
+	require.Equal(t, 1, e.fake.CountProvenCalls(), "the pool is counted without building fuel BEEF")
 	require.Contains(t, e.logs.String(), `"available":1`)
 	require.Contains(t, e.logs.String(), `"lowWater":6`)
 

@@ -81,8 +81,9 @@ func TestNewStoreCreatesEveryIndex(t *testing.T) {
 		AssetStateEntriesCollection: {"tokenId_1_kind_1_key_1 unique"},
 		AdminHistoryCollection:      {"tokenId_1_admitSeq_-1", "tokenId_1_height_1_offset_1_admitSeq_1", "tokenId_1_txid_1_outputIndex_1 unique", "txid_1"},
 		TokenRegistryCollection:     {"createdAt_1", "tokenId_1 unique"},
-		KYCRegistryCollection:       {"identityKey_1 unique", "status_1"},
-		AdmissionsCollection:        {"txid_1 unique"},
+		KYCRegistryCollection:       {"identityKey_1 unique", "prior.txid_1", "status_1", "txid_1"},
+		AdmissionsCollection:        {"restore.spentOutpoints_1", "txid_1 unique"},
+		PendingEvictionsCollection:  {"nextCheckAt_1", "txid_1 unique"},
 	}
 	for coll, wantIdx := range want {
 		cur, err := db.Collection(coll).Indexes().List(ctx)

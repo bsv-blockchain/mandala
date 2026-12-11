@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -69,27 +70,31 @@ func TestRawTxForArcadeFallsBackToPlainHexWithoutSourceTx(t *testing.T) {
 	}
 }
 
+// Only a final rejection is terminal. MINED_IN_STALE_BLOCK (normally re-mined), the ORPHAN family (the orphan
+// mempool resolves once the parent arrives) and DOUBLE_SPEND_ATTEMPTED (the transaction may still win the race) are
+// not, whatever extraInfo says.
 func TestIsTerminalStatus(t *testing.T) {
 	cases := []struct {
-		status, extraInfo string
-		want              bool
+		status string
+		want   bool
 	}{
-		{"SEEN_ON_NETWORK", "", false},
-		{"MINED", "", false},
-		{"seen_on_network", "", false},
-		{"REJECTED", "", true},
-		{"rejected", "", true},
-		{"DOUBLE_SPEND_ATTEMPTED", "", true},
-		{"INVALID", "", true},
-		{"MALFORMED", "", true},
-		{"MINED_IN_STALE_BLOCK", "", true},
-		{"SEEN_ON_NETWORK", "seen orphaned parent", true},
-		{"SOME_ORPHAN_STATUS", "", true},
-		{"", "", false},
+		{"SEEN_ON_NETWORK", false},
+		{"MINED", false},
+		{"IMMUTABLE", false},
+		{"seen_on_network", false},
+		{"REJECTED", true},
+		{"rejected", true},
+		{"INVALID", true},
+		{"MALFORMED", true},
+		{"DOUBLE_SPEND_ATTEMPTED", false},
+		{"MINED_IN_STALE_BLOCK", false},
+		{"SEEN_IN_ORPHAN_MEMPOOL", false},
+		{"SOME_ORPHAN_STATUS", false},
+		{"", false},
 	}
 	for _, c := range cases {
-		if got := IsTerminalStatus(c.status, c.extraInfo); got != c.want {
-			t.Errorf("IsTerminalStatus(%q, %q) = %v, want %v", c.status, c.extraInfo, got, c.want)
+		if got := IsTerminalStatus(c.status); got != c.want {
+			t.Errorf("IsTerminalStatus(%q) = %v, want %v", c.status, got, c.want)
 		}
 	}
 }
@@ -190,6 +195,51 @@ func TestBroadcastTerminalStatusIsFailureEvenOnHTTP200(t *testing.T) {
 	}
 	if failure == nil {
 		t.Fatal("expected a failure for REJECTED txStatus on HTTP 200")
+	}
+}
+
+// The synchronous broadcast must not call a non-final status a failure: /submit unwinds the admission on a
+// BroadcastFailure (compensation), and a transaction Arcade still holds may yet be mined.
+func TestBroadcastNonFinalStatusOnHTTP200IsSuccess(t *testing.T) {
+	for _, body := range []string{
+		`{"txid":"abc123","txStatus":"DOUBLE_SPEND_ATTEMPTED","competingTxs":["def"]}`,
+		`{"txid":"abc123","txStatus":"MINED_IN_STALE_BLOCK"}`,
+		`{"txid":"abc123","txStatus":"SEEN_IN_ORPHAN_MEMPOOL"}`,
+		`{"txid":"abc123","txStatus":"SEEN_ON_NETWORK","extraInfo":"seen orphaned parent"}`,
+	} {
+		srv, _, _ := arcTxServer(t, http.StatusOK, body)
+		success, failure := NewBroadcaster(srv.URL, "", "", "", nil).Broadcast(simpleTx(t))
+		srv.Close()
+		if failure != nil || success == nil {
+			t.Errorf("%s: success %+v failure %+v, want a success", body, success, failure)
+		}
+	}
+}
+
+// A non-final 2xx answer is a success that the caller is told about (OnNonFinal), so it can schedule a re-check
+// instead of forgetting the transaction; a plain in-flight or final answer is not reported.
+func TestBroadcastReportsNonFinalStatuses(t *testing.T) {
+	cases := map[string]bool{
+		`{"txStatus":"DOUBLE_SPEND_ATTEMPTED"}`:                        true,
+		`{"txStatus":"MINED_IN_STALE_BLOCK"}`:                          true,
+		`{"txStatus":"SEEN_ON_NETWORK","extraInfo":"orphaned parent"}`: true,
+		`{"txStatus":"SEEN_ON_NETWORK"}`:                               false,
+		`{"txStatus":"REJECTED"}`:                                      false,
+	}
+	for body, want := range cases {
+		srv, _, _ := arcTxServer(t, http.StatusOK, body)
+		b := NewBroadcaster(srv.URL, "", "", "", nil)
+		var got []string
+		b.OnNonFinal(func(_ context.Context, txid, status string) { got = append(got, txid+" "+status) })
+		tx := simpleTx(t)
+		b.Broadcast(tx)
+		srv.Close()
+		if (len(got) == 1) != want {
+			t.Errorf("%s: reported %v, want reported=%v", body, got, want)
+		}
+		if want && len(got) == 1 && !strings.HasPrefix(got[0], tx.TxID().String()+" ") {
+			t.Errorf("%s: reported %q, want the broadcast txid", body, got[0])
+		}
 	}
 }
 

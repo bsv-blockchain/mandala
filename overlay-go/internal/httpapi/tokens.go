@@ -42,7 +42,7 @@ func registerTokenRoutes(f *fiber.App, store AdminStore, hosting TokenHosting, b
 }
 
 func tokenRouteFailure(c *fiber.Ctx, err error) error {
-	return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+	return adminErrorResponse(c, err)
 }
 
 // tokenRoute is a :tokenId route body: tokenID is canonical and hosted, store is non-nil.

@@ -713,3 +713,35 @@ func TestNewTokenTopicManagerNeedsOverlayKey(t *testing.T) {
 		}
 	}
 }
+
+// S20: one outpoint at two input indexes would count its value twice in the ledger (layer A
+// de-duplicates indexes, not outpoints). It is refused before the ledger, final (it reads no state),
+// on the token topic, the registry's dry run and the KYC topic.
+func TestDuplicateInputOutpointIsRefused(t *testing.T) {
+	issuer, holder, receiver := mandalatest.Issuer, mandalatest.Holder, mandalatest.Receiver
+	d := mandalatest.Deploy(t, issuer, "USD")
+	id := brc162.DeployTokenID(d.Txid, 0)
+	iss := mandalatest.Issue(t, d, 0, issuer, holder, 100)
+	st := newMemStore()
+	mgrSeed(t, st, iss, mgrTopic(t, id))
+	twice := mandalatest.Build(t, []mandalatest.In{{Src: iss, Vout: 1}, {Src: iss, Vout: 1}},
+		[]mandalatest.Out{{Owner: receiver, Prover: holder, TokenID: id, Amount: 200}}, nil)
+	reason := "input 1: outpoint " + iss.Txid + ".1 is spent twice"
+
+	_, err := mgrRunToken(t, id, twice, st, []uint32{0, 1}, nil)
+	if rej := mgrRefusal(t, err, CodeShape, reason, mgrTopic(t, id)); rej.Live {
+		t.Fatal("a duplicate outpoint is a property of the bytes: it must not be Live")
+	}
+	_, err = mgrRunRegistry(t, twice, st, []uint32{0, 1}, nil)
+	mgrRefusal(t, err, CodeShape, reason, MandalaTopic)
+
+	reg := kycDeploy(t, "Mandala registry")
+	regID := brc162.DeployTokenID(reg.Txid, 0)
+	kst := newMemStore()
+	kst.setClaim(regID)
+	mgrSeed(t, kst, reg, KYCTopic)
+	kycTwice := mandalatest.Build(t, []mandalatest.In{{Src: reg, Vout: 0}, {Src: reg, Vout: 0}},
+		[]mandalatest.Out{mgrActionOut(t, regID, AdminDetails{Kind: "admitIdentity", IdentityKey: holder.Identity})}, nil)
+	_, err = kycRun(t, kycTwice, kst, []uint32{0, 1})
+	mgrRefusal(t, err, CodeShape, "input 1: outpoint "+reg.Txid+".0 is spent twice", KYCTopic)
+}
