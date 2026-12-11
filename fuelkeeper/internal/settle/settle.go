@@ -45,9 +45,6 @@ import (
 	"github.com/sirdeggen/mandala/fuelkeeper/internal/token"
 )
 
-// Basket is the keeper wallet basket fee outputs are inserted into.
-const Basket = "mandala-tokens"
-
 // txidRe is the only txid form stored rows carry (the overlay lowercases).
 var txidRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
@@ -119,15 +116,6 @@ func New(st *store.Store, src fuel.Source, admission AdmissionChecker) *Settler 
 	return &Settler{st: st, src: src, admission: admission}
 }
 
-// customInstructions is the token output bookkeeping the fuel wallet needs
-// to spend the fee later: walletMandalaUnlock(keyID, counterparty) under
-// FT_PROTOCOL (the same shape the lib writes for its own token outputs).
-type customInstructions struct {
-	ProtocolID   [2]any `json:"protocolID"`
-	KeyID        string `json:"keyID"`
-	Counterparty string `json:"counterparty"`
-}
-
 // plan is one row's resolved internalize target.
 type plan struct {
 	row  store.Reservation
@@ -177,10 +165,20 @@ func (s *Settler) Settle(ctx context.Context, txid string, beefBytes []byte) (in
 	n := 0
 	for _, p := range plans {
 		r := p.row
-		ci, err := json.Marshal(customInstructions{
-			ProtocolID:   [2]any{int(token.FTProtocol.SecurityLevel), token.FTProtocol.Protocol},
-			KeyID:        r.KeyID,
-			Counterparty: r.Requester,
+		// The fee output is a BRC-207 `p color` output the requester derived
+		// for the issuer, so the issuer wallet keeps it the way a BRC-207
+		// wallet keeps any received value output: in the per-asset basket,
+		// with the plain custody receipt as customInstructions.
+		basket, err := token.ColorBasket(r.AssetID)
+		if err != nil {
+			return n, invalid("row %s: %v", r.Outpoint, err)
+		}
+		ci, err := json.Marshal(token.Receipt{
+			Version:           1,
+			AssetID:           r.AssetID,
+			DerivationPrefix:  r.FeePrefix,
+			DerivationSuffix:  r.FeeSuffix,
+			SenderIdentityKey: r.Requester,
 		})
 		if err != nil {
 			return n, fmt.Errorf("settle %s: custom instructions: %w", r.Outpoint, err)
@@ -191,7 +189,7 @@ func (s *Settler) Settle(ctx context.Context, txid string, beefBytes []byte) (in
 				OutputIndex: p.vout,
 				Protocol:    sdk.InternalizeProtocolBasketInsertion,
 				InsertionRemittance: &sdk.BasketInsertion{
-					Basket:             Basket,
+					Basket:             basket,
 					CustomInstructions: string(ci),
 					Tags:               []string{"mandala", "fee", r.AssetID},
 				},

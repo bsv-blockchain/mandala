@@ -6,13 +6,14 @@ package config
 import (
 	"encoding/hex"
 	"fmt"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/defs"
+
+	"github.com/sirdeggen/mandala/fuelkeeper/internal/token"
 )
 
 // Config is the fully validated process configuration.
@@ -71,8 +72,6 @@ type Config struct {
 
 	WoCAPIKey string // optional; enables the WhatsOnChain IsUtxo chain check
 }
-
-var assetIDRe = regexp.MustCompile(`^[0-9a-f]{64}\.[0-9]+$`)
 
 // AllowsRequester reports whether requester (canonical lowercase compressed
 // hex) may draft: anyone when RequesterAllowlist is empty.
@@ -172,8 +171,8 @@ func Load(getenv func(string) string) (Config, error) {
 		if a == "" {
 			continue
 		}
-		if !assetIDRe.MatchString(a) {
-			fail("FUEL_ASSET_IDS: %q is not <64 hex>.<vout>", a)
+		if !token.ValidAssetID(a) {
+			fail("FUEL_ASSET_IDS: %q is not a 1Color token id <64 lowercase hex txid>_0", a)
 			continue
 		}
 		c.AssetIDs = append(c.AssetIDs, a)

@@ -4,15 +4,13 @@
 >
 > - **Not wired in.** Neither overlay calls it: there is no `/draft`,
 >   `/consume` or `/settle` client in the overlays or the lib today.
-> - **Not 1Color-compatible.** It emits the pre-1Color MandalaToken fee
->   script (`internal/token`, pinned by vectors vendored from the deleted
->   `overlay-go/testdata/vectors.json`), which the current overlays do not
->   admit. It has to be ported to the 1Color wire format before any use.
+> - **Ported to 1Color, never run against it.** It emits the BRC-162 value
+>   script and BRC-207 `p color` fee keys (see "Token format (1Color)"), but
+>   nothing exercises it end to end because no overlay or client calls it.
 > - **Not published.** Its container image is no longer built or pushed by
 >   CI. The `Dockerfile` stays for local builds.
 >
-> The rest of this file describes the code as it stands, so the port starts
-> from an accurate picture.
+> The rest of this file describes the code as it stands.
 
 The Mandala fuel service: it signs fee drafts ("fuel pairs") paid from its
 own fuel pool, keeps that pool topped up, tracks every issued fuel output
@@ -74,17 +72,17 @@ password and rotate it on both sides together.
 
 The keeper holds only its own fuel key. `FK_FUEL_ROOT_KEY` owns the fuel
 pool, signs the fuel inputs, derives the fee keys and holds the fee outputs
-`/settle` credits (basket `mandala-tokens`). The token issuer is known only
+`/settle` credits (basket `p color <txid>v0`, one per asset). The token issuer is known only
 by its public key, `FK_ISSUER_IDENTITY_KEY`, which `/draft` compares with the
 overlay's `issuerIdentityKey`. The keeper refuses to start if
 `ISSUER_ROOT_KEY` is set at all, or if the fuel key's identity equals the
 issuer identity.
 
 Consequence: the fees are credited to the fuel wallet, not to the issuer. A
-fee output is locked to a BRC-42 key derived from the deriving wallet's
-private key and the requester's public key, so crediting the issuer directly
-would need the issuer's private key in this process. Moving collected fees
-to the issuer is part of the 1Color port.
+fee output is locked to a BRC-207 `p color` key derived from the deriving
+wallet's private key and the requester's public key, so crediting the issuer
+directly would need the issuer's private key in this process. Moving
+collected fees to the issuer is a separate step.
 
 ## Residual risk: fuel is a bearer instrument
 
@@ -102,6 +100,33 @@ built. The keeper cannot close this on its own; it bounds it:
   (sweeper rule 2), but only with a chain check (`FK_WOC_API_KEY` on `main`
   or `test`), and a fresh key makes the deny moot.
 
+## Token format (1Color)
+
+The keeper uses the BRC-162 1Color token format and the BRC-207 wallet
+module rules, the same as `lib/` and `overlay-go/`:
+
+- Asset ids are `<txid>_0`. The script carries the 32-byte txid.
+- Fee amounts are uint64. There is no 2^53 cap.
+- Each fee output is a 1Color value output (`<id> <amount> OP_2DROP` +
+  P2PKH). It locks to the keeper's fuel key (not the issuer's, see Keys)
+  under the BRC-207 protocol
+  `[2, "p color <assetTag> <hex(prefix)> <hex(suffix)>"]`, keyID `color`,
+  counterparty = the requester. The keeper picks a new random prefix and
+  suffix (base64 of 16 bytes) for each pair. `POST /draft` returns them in
+  each pair (`protocolID`, `keyID`, `derivationPrefix`, `derivationSuffix`),
+  with `counterparty` = the fuel identity.
+- `POST /settle` puts each fee output in the fuel wallet basket
+  `p color <txid>v0`. Its customInstructions are the BRC-207 custody receipt
+  `{version, assetId, derivationPrefix, derivationSuffix, senderIdentityKey}`.
+
+The schema replaces `key_id` with `fee_prefix` and `fee_suffix`. A database
+created by an older keeper gets the new columns when the keeper starts, but
+its old unsettled rows carry no prefix or suffix. Delete any pre-1Color
+`fuelkeeper.sqlite` (or drop the tables) before you start.
+
+The overlay on `master` has no `/fuel/*` routes, and no client on `master`
+builds a fuel pair. The keeper is not wired into a live flow today.
+
 ## Required environment
 
 | Var | Purpose |
@@ -111,7 +136,7 @@ built. The keeper cannot close this on its own; it bounds it:
 | `FK_API_KEY` | The `X-Fuel-Key` shared secret; at least 32 characters. |
 | `FK_NETWORK` | BSV network: `main`, `test`, `ttn` or `tstn`. The sweeper's chain check only runs on `main` and `test` (see below). |
 | `FK_STORAGE_CONFIG` | Path to the infra yaml handed to `infra.NewServer` (see below). |
-| `FUEL_ASSET_IDS` | Comma-separated operator allowlist of `<64-hex-txid>.<vout>` asset ids. May be empty (allows nothing). |
+| `FUEL_ASSET_IDS` | Comma-separated operator allowlist of 1Color token ids `<64 lowercase hex deploy txid>_0`. May be empty (allows nothing). |
 
 ## Optional environment (defaults)
 
@@ -194,9 +219,9 @@ policy: the keeper never settles without an admission. The fee is still
 spendable by the fuel wallet; to recover it, internalize the mined tx into
 the fuel wallet by hand, as `/settle` would: for each row of the txid, the
 output at the index of the input that spends the row's fuel outpoint
-(SIGHASH_SINGLE pairs them), as a basket insertion into `mandala-tokens`
-whose custom instructions name `FTProtocol`, the row's `key_id`
-(`fee-<fuel outpoint>`) and the row's requester as counterparty. There is no
+(SIGHASH_SINGLE pairs them), as a basket insertion into the asset's `p color <txid>v0` basket
+whose custom instructions are the BRC-207 custody receipt (the row's asset id,
+`fee_prefix`, `fee_suffix` and requester as sender identity key). There is no
 tool for this yet. Leave the rows `spent_external`.
 
 ## Single replica

@@ -28,7 +28,7 @@ import (
 	"github.com/sirdeggen/mandala/fuelkeeper/internal/store"
 )
 
-const testAsset = "abababababababababababababababababababababababababababababababab.0"
+const testAsset = "abababababababababababababababababababababababababababababababab_0"
 
 // Canonical txids and outpoints: the API refuses any other shape (ERR_SHAPE).
 var (
@@ -166,7 +166,7 @@ func (h *harness) seedReserved(outpoint, requestID, requester string) {
 	ok, err := h.st.Claim(ctx, cand, requestID, requester, testAsset, 0, 60)
 	require.NoError(h.t, err)
 	require.True(h.t, ok)
-	_, err = h.st.Commit(ctx, requestID, []store.CommitPair{{Outpoint: outpoint, FeeScript: "cc", KeyID: "kid", FeeAmount: "20"}}, 600)
+	_, err = h.st.Commit(ctx, requestID, []store.CommitPair{{Outpoint: outpoint, FeeScript: "cc", FeePrefix: "pre", FeeSuffix: "suf", FeeAmount: "20"}}, 600)
 	require.NoError(h.t, err)
 }
 
@@ -271,7 +271,8 @@ func TestDraft_ResponseHasExactSpecFieldNames(t *testing.T) {
 		DraftTx: "aa", FuelBeef: "bb",
 		Pairs: []draft.Pair{{
 			Vin: 0, Vout: 0, FuelOutpoint: "txid.0", FuelSatoshis: 200,
-			KeyID: "fee-txid.0", Counterparty: "cp", FeeScript: "cc", FeeAmount: "20",
+			ProtocolID: [2]any{2, "p color x"}, KeyID: "color", DerivationPrefix: "pre", DerivationSuffix: "suf",
+			Counterparty: "cp", FeeScript: "cc", FeeAmount: "20",
 		}},
 	}
 	rec := h.do("POST", "/draft", draft.Request{AssetID: testAsset}, h.apiKey)
@@ -286,7 +287,7 @@ func TestDraft_ResponseHasExactSpecFieldNames(t *testing.T) {
 	require.Len(t, pairs, 1)
 	p, ok := pairs[0].(map[string]any)
 	require.True(t, ok)
-	for _, k := range []string{"vin", "vout", "fuelOutpoint", "fuelSatoshis", "keyID", "counterparty", "feeScript", "feeAmount"} {
+	for _, k := range []string{"vin", "vout", "fuelOutpoint", "fuelSatoshis", "protocolID", "keyID", "derivationPrefix", "derivationSuffix", "counterparty", "feeScript", "feeAmount"} {
 		require.Contains(t, p, k)
 	}
 }

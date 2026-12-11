@@ -52,7 +52,7 @@ type Source interface {
 	StillSpendable(ctx context.Context, outpoint string) (bool, error)
 	// FeePubKeyHash is the fee key hash for requester (spec §1.2), derived by
 	// the keeper's own fuel wallet: the issuer's private key is not here.
-	FeePubKeyHash(ctx context.Context, keyID string, requester *ec.PublicKey) ([]byte, error)
+	FeePubKeyHash(ctx context.Context, assetID, prefix, suffix string, requester *ec.PublicKey) ([]byte, error)
 	// Unlocker signs a fuel input locked by the toolbox as self→self BRC-29
 	// change, with SINGLE|ANYONECANPAY|FORKID.
 	Unlocker(prefix, suffix string) (transaction.UnlockingScriptTemplate, error)
@@ -76,18 +76,26 @@ var FuelSigHash = sighash.SingleForkID | sighash.AnyOneCanPay // 0xC3
 // originator is the BRC-100 originator the keeper presents to its wallet.
 const originator = "fuelkeeper"
 
-// feePubKeyHash derives the keeper-side fee key for a requester (spec §1.2).
+// feePubKeyHash derives the keeper-side fee key for a requester (spec §1.2,
+// ported to 1Color): the BRC-207 `p color` key of assetID under prefix and
+// suffix, keyID "color", counterparty = the requester, for the keeper's own
+// fuel wallet itself. The requester derives the same key without forSelf,
+// exactly as a sender derives a recipient's `p color` key.
 func feePubKeyHash(ctx context.Context, pw interface {
 	GetPublicKey(context.Context, sdk.GetPublicKeyArgs, string) (*sdk.GetPublicKeyResult, error)
-}, keyID string, requester *ec.PublicKey) ([]byte, error) {
+}, assetID, prefix, suffix string, requester *ec.PublicKey) ([]byte, error) {
 	if requester == nil {
 		return nil, errors.New("fee key: requester public key is required")
+	}
+	protocol, err := token.ColorProtocol(assetID, prefix, suffix)
+	if err != nil {
+		return nil, fmt.Errorf("fee key: %w", err)
 	}
 	forSelf := true
 	res, err := pw.GetPublicKey(ctx, sdk.GetPublicKeyArgs{
 		EncryptionArgs: sdk.EncryptionArgs{
-			ProtocolID:   token.FTProtocol,
-			KeyID:        keyID,
+			ProtocolID:   protocol,
+			KeyID:        token.ColorKeyID,
 			Counterparty: sdk.Counterparty{Type: sdk.CounterpartyTypeOther, Counterparty: requester},
 		},
 		ForSelf: &forSelf,

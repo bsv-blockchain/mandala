@@ -330,9 +330,8 @@ keyed under a foreign `assetId` is a forged prior (spec §12 P5).
 
 ## fuelKeeper local run (P2)
 
-**Parked:** fuelKeeper is not wired into either overlay, still emits the
-pre-1Color fee script, and its image is no longer published. Run it locally
-only; see `fuelkeeper/README.md` before any port.
+**Parked:** fuelKeeper is not wired into either overlay, and its image is no
+longer published. Run it locally only; see `fuelkeeper/README.md`.
 
 New Go module `fuelkeeper/` (spec `docs/design/2026-09-22-mandala-token-fee-design.md`
 §4, P2 done 2026-09-23). One binary: an in-process go-wallet-toolbox storage
@@ -362,7 +361,7 @@ export FK_ISSUER_IDENTITY_KEY=<33-byte compressed hex — the issuer's identity 
 export FK_API_KEY=<random string, at least 32 chars>
 export FK_NETWORK=test
 export FK_STORAGE_CONFIG=./fuelkeeper-infra.yaml   # path to the yaml below
-export FUEL_ASSET_IDS=                             # comma list of "<64 hex>.<vout>" genesis outpoints, or empty = nothing eligible yet
+export FUEL_ASSET_IDS=                             # comma list of 1Color token ids "<64 hex deploy txid>_0", or empty = nothing eligible yet
 ```
 
 A few you would plausibly change for a local run (defaults shown; full surface

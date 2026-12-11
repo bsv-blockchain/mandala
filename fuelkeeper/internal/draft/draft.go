@@ -90,10 +90,17 @@ type Pair struct {
 	Vout         int    `json:"vout"`
 	FuelOutpoint string `json:"fuelOutpoint"`
 	FuelSatoshis uint64 `json:"fuelSatoshis"`
-	KeyID        string `json:"keyID"`
-	Counterparty string `json:"counterparty"`
-	FeeScript    string `json:"feeScript"`
-	FeeAmount    string `json:"feeAmount"`
+	// The fee output locks to the issuer's BRC-207 `p color` key:
+	// protocol [2, "p color <assetTag> <hex(prefix)> <hex(suffix)>"], keyID
+	// "color", counterparty = the issuer (from the payer's side). The payer
+	// reveals its linkage under the same tuple.
+	ProtocolID       [2]any `json:"protocolID"`
+	KeyID            string `json:"keyID"`
+	DerivationPrefix string `json:"derivationPrefix"`
+	DerivationSuffix string `json:"derivationSuffix"`
+	Counterparty     string `json:"counterparty"`
+	FeeScript        string `json:"feeScript"`
+	FeeAmount        string `json:"feeAmount"`
 }
 
 // Response is the §3.1 200 body.
@@ -166,7 +173,7 @@ func (d *Drafter) Draft(ctx context.Context, req Request) (*Response, *Refusal, 
 		return nil, shape(fmt.Sprintf("n must be in [1, %d] and m in [1, %d]", d.cfg.NMax, d.cfg.MMax)), nil
 	}
 	if !token.ValidAssetID(req.AssetID) {
-		return nil, shape("assetId must be <64 lowercase hex txid>.<vout>"), nil
+		return nil, shape("assetId must be <64 lowercase hex txid>_0"), nil
 	}
 	// The signature covers the requester string exactly as sent.
 	msg := auth.DraftMessage(req.AssetID, req.N, req.M, req.Requester, req.Nonce, req.Ts)
@@ -199,7 +206,7 @@ func (d *Drafter) Draft(ctx context.Context, req Request) (*Response, *Refusal, 
 	if !strings.EqualFold(req.IssuerIdentityKey, d.cfg.IssuerIdentityKey) {
 		return nil, ineligible("issuerIdentityKey is not the issuer this keeper serves"), nil
 	}
-	fee, err := econ.FeePerPair(d.params, req.FeeRatePerKb)
+	fee, err := econ.FeePerPair(d.params, uint64(req.FeeRatePerKb))
 	if err != nil {
 		return nil, ineligible(err.Error()), nil
 	}
@@ -314,10 +321,16 @@ func (d *Drafter) Draft(ctx context.Context, req Request) (*Response, *Refusal, 
 	committed = true
 
 	identity := d.src.IdentityKeyHex()
-	feeAmount := strconv.FormatInt(fee, 10)
+	feeAmount := strconv.FormatUint(fee, 10)
 	pairs := make([]Pair, len(survivors))
 	for i, c := range survivors {
-		pairs[i] = Pair{Vin: i, Vout: i, FuelOutpoint: c.Outpoint, FuelSatoshis: c.Satoshis, KeyID: commit[i].KeyID,
+		protocol, err := token.ColorProtocol(req.AssetID, commit[i].FeePrefix, commit[i].FeeSuffix)
+		if err != nil { // unreachable: sign derived the fee key under the same tuple
+			return nil, nil, fmt.Errorf("draft: fee protocol %s: %w", c.Outpoint, err)
+		}
+		pairs[i] = Pair{Vin: i, Vout: i, FuelOutpoint: c.Outpoint, FuelSatoshis: c.Satoshis,
+			ProtocolID: [2]any{int(protocol.SecurityLevel), protocol.Protocol}, KeyID: token.ColorKeyID,
+			DerivationPrefix: commit[i].FeePrefix, DerivationSuffix: commit[i].FeeSuffix,
 			Counterparty: identity, FeeScript: commit[i].FeeScript, FeeAmount: feeAmount}
 	}
 	return &Response{
@@ -471,11 +484,11 @@ func (d *Drafter) checkCandidate(c store.Candidate) error {
 
 // sign builds the §1.1 skeleton and signs every fuel input. It returns the
 // signed tx, each input's previous output, and the commit rows in pair order.
-func (d *Drafter) sign(ctx context.Context, assetID string, requester *ec.PublicKey, fee int64, survivors []store.Candidate) (*transaction.Transaction, []*transaction.TransactionOutput, []store.CommitPair, error) {
+func (d *Drafter) sign(ctx context.Context, assetID string, requester *ec.PublicKey, fee uint64, survivors []store.Candidate) (*transaction.Transaction, []*transaction.TransactionOutput, []store.CommitPair, error) {
 	tx := transaction.NewTransaction() // version 1, lockTime 0
 	prevs := make([]*transaction.TransactionOutput, len(survivors))
 	commit := make([]store.CommitPair, len(survivors))
-	feeAmount := strconv.FormatInt(fee, 10)
+	feeAmount := strconv.FormatUint(fee, 10)
 	for i, c := range survivors {
 		op, err := transaction.OutpointFromString(c.Outpoint)
 		if err != nil {
@@ -490,17 +503,27 @@ func (d *Drafter) sign(ctx context.Context, assetID string, requester *ec.Public
 		in.SetSourceTxOutput(prevs[i])
 		tx.AddInput(in)
 
-		keyID := "fee-" + c.Outpoint
-		pkh, err := d.src.FeePubKeyHash(ctx, keyID, requester)
+		// Fresh BRC-207 remittance strings per pair: the keeper picks them,
+		// so the payer cannot influence the fee key, and each fee output gets
+		// its own key (the keyID is the constant "color").
+		prefix, err := token.NewRemittance()
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("draft: fee prefix %s: %w", c.Outpoint, err)
+		}
+		suffix, err := token.NewRemittance()
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("draft: fee suffix %s: %w", c.Outpoint, err)
+		}
+		pkh, err := d.src.FeePubKeyHash(ctx, assetID, prefix, suffix, requester)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("draft: fee key %s: %w", c.Outpoint, err)
 		}
-		feeScript, err := token.LockToken(assetID, fee, pkh)
+		feeScript, err := token.LockValue(assetID, fee, pkh)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("draft: fee script %s: %w", c.Outpoint, err)
 		}
 		tx.AddOutput(&transaction.TransactionOutput{Satoshis: 1, LockingScript: feeScript})
-		commit[i] = store.CommitPair{Outpoint: c.Outpoint, FeeScript: hex.EncodeToString(*feeScript), KeyID: keyID, FeeAmount: feeAmount}
+		commit[i] = store.CommitPair{Outpoint: c.Outpoint, FeeScript: hex.EncodeToString(*feeScript), FeePrefix: prefix, FeeSuffix: suffix, FeeAmount: feeAmount}
 	}
 	// Sign once every input and output exists.
 	for i, c := range survivors {

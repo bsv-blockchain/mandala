@@ -254,8 +254,8 @@ func (s *WalletSource) StillSpendable(ctx context.Context, outpoint string) (boo
 }
 
 // FeePubKeyHash derives the keeper-side fee key via the wallet (spec §1.2).
-func (s *WalletSource) FeePubKeyHash(ctx context.Context, keyID string, requester *ec.PublicKey) ([]byte, error) {
-	return feePubKeyHash(ctx, s.w, keyID, requester)
+func (s *WalletSource) FeePubKeyHash(ctx context.Context, assetID, prefix, suffix string, requester *ec.PublicKey) ([]byte, error) {
+	return feePubKeyHash(ctx, s.w, assetID, prefix, suffix, requester)
 }
 
 // Unlocker signs a toolbox change output (self→self BRC-29) with FuelSigHash.
