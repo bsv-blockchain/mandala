@@ -30,17 +30,17 @@ describe('D3a — the library reads no environment', () => {
   })
 
   it('configureMandala fills the live bindings', () => {
-    configureMandala({ overlayUrl: 'http://o', overlayIdentityKey: '02aa', messageBoxUrl: 'http://m' })
+    configureMandala({ overlayUrl: 'https://o', overlayIdentityKey: '02aa', messageBoxUrl: 'https://m' })
     expect([OVERLAY_URL, OVERLAY_IDENTITY_KEY, MESSAGEBOX_URL])
-      .toEqual(['http://o', '02aa', 'http://m'])
+      .toEqual(['https://o', '02aa', 'https://m'])
   })
 
   it('leaves omitted fields untouched', () => {
-    configureMandala({ overlayUrl: 'http://o', overlayIdentityKey: '02aa' })
-    configureMandala({ messageBoxUrl: 'http://m' })
-    expect(OVERLAY_URL).toBe('http://o')
+    configureMandala({ overlayUrl: 'https://o', overlayIdentityKey: '02aa' })
+    configureMandala({ messageBoxUrl: 'https://m' })
+    expect(OVERLAY_URL).toBe('https://o')
     expect(OVERLAY_IDENTITY_KEY).toBe('02aa')
-    expect(MESSAGEBOX_URL).toBe('http://m')
+    expect(MESSAGEBOX_URL).toBe('https://m')
   })
 })
 

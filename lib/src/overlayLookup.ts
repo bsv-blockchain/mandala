@@ -4,9 +4,11 @@
  *
  * Errors are `LookupError`s classified exactly as the Mandala provider
  * classifies submits (C§6, D22). No verdict ⇒ `ERR_UNAVAILABLE` (retryable,
- * `transport: true`): a fetch failure, a timeout, a 5xx, a 408/429, a
- * non-OK status below 400, a non-OK answer whose body is empty or not JSON,
+ * `transport: true`): a fetch failure, a timeout, an untyped 5xx, a 408/429,
+ * a non-OK status below 400, a non-OK answer whose body is empty or not JSON,
  * or an untyped JSON 4xx other than 400 (an intermediary, never overlay-go).
+ * A typed body at 5xx, or a typed `ERR_UNAVAILABLE` at any status, is
+ * `ERR_UNAVAILABLE` with `transport: false`: the overlay answered.
  * A verdict ⇒ `transport: false`: a typed JSON 4xx keeps its code and
  * `retryable`; overlay-go's untyped JSON 400 (`{status, message}`) is a
  * final `ERR_LOOKUP`. Only `transport` may ever be
@@ -17,6 +19,7 @@
  *
  * Uses `fetch` only (RN-safe).
  */
+import { assertSecureEndpoint } from './endpointUrl.js'
 import { Transaction } from '@bsv/sdk'
 import { OVERLAY_URL, OVERLAY_URL_UNSET } from './constants.js'
 import { decodeToken } from './brc162.js'
@@ -96,11 +99,12 @@ function readOutputList (v: unknown): LookupOutputList {
 /**
  * POST `{service, query}` to `<url>/lookup` and return the output-list.
  * Throws `Error(OVERLAY_URL_UNSET)` before any request when no URL is
- * configured, else only `LookupError`.
+ * configured, `TypeError` when it is not https (S12), else only `LookupError`.
  */
 export async function postLookup (service: string, query: unknown, o: LookupOptions = {}): Promise<LookupOutputList> {
   const base = o.url ?? OVERLAY_URL
   if (base === '') throw new Error(OVERLAY_URL_UNSET)
+  assertSecureEndpoint('the lookup url', base)
   const doFetch = o.fetch ?? ((url: string, init: any) => (globalThis as any).fetch(url, init))
   const timeoutMs = o.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const controller = typeof AbortController === 'function' ? new AbortController() : undefined
@@ -152,11 +156,18 @@ export async function postLookup (service: string, query: unknown, o: LookupOpti
     const description = typeof body?.description === 'string'
       ? body.description
       : typeof body?.message === 'string' ? body.message : `overlay returned ${status}`
+    const typed = body?.status === 'error' && typeof body.code === 'string' && /^ERR_[A-Z0-9_]+$/.test(body.code)
+    // A typed body proves the overlay answered, so it is never transport (the
+    // receive rule, isTransportFailure). At 5xx, or as ERR_UNAVAILABLE, it is
+    // still no verdict: retryable ERR_UNAVAILABLE.
+    if (typed && (status >= 500 || body.code === 'ERR_UNAVAILABLE')) {
+      throw new LookupError({ code: 'ERR_UNAVAILABLE', retryable: true, transport: false, description })
+    }
     // No verdict: the same rule as the provider's submit (C§6).
     if (body === undefined || status >= 500 || status === 408 || status === 429 || status < 400) {
       throw unavailable(description)
     }
-    if (body?.status === 'error' && typeof body.code === 'string' && /^ERR_[A-Z0-9_]+$/.test(body.code)) {
+    if (typed) {
       throw new LookupError({ code: body.code, retryable: body.retryable === true, transport: false, description })
     }
     // overlay-go's untyped lookup error is a 400 ({status, message}): a final

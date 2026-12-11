@@ -12,7 +12,7 @@ const pkg = JSON.parse(pkgRaw) as {
   overrides?: Deps
 }
 
-/** 0.5.0 manifest invariants (C§8, C§9, D9, D10). */
+/** Manifest invariants (C§8, C§9, D9, D10). */
 describe('package manifest', () => {
   it('is version 0.6.0', () => {
     expect(pkg.version).toBe('0.6.0')

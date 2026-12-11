@@ -28,19 +28,19 @@ const emptyPage = () => ({ ok: true, json: async () => ({ entries: [], nextCurso
 describe('fetchOverlayActivity', () => {
   beforeEach(() => {
     mockFetch.mockReset()
-    configureMandala({ overlayUrl: 'http://test-overlay', overlayIdentityKey: OVERLAY_KEY })
+    configureMandala({ overlayUrl: 'https://test-overlay', overlayIdentityKey: OVERLAY_KEY })
   })
 
   it('requests a bounded page and no assetId filter when none given', async () => {
     mockFetch.mockResolvedValueOnce(emptyPage())
     await fetchOverlayActivity(wallet)
-    expect(calledUrl()).toBe('http://test-overlay/admin/activity?limit=100')
+    expect(calledUrl()).toBe('https://test-overlay/admin/activity?limit=100')
   })
 
   it('encodes the asset id as the overlay tokenId filter, the limit and the cursor into the query string', async () => {
     mockFetch.mockResolvedValueOnce(emptyPage())
     await fetchOverlayActivity(wallet, 'tx id.0', { limit: 50, before: '2026-07-07T00:00:00.000Z' })
-    expect(calledUrl()).toBe('http://test-overlay/admin/activity?tokenId=tx+id.0&limit=50&before=2026-07-07T00%3A00%3A00.000Z')
+    expect(calledUrl()).toBe('https://test-overlay/admin/activity?tokenId=tx+id.0&limit=50&before=2026-07-07T00%3A00%3A00.000Z')
   })
 
   it('signs the request with the wallet, never a bearer token (identity-bearing route)', async () => {

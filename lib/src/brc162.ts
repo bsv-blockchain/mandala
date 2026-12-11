@@ -102,7 +102,7 @@ export type MandalaActionKind =
  */
 export interface MandalaActionDetails {
   kind: MandalaActionKind
-  /** 64 hex (32 bytes): sha256 of the off-chain deposit record. */
+  /** 64 hex (32 bytes): bankRefDigest of the off-chain deposit record (issuer-keyed HMAC). */
   bankRef?: string
   /** `<txid>.<vout>` */
   outpoint?: string

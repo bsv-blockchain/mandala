@@ -1,5 +1,5 @@
 /**
- * Pins the @bsv/mandala 0.5.0 surface the console consumes (contract §8.1, §9).
+ * Pins the @bsv/mandala 0.6.0 surface the console consumes (contract §8.1, §9).
  * This file is the arbiter under the plan's lib-mismatch policy: a missing
  * §8.1 name means lib/dist is stale or P-LIB has not landed.
  */

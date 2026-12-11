@@ -37,7 +37,7 @@ async function overlayAccepts (origin: string, method: string, target: string, h
 describe('signAdminRequest', () => {
   beforeEach(() => {
     mockFetch.mockReset()
-    configureMandala({ overlayUrl: 'http://test-overlay', overlayIdentityKey: OVERLAY_KEY })
+    configureMandala({ overlayUrl: 'https://test-overlay', overlayIdentityKey: OVERLAY_KEY })
   })
   afterEach(() => { vi.unstubAllGlobals(); vi.stubGlobal('fetch', mockFetch) })
 
@@ -53,34 +53,34 @@ describe('signAdminRequest', () => {
 
   it('signs the origin, path and query as sent, with a fresh nonce and the current time', async () => {
     const before = Date.now()
-    const a = await signAdminRequest(new ProtoWallet(issuer), 'GET', 'http://test-overlay/admin/registry')
-    const b = await signAdminRequest(new ProtoWallet(issuer), 'GET', 'http://test-overlay/admin/registry')
+    const a = await signAdminRequest(new ProtoWallet(issuer), 'GET', 'https://test-overlay/admin/registry')
+    const b = await signAdminRequest(new ProtoWallet(issuer), 'GET', 'https://test-overlay/admin/registry')
     expect(a['X-Mandala-Nonce']).toMatch(/^[0-9a-f]{32}$/)
     expect(a['X-Mandala-Nonce']).not.toBe(b['X-Mandala-Nonce'])
     const ts = Number(a['X-Mandala-Timestamp'])
     expect(ts).toBeGreaterThanOrEqual(before)
     expect(ts).toBeLessThanOrEqual(Date.now())
-    expect(await overlayAccepts('http://test-overlay', 'GET', '/admin/registry', a)).toBe(true)
-    expect(await overlayAccepts('http://test-overlay', 'GET', '/admin/registry?x=1', a)).toBe(false)
+    expect(await overlayAccepts('https://test-overlay', 'GET', '/admin/registry', a)).toBe(true)
+    expect(await overlayAccepts('https://test-overlay', 'GET', '/admin/registry?x=1', a)).toBe(false)
     // Another overlay sharing the key refuses it: the origin is signed.
     expect(await overlayAccepts('https://other.example', 'GET', '/admin/registry', a)).toBe(false)
   })
 
   it('keeps a bare trailing "?" in the signed target, as fetch sends it', async () => {
-    const h = await signAdminRequest(new ProtoWallet(issuer), 'GET', 'http://test-overlay/admin/registry?')
-    expect(await overlayAccepts('http://test-overlay', 'GET', '/admin/registry?', h)).toBe(true)
+    const h = await signAdminRequest(new ProtoWallet(issuer), 'GET', 'https://test-overlay/admin/registry?')
+    expect(await overlayAccepts('https://test-overlay', 'GET', '/admin/registry?', h)).toBe(true)
   })
 
   it('drops the fragment and signs "/" for an empty path', async () => {
-    const h = await signAdminRequest(new ProtoWallet(issuer), 'GET', 'http://test-overlay?x=1#frag')
-    expect(await overlayAccepts('http://test-overlay', 'GET', '/?x=1', h)).toBe(true)
+    const h = await signAdminRequest(new ProtoWallet(issuer), 'GET', 'https://test-overlay?x=1#frag')
+    expect(await overlayAccepts('https://test-overlay', 'GET', '/?x=1', h)).toBe(true)
   })
 
   it('needs no URL global (React Native safe)', async () => {
     vi.stubGlobal('URL', undefined)
-    const h = await signAdminRequest(new ProtoWallet(issuer), 'GET', 'http://test-overlay/admin/registry')
+    const h = await signAdminRequest(new ProtoWallet(issuer), 'GET', 'https://test-overlay/admin/registry')
     vi.unstubAllGlobals()
-    expect(await overlayAccepts('http://test-overlay', 'GET', '/admin/registry', h)).toBe(true)
+    expect(await overlayAccepts('https://test-overlay', 'GET', '/admin/registry', h)).toBe(true)
   })
 
   it('refuses a URL that is not absolute http(s)', async () => {
@@ -92,7 +92,7 @@ describe('signAdminRequest', () => {
     configureMandala({ overlayIdentityKey: '' })
     const wallet = new ProtoWallet(issuer)
     const spy = vi.spyOn(wallet, 'createSignature')
-    await expect(signAdminRequest(wallet, 'GET', 'http://test-overlay/admin/registry')).rejects.toThrow(OVERLAY_IDENTITY_KEY_UNSET)
+    await expect(signAdminRequest(wallet, 'GET', 'https://test-overlay/admin/registry')).rejects.toThrow(OVERLAY_IDENTITY_KEY_UNSET)
     expect(spy).not.toHaveBeenCalled()
   })
 })
@@ -113,24 +113,24 @@ describe('canonicalOrigin (same table as overlay-go TestCanonicalOrigin)', () =>
 describe('adminFetch', () => {
   beforeEach(() => {
     mockFetch.mockReset()
-    configureMandala({ overlayUrl: 'http://test-overlay', overlayIdentityKey: OVERLAY_KEY })
+    configureMandala({ overlayUrl: 'https://test-overlay', overlayIdentityKey: OVERLAY_KEY })
   })
 
   it('GETs the URL exactly as given, with signed headers the overlay accepts', async () => {
     mockFetch.mockResolvedValueOnce({ ok: true })
-    await adminFetch(new ProtoWallet(issuer), 'http://test-overlay/admin/activity?tokenId=tx+id_0&limit=5')
+    await adminFetch(new ProtoWallet(issuer), 'https://test-overlay/admin/activity?tokenId=tx+id_0&limit=5')
     expect(mockFetch).toHaveBeenCalledTimes(1)
     const [url, init] = mockFetch.mock.calls[0]
-    expect(url).toBe('http://test-overlay/admin/activity?tokenId=tx+id_0&limit=5')
+    expect(url).toBe('https://test-overlay/admin/activity?tokenId=tx+id_0&limit=5')
     expect(init.headers.Authorization).toBeUndefined()
-    expect(await overlayAccepts('http://test-overlay', 'GET', '/admin/activity?tokenId=tx+id_0&limit=5', init.headers)).toBe(true)
+    expect(await overlayAccepts('https://test-overlay', 'GET', '/admin/activity?tokenId=tx+id_0&limit=5', init.headers)).toBe(true)
   })
 
   it('reports a transport failure as OverlayUnreachableError, and a signing failure as itself', async () => {
     mockFetch.mockRejectedValueOnce(new TypeError('Failed to fetch'))
-    await expect(adminFetch(new ProtoWallet(issuer), 'http://test-overlay/admin/registry')).rejects.toBeInstanceOf(OverlayUnreachableError)
+    await expect(adminFetch(new ProtoWallet(issuer), 'https://test-overlay/admin/registry')).rejects.toBeInstanceOf(OverlayUnreachableError)
     const locked = { getPublicKey: vi.fn().mockRejectedValue(new Error('user dismissed')), createSignature: vi.fn() }
-    const err = await adminFetch(locked as any, 'http://test-overlay/admin/registry').catch(e => e)
+    const err = await adminFetch(locked as any, 'https://test-overlay/admin/registry').catch(e => e)
     expect(err).not.toBeInstanceOf(OverlayUnreachableError)
     expect(String(err)).toMatch(/dismissed/)
   })
