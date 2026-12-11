@@ -218,15 +218,11 @@ type AdmittanceInstructions struct {
 func NewProtoWallet(rootKeyOrKeyDeriver ProtoWalletArgs) (*ProtoWallet, error)
 ```
 
-### `wallet.ProtoWallet.Decrypt` (go-sdk)
+### BRC-2 linkage decryption (go-sdk `ProtoWallet.Decrypt`, reimplemented)
 
-```
-func (p *ProtoWallet) Decrypt(
-	ctx context.Context,
-	args DecryptArgs,
-	originator string,
-) (*DecryptResult, error)
-```
+`internal/mandala` decrypts a revealed linkage itself (`decryptLinkage`), with the shared secret cached per
+prover, and copies go-sdk's unexported `KeyDeriver.computeInvoiceNumber` rules (v1.7.1). On a go-sdk bump,
+re-check those rules: `TestDecryptLinkageMatchesProtoWallet` compares the result with `ProtoWallet.Decrypt`.
 
 ### `engine.Storage` (go-overlay-services v1.3.7) — the interface a Mongo/BEEF store must satisfy
 
