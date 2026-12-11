@@ -184,7 +184,8 @@ func TestSameNameReclaimsAStaleLease(t *testing.T) {
 		t.Fatalf("reclaim of a fresh renewal = %v, %v; want refused", ok, err)
 	}
 	time.Sleep(350 * time.Millisecond)
-	g, ok, err := s.Acquire(ctx, restarted, 0, nil)
+	// Naming the holder's epoch does not make it a renewal: the nonce differs, so the epoch moves on.
+	g, ok, err := s.Acquire(ctx, restarted, 1, nil)
 	if err != nil || !ok || g != (Grant{Epoch: 2, PrevHolder: "a", PrevNonce: "a#1"}) {
 		t.Fatalf("reclaim after the span = %+v, %v, %v; want epoch 2 from a#1", g, ok, err)
 	}

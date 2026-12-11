@@ -420,3 +420,46 @@ func TestRestartWithTheSameIDReclaimsEarly(t *testing.T) {
 		t.Fatal("the old process's tenure was still valid when the restart started writing")
 	}
 }
+
+// F9: while endTenure waits for transMu (a hook in flight), the tenure is already cancelled (no admission), but the
+// replica does not yet read as needing a new acquired run: no step can mark the pending set before the halt.
+func TestEndTenureChangesStateOnlyUnderTransMu(t *testing.T) {
+	r, _, _ := newTestReplica(t, leaseDB(t, "mandala3_test_replica_end_order"), "a", testReplicaOpts{})
+	mustStart(t, r)
+	ten := r.Tenure()
+	r.transMu.Lock()
+	ended := make(chan struct{})
+	go func() {
+		r.endTenure(ten)
+		close(ended)
+	}()
+	select {
+	case <-ten.Done():
+	case <-time.After(time.Second):
+		r.transMu.Unlock()
+		t.Fatal("the tenure was not cancelled before endTenure waited for transMu")
+	}
+	time.Sleep(50 * time.Millisecond)
+	r.mu.Lock()
+	unprepared, cur := r.unprepared, r.tenure
+	r.mu.Unlock()
+	r.transMu.Unlock()
+	<-ended
+	if unprepared || cur != ten {
+		t.Fatalf("before the halt: unprepared %v, tenure cleared %v; want neither", unprepared, cur != ten)
+	}
+}
+
+// W23: a grant answered after its own tenure deadline (sent + TTL - renew) installs no tenure: begin never runs.
+func TestGrantAnsweredPastItsDeadlineStartsNoTenure(t *testing.T) {
+	r, spy, hl := newTestReplica(t, leaseDB(t, "mandala3_test_replica_late_grant"), "a", testReplicaOpts{})
+	spy.slowAnswer = testLeaseTTL - testLeaseRenew + 50*time.Millisecond
+	mustStart(t, r)
+	time.Sleep(50 * time.Millisecond)
+	hl.mu.Lock()
+	begins := hl.begins
+	hl.mu.Unlock()
+	if begins != 0 || r.Role() == RoleWriter {
+		t.Fatalf("begin ran %d times, role %q; want no tenure from a late grant", begins, r.Role())
+	}
+}

@@ -356,10 +356,11 @@ func TestReplicaEvictionWorkerFollowsTheTenure(t *testing.T) {
 	if a.Evictions == nil || !a.Evictions.armed() || b.Evictions.armed() {
 		t.Fatalf("eviction worker armed: writer %v, reader %v; want only the writer's", a.Evictions != nil && a.Evictions.armed(), b.Evictions.armed())
 	}
-	a.Close()
+	a.Replica.endTenure(a.Replica.Tenure()) // what a lost lease does, without Close's own halt
 	if a.Evictions.armed() {
-		t.Fatal("the old writer's eviction worker is still armed")
+		t.Fatal("the eviction worker is still armed after the tenure ended")
 	}
+	a.Close()
 	eventually(t, 3*testLeaseTTL, "b becomes the writer", func() bool { return b.Replica.Role() == RoleWriter })
 	if !b.Evictions.armed() {
 		t.Fatal("the new writer's eviction worker is not armed")
