@@ -1,10 +1,12 @@
 package store
 
-// Spec §4.4 plus three columns this implementation needs: fuel_beef (the
+// Spec §4.4 plus the columns this implementation needs: fuel_beef (the
 // proven source BEEF captured at claim, which the relink follow-up needs once
-// the row has left the toolbox basket), derivation_prefix/suffix (to sign
-// it), and pair_index (the fee output's vout inside its draft, needed by
-// /settle).
+// the row has left the toolbox basket), derivation_prefix/suffix (the fuel
+// output's own BRC-29 derivation, to sign it), pair_index (the fee output's
+// vout inside its draft, needed by /settle) and fee_prefix/fee_suffix (the
+// BRC-207 remittance strings the fee output's `p color` key derives under;
+// they replace the pre-1Color key_id).
 const schemaSQLite = `
 CREATE TABLE IF NOT EXISTS fuel_requests (
   nonce TEXT PRIMARY KEY, requester TEXT NOT NULL, ts INTEGER NOT NULL, created_at INTEGER NOT NULL);
@@ -15,7 +17,7 @@ CREATE TABLE IF NOT EXISTS fuel_reservations (
   outpoint TEXT PRIMARY KEY, satoshis INTEGER NOT NULL, fuel_script TEXT NOT NULL, fuel_beef TEXT NOT NULL DEFAULT '',
   derivation_prefix TEXT NOT NULL DEFAULT '', derivation_suffix TEXT NOT NULL DEFAULT '',
   request_id TEXT, requester TEXT, asset_id TEXT, pair_index INTEGER NOT NULL DEFAULT 0,
-  fee_script TEXT, key_id TEXT, fee_amount TEXT,
+  fee_script TEXT, fee_prefix TEXT, fee_suffix TEXT, fee_amount TEXT,
   status TEXT NOT NULL, needs_recheck INTEGER NOT NULL DEFAULT 0, txid TEXT,
   expires_at INTEGER NOT NULL, settled_at INTEGER,
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
@@ -37,7 +39,7 @@ CREATE TABLE IF NOT EXISTS fuel_reservations (
   outpoint TEXT PRIMARY KEY, satoshis BIGINT NOT NULL, fuel_script TEXT NOT NULL, fuel_beef TEXT NOT NULL DEFAULT '',
   derivation_prefix TEXT NOT NULL DEFAULT '', derivation_suffix TEXT NOT NULL DEFAULT '',
   request_id TEXT, requester TEXT, asset_id TEXT, pair_index INTEGER NOT NULL DEFAULT 0,
-  fee_script TEXT, key_id TEXT, fee_amount TEXT,
+  fee_script TEXT, fee_prefix TEXT, fee_suffix TEXT, fee_amount TEXT,
   status TEXT NOT NULL, needs_recheck INTEGER NOT NULL DEFAULT 0, txid TEXT,
   expires_at BIGINT NOT NULL, settled_at BIGINT,
   created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL);

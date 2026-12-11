@@ -353,7 +353,7 @@ func TestEvictBusyGateStampsNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
-	evict := evictTx(evictDeps{es: app.EngineStore, store: app.Store, quiesce: maintenance.ReconcileThenSubmit(lock, gate)})
+	evict := directEvict(evictTx(evictDeps{es: app.EngineStore, store: app.Store, quiesce: maintenance.ReconcileThenSubmit(lock, gate)}))
 
 	_, err = evict(ctx, t1.Txid)
 	want := fmt.Sprintf("the overlay is busy with maintenance, so %s could not be evicted; retry", t1.Txid)
@@ -449,5 +449,121 @@ func TestEvictWithoutARecordStillUnmarksAndStamps(t *testing.T) {
 	}
 	if evictedAt(t, app, t1.Txid) == "" {
 		t.Fatal("MarkEvicted must create the record and stamp it")
+	}
+}
+
+// The double count (S2): A spends X, B spends A's output, A is evicted, A′ spends X again. Evicting A must take B with
+// it — B's parent can never be on chain, so B cannot be either — or X's value is live twice: once in B's outputs and
+// once in whatever A′ pays.
+func TestEvictTakesAdmittedDescendantsWithIt(t *testing.T) {
+	app := evictionApp(t, "mandala3_test_eviction_descendants")
+	ctx := context.Background()
+	dep, topic := hostDeploy(t, app, "USD")
+	iss := mandalatest.Issue(t, dep, 0, mandalatest.Issuer, mandalatest.Holder, 100)
+	admitAsHost(t, app, iss, topic)
+	a := mandalatest.Transfer(t, iss, 1, mandalatest.Receiver, 100)
+	admitAsHost(t, app, a, topic)
+	b := mandalatest.Transfer(t, a, 0, mandalatest.Holder, 60) // b.0 holder 60, b.1 receiver 40
+	admitAsHost(t, app, b, topic)
+	c := mandalatest.Transfer(t, b, 1, mandalatest.Holder, 40) // grandchild: c.0 holder 40
+	admitAsHost(t, app, c, topic)
+	if h, r := balanceOf(t, app, mandalatest.Holder), balanceOf(t, app, mandalatest.Receiver); h != 100 || r != 0 {
+		t.Fatalf("precondition balances holder %d receiver %d, want 100 / 0", h, r)
+	}
+
+	out, err := app.EvictTx(ctx, a.Txid)
+	if err != nil {
+		t.Fatalf("EvictTx: %v", err)
+	}
+	if out != (mandala.EvictionOutcome{RestoredOutpoints: 1, RestoredTokenRows: 1}) {
+		t.Fatalf("outcome = %+v, want A's own input unmarked and restored", out)
+	}
+	if h, r := balanceOf(t, app, mandalatest.Holder), balanceOf(t, app, mandalatest.Receiver); h != 100 || r != 0 {
+		t.Fatalf("balances after eviction holder %d receiver %d, want 100 / 0 (X back with the holder, nothing else live)", h, r)
+	}
+	for _, d := range []*mandalatest.Built{c, b, a} {
+		if evictedAt(t, app, d.Txid) == "" {
+			t.Fatalf("%s was not evicted", d.Txid)
+		}
+		if ops, err := app.EngineStore.FindOutputsByTxid(ctx, d.Txid); err != nil || len(ops) != 0 {
+			t.Fatalf("engine still holds the outputs of %s: %v (%v)", d.Txid, ops, err)
+		}
+		if topics, err := app.EngineStore.AppliedTopics(ctx, d.Txid); err != nil || len(topics) != 0 {
+			t.Fatalf("engine still holds applied records of %s: %v (%v)", d.Txid, topics, err)
+		}
+		for vout := range d.Outs {
+			if tokenRowOf(t, app, d.Txid, uint32(vout)) != nil {
+				t.Fatalf("%s.%d still has an owner row", d.Txid, vout)
+			}
+		}
+	}
+	if live, err := app.EngineStore.IsUnspent(ctx, topic, iss.Txid, 1); err != nil || !live {
+		t.Fatalf("X is not live again (%v)", err)
+	}
+
+	aPrime := mandalatest.Transfer(t, iss, 1, mandalatest.Receiver, 100)
+	admitAsHost(t, app, aPrime, topic)
+	if h, r := balanceOf(t, app, mandalatest.Holder), balanceOf(t, app, mandalatest.Receiver); h != 0 || r != 100 {
+		t.Fatalf("balances after A′ holder %d receiver %d, want 0 / 100 (the 100 issued, counted once)", h, r)
+	}
+
+	// The descendants' own callbacks arrive later and find them evicted.
+	again, err := app.EvictTx(ctx, b.Txid)
+	if err != nil || again != (mandala.EvictionOutcome{AlreadyEvicted: true}) {
+		t.Fatalf("B's own callback: %+v (%v), want alreadyEvicted", again, err)
+	}
+	if h, r := balanceOf(t, app, mandalatest.Holder), balanceOf(t, app, mandalatest.Receiver); h != 0 || r != 100 {
+		t.Fatalf("a late descendant callback moved balances: holder %d receiver %d", h, r)
+	}
+}
+
+// A descendant whose eviction fails part-way (its spend marks already released, nothing stamped) stops the cascade
+// before the parent is touched, and the retry still finds it: the parent keeps its outputs, and their consumedBy names
+// the descendant, until every descendant is gone.
+func TestEvictCascadeConvergesAfterADescendantFailsPartWay(t *testing.T) {
+	app := evictionApp(t, "mandala3_test_eviction_descendant_fault")
+	ctx := context.Background()
+	dep, topic := hostDeploy(t, app, "USD")
+	iss := mandalatest.Issue(t, dep, 0, mandalatest.Issuer, mandalatest.Holder, 100)
+	admitAsHost(t, app, iss, topic)
+	a := mandalatest.Transfer(t, iss, 1, mandalatest.Receiver, 100)
+	admitAsHost(t, app, a, topic)
+	b := mandalatest.Transfer(t, a, 0, mandalatest.Holder, 100)
+	admitAsHost(t, app, b, topic)
+
+	// An undecodable journal row under B's input breaks B's restore after its spend marks are released.
+	junkTopic := mandala.TokenTopicOfTxid(strings.Repeat("e", 64))
+	owners := app.Mongo.Collection(mandala.OwnersCollection)
+	if _, err := owners.InsertOne(ctx, bson.D{
+		{Key: "txid", Value: a.Txid}, {Key: "outputIndex", Value: int64(0)}, {Key: "topic", Value: junkTopic},
+		{Key: "tokenId", Value: strings.Repeat("e", 64) + "_0"}, {Key: "role", Value: "value"}, {Key: "amount", Value: 1.5},
+		{Key: "identityKey", Value: mandalatest.Holder.Identity}, {Key: "createdAt", Value: time.Now()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.EvictTx(ctx, a.Txid); err == nil {
+		t.Fatal("the cascade must fail while a descendant cannot be evicted")
+	}
+	if evictedAt(t, app, a.Txid) != "" || evictedAt(t, app, b.Txid) != "" {
+		t.Fatal("something was stamped over a failed descendant eviction")
+	}
+	if ops, _ := app.EngineStore.FindOutputsByTxid(ctx, a.Txid); len(ops) == 0 {
+		t.Fatal("the parent's outputs were deleted before its descendant was gone")
+	}
+
+	if _, err := owners.DeleteOne(ctx, bson.D{{Key: "topic", Value: junkTopic}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.EvictTx(ctx, a.Txid); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if evictedAt(t, app, b.Txid) == "" || tokenRowOf(t, app, b.Txid, 0) != nil {
+		t.Fatal("the retry left the descendant live")
+	}
+	if ops, _ := app.EngineStore.FindOutputsByTxid(ctx, b.Txid); len(ops) != 0 {
+		t.Fatalf("engine still holds the descendant's outputs: %v", ops)
+	}
+	if h, r := balanceOf(t, app, mandalatest.Holder), balanceOf(t, app, mandalatest.Receiver); h != 100 || r != 0 {
+		t.Fatalf("balances holder %d receiver %d, want 100 / 0", h, r)
 	}
 }

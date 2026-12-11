@@ -37,7 +37,7 @@ function admitAll (outs: number[] = [0, 1]): void {
 
 beforeEach(async () => {
   vi.mocked(submitToOverlay).mockReset()
-  configureMandala({ overlayUrl: 'http://o', overlayIdentityKey: OVERLAY_KEY })
+  configureMandala({ overlayUrl: 'https://o', overlayIdentityKey: OVERLAY_KEY })
   ledger = createHostLedger(memoryStorage())
   C = await chain()
   pending = {

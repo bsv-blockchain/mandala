@@ -86,12 +86,14 @@ describe('guardIssueSubmit / guardRedeemSubmit', () => {
     // Optional: absent / empty / whitespace is fine when not mandatory.
     expect(guardIssueSubmit({ ...base, bankRef: '' }).ok).toBe(true)
     expect(guardIssueSubmit({ ...base, bankRef: '   ' }).ok).toBe(true)
-    // Provided but not a sha256 digest — the raw bank reference must never go on-chain.
+    // Provided but not a 32-byte hex digest — the raw bank reference must never go on-chain.
     expect(guardIssueSubmit({ ...base, bankRef: 'BR-2024-0001' }).ok).toBe(false)
     expect(guardIssueSubmit({ ...base, bankRef: 'ab'.repeat(31) }).ok).toBe(false)
     expect(guardIssueSubmit({ ...base, bankRef: 'zz'.repeat(32) }).ok).toBe(false)
     const r = guardIssueSubmit({ ...base, bankRef: 'BR-1' })
-    expect(r.ok === false && r.reason).toMatch(/64|hex|sha256/i)
+    // The digest is bankRefDigest's issuer-keyed HMAC, not a bare sha256 (review nit).
+    expect(r.ok === false && r.reason).toMatch(/bankRefDigest/)
+    expect(r.ok === false && r.reason).not.toMatch(/sha256/i)
   })
 
   it('issue requires a bankRef when the deposit reference is configured as mandatory (A14)', () => {

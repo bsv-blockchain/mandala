@@ -45,6 +45,13 @@ refusal, persisted and replayed by payload hash. A non-deploy output carrying `r
 or `ext` is refused. A deploy payload is at most 65536 bytes and an admin details or authority payload at most 4096
 bytes, each nested at most 64 deep (the codec itself is strict DAG-CBOR with templates-parity depth 1024).
 
+Declared counterparties. An output's owner is the counterparty C its key linkage names; the overlay checks only that
+the submitter knows L with C + L·G = the output key (the SDK reveals specific linkage with ProofType 0, so nothing
+proves C). C is declared by the sender: one can declare C′ = K − L·G for a key K someone else controls. Sanctions,
+access mode, membership and `/admin/activity` all see the declared C. A denylist (blocked identities or
+`SANCTIONS_LIST_FILE`) is therefore advisory unless KYC membership is active or the token runs in allowlist mode;
+both require every declared identity to be admitted, which is what an operator needs for enforceable controls.
+
 Amounts. A token amount is `uint64` per output (`0..2^64-1`, 0 = authority). Sums, supply, deltas and balances are
 exact (`math/big`) with no 2^53 cap. Mongo stores every amount and aggregate as Decimal128 with exponent 0; an
 aggregate above `10^34-1` refuses the submit (`ERR_SHAPE`, `amount aggregate exceeds storage range`). Every JSON
@@ -60,20 +67,45 @@ silent 0 or a truncated value.
 | `GET /admin/authorities/:tokenId`, `/admin/asset-state/:tokenId`, `/admin/admin-history/:tokenId`, `/admin/admin-history-page/:tokenId?limit&offset`, `/admin/admin-summary/:tokenId` | public | 400 `invalid tokenId`; 404 `token not hosted`. |
 | `GET /admin/authorities/beef/:txid?vout=` | public | Served only from a `tm_color_<assetId>` copy. |
 | `GET /admin/registry/beef/:txid?vout=` | public | KYC registry outputs. |
-| `GET /admin/registry`, `/admin/activity?tokenId&limit&before`, `/admin/admission/:txid?payloadHash=` | `ADMIN_API_TOKEN` | Narrowed CORS. |
-| `POST /arc-ingest` | Arcade callback token | Mounted only with Arcade and a non-empty token. |
+| `GET /admin/registry`, `/admin/activity?tokenId&limit&before`, `/admin/admission/:txid?payloadHash=` | issuer-signed request, or the `ADMIN_API_TOKEN` bearer when set | Fail closed: 401 `{"error":"unauthorized"}` otherwise, 503 if the nonce store is down. Headers `X-Mandala-Identity` (a `MANDALA_ISSUER_KEYS` key), `X-Mandala-Timestamp` (ms, within ±120 s), `X-Mandala-Nonce` (single use), `X-Mandala-Signature` (hex DER, BRC-100 `createSignature` over `mandala-admin-v1\n<origin>\n<METHOD>\n<path?query as sent>\n<timestamp>\n<nonce>`, where origin is `HOSTING_URL`'s scheme://host[:port], lower case, no default port; protocol `[2,'mandala admin request']`, keyID = nonce, counterparty = the overlay identity key). A timestamp outside the window answers 401 with `"code":"ERR_ADMIN_CLOCK_SKEW"`. The nonce claim has a 3 s deadline (503 after). Issuer membership and the window are checked before any EC work; the remaining per-request signature check is for the per-IP rate limiter in front of these routes to bound. Narrowed CORS (preflight `Access-Control-Max-Age: 600`), also on case and trailing-slash variants of the path. |
+| `POST /arc-ingest` | Arcade callback token | Mounted only with Arcade and a non-empty token. Never evicts directly: `REJECTED`/`INVALID`/`MALFORMED` is queued (200) and `DOUBLE_SPEND_ATTEMPTED`/`MINED_IN_STALE_BLOCK`/`*ORPHAN*` queued for a re-check (202; an orphan `extraInfo` makes a callback doubtful only when it carries no merkle path); a failed queue write answers 503. The eviction worker evicts only after two `REJECTED` reads of `GET $ARCADE_URL/tx/{txid}` at least `EVICTION_SETTLE_DELAY` apart, with the admitted descendants, and never a closure holding a stored merkle proof the chain tracker still accepts or a descendant Arcade reports mined; a descendant Arcade reports `SEEN` defers it. A terminal status for an already-evicted txid re-runs its eviction steps (the repair). See runbook, "Go eviction". A `MINED` report for an evicted txid logs an `ALERT`; nothing un-evicts automatically. |
 | `GET /health`, `/health/live`, `/health/ready` | public | Readiness includes the `mandala-owner-index` check. |
 
 | Variable | Required | Meaning |
 |---|---|---|
 | `NODE_NAME` | yes | Database `<NODE_NAME>_lookup_services`. Use a fresh name (e.g. `mandala_1color`); never reuse `mandala`, `mandala162` or `mandala_q3`, and never drop an existing database. An old-format database fails closed on every amount read. |
-| `SERVER_PRIVATE_KEY` | yes | The overlay key: decrypts linkage, signs the attested (`tm_color_*`) and σI v3 (`tm_mandala`) admission signatures; its identity key is the K every deploy `req` must name. |
+| `SERVER_PRIVATE_KEY` | yes, or `SERVER_PRIVATE_KEY_FILE` | The overlay key: decrypts linkage, signs the attested (`tm_color_*`) and σI v3 (`tm_mandala`) admission signatures; its identity key is the K every deploy `req` must name. It must not be an issuer key: with `NETWORK=main` boot fails when its identity key is in `MANDALA_ISSUER_KEYS`; with `NETWORK=test` boot logs a warning and continues. |
+| `SERVER_PRIVATE_KEY_FILE` | instead of `SERVER_PRIVATE_KEY` | Path to a file holding the hex overlay key (a mounted secret, so the key stays out of the environment). Surrounding whitespace is stripped. Setting both is a boot error. |
 | `HOSTING_URL`, `MONGO_URL`, `NETWORK` | yes | `NETWORK` is `main` or `test`; the `MONGO_URL` path is ignored. |
 | `MONGO_INITDB_ROOT_*`, `MONGO_OVERLAY_*` | compose | `docker-compose.yml` requires all four: MongoDB runs with authentication and no host port; root is for administration, and `MONGO_URL` is built from the overlay user (readWrite on `<NODE_NAME>_lookup_services`). |
-| `MANDALA_ISSUER_KEYS` | yes | JSON array of trusted issuer identity keys. |
+| `MANDALA_ISSUER_KEYS` | yes | JSON array of trusted issuer identity keys. The issuer keys belong to the issuer's wallets, never to this overlay. |
 | `MANDALA_TOKEN_ALLOWLIST` | no | JSON array of deploy txids to host; unset follows every token, `[]` hosts none. |
+| `SANCTIONS_LIST_FILE` | on `main` | Path to a JSON array of sanctioned compressed identity keys (`[]` lists nobody). See "Sanctions list" below. |
+| `SANCTIONS_DISABLED` | no | `true` runs `NETWORK=main` without a list (loud startup warning); cannot be combined with `SANCTIONS_LIST_FILE`. On `test` the list is optional and its absence is one startup warning. |
 | `PORT` | no | Listen port, default `8080`. |
 | `ARCADE_*`, `CHAINTRACKS_*`, `ADMIN_API_TOKEN`, `ADMIN_CORS_ORIGINS` | no | See `.env.example`. |
+
+### Sanctions list
+
+`SANCTIONS_LIST_FILE` is a JSON array of compressed identity keys (02/03 + 64 hex). Keys are lowercased and repeats
+collapse; any element that is not a valid compressed key fails the whole file. Every identity a token or registry
+transaction touches (output owners and input owners, issuer and overlay keys included) is screened on `tm_color_*`
+and `tm_mandala`; a hit is 409 `ERR_SANCTIONED`. `tm_mandala_kyc` submits are not screened: admitting or revoking an
+identity moves no value.
+
+- Updates: replace the file by atomic rename (write a temp file in the same directory, then rename it over the
+  list). The overlay re-reads the file when its inode, size or mtime changes, when it was read less than 2 s after
+  its mtime, and at least every 30 s, so a change applies on the next submit without a restart.
+- Fails closed: a bad file stops the boot. At runtime a missing or malformed file makes every `tm_color_*` /
+  `tm_mandala` submit that reaches the screen answer 503 `ERR_UNAVAILABLE` (retryable) until the file is fixed, never
+  "not sanctioned". Earlier refusals (shape, linkage, conservation, pause, access) keep their own codes, a replay of
+  an already-applied transaction still answers 200, and KYC submits are unaffected. Each load-state change is logged
+  once (key count, or the cause), and `/health/ready` reports `mandala-sanctions-list` as degraded while the file
+  fails (still 200, like the owner-index check: every replica reads the same file, so a 503 would drain them all).
+- Containers: mount the **directory** holding the list, not the file. A single-file Docker bind mount pins the
+  original inode, so a rename on the host is never seen. In Kubernetes use a ConfigMap or Secret volume **without
+  `subPath`** (`subPath` mounts never update); the kubelet swaps the volume's symlink atomically, and the change
+  lands after its sync delay (typically up to a minute or two), not on the next submit.
 
 ## Toolchain
 
@@ -219,15 +251,11 @@ type AdmittanceInstructions struct {
 func NewProtoWallet(rootKeyOrKeyDeriver ProtoWalletArgs) (*ProtoWallet, error)
 ```
 
-### `wallet.ProtoWallet.Decrypt` (go-sdk)
+### BRC-2 linkage decryption (go-sdk `ProtoWallet.Decrypt`, reimplemented)
 
-```
-func (p *ProtoWallet) Decrypt(
-	ctx context.Context,
-	args DecryptArgs,
-	originator string,
-) (*DecryptResult, error)
-```
+`internal/mandala` decrypts a revealed linkage itself (`decryptLinkage`), with the shared secret cached per
+prover, and copies go-sdk's unexported `KeyDeriver.computeInvoiceNumber` rules (v1.7.1). On a go-sdk bump,
+re-check those rules: `TestDecryptLinkageMatchesProtoWallet` compares the result with `ProtoWallet.Decrypt`.
 
 ### `engine.Storage` (go-overlay-services v1.3.7) — the interface a Mongo/BEEF store must satisfy
 

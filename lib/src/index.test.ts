@@ -51,7 +51,7 @@ describe('index — metadata is reachable from the package root', () => {
     expect(typeof journalListStranded).toBe('function')
     expect(RETRY_CAP).toBeGreaterThan(0)
     expect(BROADCAST_RETRY_CAP).toBeGreaterThan(0)
-    const fetchOpts: FetchAdmissionOptions = { payloadHash: payloadHash([]) }
+    const fetchOpts: FetchAdmissionOptions = { wallet: { getPublicKey: async () => ({ publicKey: '' }), createSignature: async () => ({ signature: [] }) }, payloadHash: payloadHash([]) }
     const submit: JournalSubmit = { txHex: 'de', topics: ['tm_mandala'] }
     expect(fetchOpts.payloadHash).toMatch(/^[0-9a-f]{64}$/)
     expect(submit.topics).toEqual(['tm_mandala'])

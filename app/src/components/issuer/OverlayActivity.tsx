@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import { RefreshCw, ShieldCheck } from 'lucide-react'
+import { Link2, RefreshCw } from 'lucide-react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { useWallet } from '../../context/WalletContext'
 import { useOverlayActivity } from '../../hooks/useOverlayActivity'
@@ -65,8 +65,12 @@ function AmountCell ({ e, decimals }: { e: ActivityEntry, decimals: number }) {
 }
 
 /**
- * Overlay-wide transaction feed — every admitted transaction, with sender and
- * recipient identities proven by revealSpecificKeyLinkage. This page exists
+ * Overlay-wide transaction feed — every admitted transaction, with the sender
+ * and recipient identities each output declares. The overlay checks that the
+ * submitter knows the linkage L with C + L·G = output key, which binds the
+ * output to the declared counterparty C but does not prove C controls the
+ * coin: the linkage is revealed with ProofType 0, so C is the sender's claim.
+ * This page exists
  * to show what the overlay operator has oversight of: not just its own
  * wallet's history, but every party to every movement of the asset.
  *
@@ -114,9 +118,11 @@ export default function OverlayActivity ({ assetId, decimals: decimalsProp, stan
       )}
       <div className="flex items-start justify-between gap-3 mb-[14px]">
         <p className="text-[13px] text-muted-foreground max-w-[560px]">
-          Every transaction admitted by the overlay for this asset. Counterparty
-          identities are proven by key linkage revealed to the operator at
-          submission — sender and recipient, not just your own transfers.
+          Every transaction admitted by the overlay for this asset — sender and
+          recipient, not just your own transfers. Counterparties are declared by
+          the sender in the key linkage revealed to the operator at submission;
+          the overlay checks the output key against them but cannot prove the
+          declared identity controls the coin.
         </p>
         <button
           className="grid place-items-center w-9 h-9 shrink-0 rounded bg-card border border-border text-muted-foreground hover:text-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -154,7 +160,7 @@ export default function OverlayActivity ({ assetId, decimals: decimalsProp, stan
             <div className="px-3 py-2 text-[11px] font-medium uppercase tracking-[0.8px] text-subtle-foreground">From</div>
             <div className="px-3 py-2 text-[11px] font-medium uppercase tracking-[0.8px] text-subtle-foreground">To</div>
             <div className="px-3 py-2 text-right text-[11px] font-medium uppercase tracking-[0.8px] text-subtle-foreground">Units</div>
-            <div className="px-3 py-2 text-right text-[11px] font-medium uppercase tracking-[0.8px] text-subtle-foreground">Proof</div>
+            <div className="px-3 py-2 text-right text-[11px] font-medium uppercase tracking-[0.8px] text-subtle-foreground">Linkage</div>
           </div>
 
           {/* Virtualized rows */}
@@ -199,11 +205,14 @@ export default function OverlayActivity ({ assetId, decimals: decimalsProp, stan
                     </div>
                     <div className="px-3 text-right">
                       <span
-                        className="inline-flex items-center gap-1 text-[11px] font-medium text-success"
-                        title={e.proofs.map(p => `output ${p.outputIndex}: keyID ${p.keyID}`).join('\n')}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground"
+                        title={[
+                          'Declared counterparty linkage (sender-declared, not proof of control)',
+                          ...e.proofs.map(p => `output ${p.outputIndex}: keyID ${p.keyID}`)
+                        ].join('\n')}
                       >
-                        <ShieldCheck size={13} />
-                        {e.proofs.length} linkage
+                        <Link2 size={13} />
+                        {e.proofs.length} declared
                       </span>
                     </div>
                   </div>

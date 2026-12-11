@@ -8,7 +8,7 @@ Previous (2026-09-15): TS overlay (`:8080`) rebuilt from `overlay/dist` and rest
 
 ## BRC-162 P2 overlay (2026-10-03)
 
-- `MANDALA_ISSUER_KEYS` (required, JSON array of compressed identity pubkeys, lowercase) is set to `["0215643bc656ca42007faa32e94f70050f64a566ffd9e3a2ebc098389936dea57e"]`, the overlay admin identity. Boot fails if it is missing or invalid.
+- `MANDALA_ISSUER_KEYS` (required, JSON array of compressed identity pubkeys, lowercase) is set to `["0215643bc656ca42007faa32e94f70050f64a566ffd9e3a2ebc098389936dea57e"]`, the issuer identity (on this testnet still the same key as the overlay; see "Issuer and overlay keys must differ"). Boot fails if it is missing or invalid.
 - Readiness: `GET /health/ready` is **public** and includes the non-critical `mandala-owner-index` check (degraded before the first run, on error, or when rows are unrepairable). Messages carry counts and error classes only.
 - Maintenance: at boot and every 30 min, the overlay refolds all tokens with `/submit` briefly paused (log: `owner index refold: N token(s) in Xms`, watch it), then reconciles while submits keep flowing. An eviction can answer a retryable 503 if a pass exceeds 60s.
 - v3 admin routes are keyed by tokenId `<txid>_0`: `/admin/authorities/:tokenId`, `/admin/authorities/beef/:txid`, `/admin/asset-state/:tokenId`, `/admin/admin-history[-page]/:tokenId`, `/admin/admin-summary/:tokenId`. An old `txid.vout` id answers 400. `/admin/asset-auth*` is gone.
@@ -74,11 +74,35 @@ Target admit key the user was testing:
 
 `0299e59759c5b1460ec80fa9cde787d4c57ae9f85337f853a7d211b0da6c687c38`
 
-Issuer / overlay identity (MetaNet wallet = `overlay-go/.env` `SERVER_PRIVATE_KEY`, **not** `overlay/.env` originally):
+Issuer identity (the issuer's MetaNet wallet; until the split below it is also the overlay key, `overlay-go/.env` `SERVER_PRIVATE_KEY`):
 
 `0215643bc656ca42007faa32e94f70050f64a566ffd9e3a2ebc098389936dea57e`
 
-App treats `identityKey === VITE_OVERLAY_IDENTITY_KEY` as issuer. Overlay admin lock/verify uses BRC-42; overlay `adminWallet` must share that same root key (`counterparty: 'self'` is not cross-party).
+### Issuer and overlay keys must differ
+
+The overlay key (`SERVER_PRIVATE_KEY`, or a mounted file named by `SERVER_PRIVATE_KEY_FILE`) decrypts every
+linkage and signs every admission. The issuer key holds the token authority (deploy, issue, freeze, reissue) and
+is listed in `MANDALA_ISSUER_KEYS`. If one key is both, a compromised overlay pod can mint, freeze and deploy as the
+issuer. So:
+
+- `NETWORK=main`: overlay-go **refuses to boot** when its own identity key is in `MANDALA_ISSUER_KEYS`.
+- `NETWORK=test`: it logs one loud warning at boot and keeps running (the current testnet still shares `0215643b…`).
+- The console grants the issuer UI to the wallet whose identity equals `VITE_ISSUER_IDENTITY_KEY`, not
+  `VITE_OVERLAY_IDENTITY_KEY`. overlay-go needs no shared root key with the issuer: it verifies the issuer's
+  admin locks from the linkage the issuer reveals to the overlay key.
+
+Testnet migration (split the shared `0215643b…` key):
+
+1. Keep `0215643b…` as the issuer (its wallet holds the authority outputs). Keep it in `MANDALA_ISSUER_KEYS` and set
+   repository variable `VITE_ISSUER_IDENTITY_KEY` to it. The workflow defaults it to `0215643b…` only while
+   `VITE_OVERLAY_IDENTITY_KEY` is unset too; once the overlay variable is set, the console build fails until the
+   issuer variable is set.
+2. Generate a new overlay key (`openssl rand -hex 32`), store it in SSM as `SERVER_PRIVATE_KEY` (or mount it and
+   use `SERVER_PRIVATE_KEY_FILE`), and set repository variable `VITE_OVERLAY_IDENTITY_KEY` to its identity key (the
+   `identity=` field of the boot log). Rebuild the console (new `v*` tag).
+3. Every deploy's `req` names the overlay identity key K, and the overlay refuses a deploy whose `req` names another
+   K. Tokens deployed under `0215643b…` as K are not usable through the new overlay: start it on a fresh
+   `NODE_NAME` and have the issuer **deploy new tokens**. Existing testnet tokens are abandoned, not migrated.
 
 ---
 
@@ -172,7 +196,7 @@ On both stacks (TS `overlay/src/index.ts`, Go `overlay-go/internal/httpapi/admin
 - `GET /admin/admission/:txid` — **now on both stacks** (updated 2026-09-15 ~23:44 build; an earlier note in this file said TS-only, that is stale — Go wires it in `overlay-go/internal/httpapi/admin.go`'s `registerAdmissionRoute`/`admissionHandler`, called from `server.go`). See "Settlement contract" below for the response shapes.
 - `GET /admin/asset-state/:assetId` — each frozen ref now carries `hasFrozenRow` (both stacks): whether the frozen coin still has a live token row, i.e. whether a reissue of it can succeed.
 
-New admission gates (both stacks): an admin action must spend a **recorded** admin output of the asset (chain anchoring by spend history, not key re-derivation — see `overlay/src/adminChainGuard.ts` / Go `topic_manager.go`); registry `register` is genesis-only; `freezeOutput` of an outpoint with no token row is refused (identical error string on both stacks); membership screening exempts asset issuers + the overlay's own identity on both stacks. **Known/accepted mismatch:** TS's membership refusal surfaces the upstream `@bsv/overlay-topics` string `"sanctioned party involved in transfer"`; Go's dedicated gate says `"identity not admitted: <key>"`. Different strings, same effect — not yet reconciled.
+New admission gates (both stacks): an admin action must spend a **recorded** admin output of the asset (chain anchoring by spend history, not key re-derivation — see `overlay/src/adminChainGuard.ts` / Go `topic_manager.go`); registry `register` is genesis-only; `freezeOutput` of an outpoint with no token row is refused (identical error string on both stacks); membership screening exempts asset issuers + the overlay's own identity on both stacks (overlay-go no longer exempts the overlay identity: only the trusted issuers are exempt). **Known/accepted mismatch:** TS's membership refusal surfaces the upstream `@bsv/overlay-topics` string `"sanctioned party involved in transfer"`; Go's dedicated gate says `"identity not admitted: <key>"`. Different strings, same effect — not yet reconciled.
 
 ---
 
@@ -195,7 +219,7 @@ Codes come only from a genuine topic-manager reject reason, matched by a shared 
 
 **Known quirk on BOTH stacks (this file previously risked implying TS-only; it is not): `ERR_FROZEN` is effectively unreachable in practice.** The pinned TS `@bsv/overlay-topics` manager collapses gates 1 (frozen/evicted input), 2 (paused) and 3 (access-mode) into one thrown string, `"control gate rejected the transaction (paused asset or access mode)"` (`MandalaTopicManager.js` in `overlay/node_modules/@bsv/overlay-topics/dist/mandala/`). Go's own native `topic_manager.go` deliberately reproduces the identical collapsed string for wire parity (`errors.New("control gate rejected the transaction (paused asset or access mode)")`). Since the substring table checks `"paused"` before `"frozen"` on both stacks, and the fixed string always contains `"paused"`, a genuinely frozen-input rejection reports `ERR_PAUSED` on both engines. HTTP behavior (409, retryable) is identical either way, so no wallet-visible bug — only the `code` field is misleading.
 
-**`GET /admin/admission/:txid`** (both stacks now, gated by `ADMIN_API_TOKEN` like `/admin/registry`):
+**`GET /admin/admission/:txid`** (both stacks now, gated like `/admin/registry`: overlay-go takes an issuer-signed request or the `ADMIN_API_TOKEN` bearer and fails closed; the TS reference still takes only the bearer):
 - `200 {txid, outputsToAdmit, admissionSignature, admissionIdentityKey, at}`
 - `410 {status:"error", code:"ERR_EVICTED", ...}` · `400 {status:"error", code:<final code>, ...}` (persisted final refusal) · `404 {status:"error", message:"no admission on record for <txid>"}`
 - Idempotent dupe re-signs from the engine's own applied-transaction proof even when the `mandalaAdmissions` record is missing (FIX C).
@@ -203,11 +227,11 @@ Codes come only from a genuine topic-manager reject reason, matched by a shared 
 
 **Reject-not-skip** — an un-linked MandalaToken-decodable output rejects the whole submission (was silently skipped before): `"output <idx>: MandalaToken-decodable output with no verified linkage"`, identical on both stacks (TS `overlay/src/tokenLinkageGuard.ts` wrapper around the pinned manager; Go native in `topic_manager.go`). Phantom-coin regression tests exist on both (`overlay/src/tokenLinkageGuard.test.ts` / `wrapperStack.test.ts`; `overlay-go/internal/mandala/topic_manager_test.go`).
 
-**Eviction restore (FIX E) + conflicting spend (FIX L):** eviction now restores inputs from the admission record's snapshot before deleting the evicted outputs (TS `overlay/src/eviction.ts`; Go `wiring/engine.go`'s `evictTx`). Since 2026-09-22 eviction also purges the tx's `mandalaAdminHistory` rows and rebuilds each touched asset state  — before that, an evicted admin action stayed the asset-auth head (2026-09-21 incident). Since 2026-09-23 the rebuild runs BEFORE the delete (assets touched → rebuild each from history excluding the txid → delete rows; TS `assetsTouchedBy`/`rebuildAssetStateExcluding`/`purgeAdminHistory`, Go `FindAssetsTouchedByTxid`/`RebuildStateExcluding`/`DeleteAdminHistoryByTxid`), so a 503 retry after a failed rebuild still finds the rows and converges. Two residual windows, both closed by a retry: an incremental admit for the same asset landing between the rebuild's read and its state write is overwritten (its row stays, so the next rebuild restores it); and a rebuild that succeeds but whose delete fails leaves the rolled-back state live while `PickAssetAuthHead` still names the evicted tx until the callback is re-delivered. The purge runs on repeat callbacks too, so re-POSTing a terminal status to `/arc-ingest` (header `x-callback-token`; the edge strips `Authorization` on mandala-test) is the repair for heads stuck behind an older eviction. Without a callback token the two stacks differ (wire contract §11.6). TS refuses to boot when `ARCADE_URL` is set and `ARCADE_CALLBACK_TOKEN` is missing or not 32–16384 bytes, and it also requires an https-origin `HOSTING_URL`. Go logs an error, skips mounting `/arc-ingest` and still starts, so its route answers 404. A conflicting spend is refused `ERR_INPUT_SPENT{spendTxid}` (compare-and-swap mark-spent, naming the competing still-admitted tx); a storage CAS conflict itself is `ERR_UNAVAILABLE` (503, retryable), never surfaced as a policy refusal.
+**Eviction restore (FIX E) + conflicting spend (FIX L):** eviction now restores inputs from the admission record's snapshot before deleting the evicted outputs (TS `overlay/src/eviction.ts`; Go `wiring/engine.go`'s `evictTx`). Since 2026-09-22 eviction also purges the tx's `mandalaAdminHistory` rows and rebuilds each touched asset state  — before that, an evicted admin action stayed the asset-auth head (2026-09-21 incident). Since 2026-09-23 the rebuild runs BEFORE the delete (assets touched → rebuild each from history excluding the txid → delete rows; TS `assetsTouchedBy`/`rebuildAssetStateExcluding`/`purgeAdminHistory`, Go `FindAssetsTouchedByTxid`/`RebuildStateExcluding`/`DeleteAdminHistoryByTxid`), so a 503 retry after a failed rebuild still finds the rows and converges. Two residual windows, both closed by a retry: an incremental admit for the same asset landing between the rebuild's read and its state write is overwritten (its row stays, so the next rebuild restores it); and a rebuild that succeeds but whose delete fails leaves the rolled-back state live while `PickAssetAuthHead` still names the evicted tx until the callback is re-delivered. The purge runs on repeat callbacks too, so re-POSTing a terminal status to `/arc-ingest` (header `x-callback-token`; the edge strips `Authorization` on mandala-test) is the repair for heads stuck behind an older eviction (on Go the re-POST queues the re-run; the worker runs it within a minute, see below). Without a callback token the two stacks differ (wire contract §11.6). TS refuses to boot when `ARCADE_URL` is set and `ARCADE_CALLBACK_TOKEN` is missing or not 32–16384 bytes, and it also requires an https-origin `HOSTING_URL`. Go logs an error, skips mounting `/arc-ingest` and still starts, so its route answers 404. **Go eviction (S2):** overlay-go's `/arc-ingest` never evicts on a callback. A `REJECTED`/`INVALID`/`MALFORMED` callback is queued in `mandalaPendingEvictions` and answered 200 (`"Terminal status queued for confirmation"`, data `txid`/`txStatus`/`reason`: the §9.12 restore counts are no longer in the body); `DOUBLE_SPEND_ATTEMPTED`, `MINED_IN_STALE_BLOCK` and `*ORPHAN*` callbacks, and synchronous broadcasts answered with one of them, are queued too (202 on the callback, never proof-ingested unless an orphan `extraInfo` comes with a merkle path). A failed queue write answers 503. The eviction worker (every minute) re-reads `GET $ARCADE_URL/tx/{txid}`, classifying by status first: `MINED`/`IMMUTABLE`/a block hash or merkle path (not on `MINED_IN_STALE_BLOCK`) drops the entry; `REJECTED` read twice at least `EVICTION_SETTLE_DELAY` (default 10m) apart decides; `SEEN_*`/`ACCEPTED_BY_NETWORK` and anything else restart the settle clock and back off (1m doubling to 30m), giving up after 48h with an `ALERT eviction:` log. A failed query, busy gate or store error never gives up (past 48h each retry logs `ALERT eviction:`). Entry writes are guarded on a `version` field, so a callback landing mid-pass is never lost. A decision evicts the transaction with every admitted descendant (found through engine spend marks/consumedBy, and the admission records' restore snapshots of transactions the engine took in: an applied record or a spend mark; a provisional record alone is ignored), children first, after recording the closure in the entry, so a failed run is finished on later passes without asking Arcade again (each failure logs `ALERT eviction:`). It is abandoned with an alert, nothing evicted, if any member has a stored merkle proof whose root the chain tracker still accepts, Arcade reports block evidence for a descendant, or the closure exceeds 100 descendants; a descendant Arcade reports `SEEN` defers it (back-off, no give-up). Each member is re-checked for a proof right before it is evicted; one that gained a proof mid-run stops the run there (leaves go first), logs `ALERT wiring:` when members were already evicted, and abandons the entry (`lastError` "stopped part-way"): operator repair. A proof stored inside the one-`evictOnce` window after that re-check is not seen; the `ALERT arc-ingest:` below reports it. A `MINED` callback or merkle path for an evicted txid logs `ALERT arc-ingest:`; nothing un-evicts automatically, that is an operator repair. Abandoned entries stay in `mandalaPendingEvictions` with `exhausted: true` and `lastError`; a new terminal callback revives an undecided one. A terminal status re-POSTed for an already-evicted txid queues its eviction steps to run again (a decided entry with closure `[txid]`, or the revived recorded closure), without asking Arcade: that is the repair for a stuck head on Go. The TS overlay keeps the wider set and evicts on the callback alone. A conflicting spend is refused `ERR_INPUT_SPENT{spendTxid}` (compare-and-swap mark-spent, naming the competing still-admitted tx); a storage CAS conflict itself is `ERR_UNAVAILABLE` (503, retryable), never surfaced as a policy refusal.
 
 **Admission record** — new Mongo collection `mandalaAdmissions` on both stacks (`overlay/src/index.ts`'s `admissionsCol`; Go `overlay-go/internal/mandala/admissions.go`'s `AdmissionsCollection`), carrying the restore snapshot plus `refusedCode`/`refusedDescription`/`refusedSpendTxid`/`evictedAt`. Written synchronously **before** the `/submit` response is sent, so a client that got a 200 is guaranteed the very next `GET /admin/admission/:txid` succeeds.
 
-**Env (non-secret):** `ADMIN_API_TOKEN`, `ADMIN_CORS_ORIGINS`, `ARCADE_CALLBACK_TOKEN` — documented in `overlay/.env.example` and `overlay-go/.env.example`.
+**Env:** `ADMIN_API_TOKEN` (overlay-go: optional service bearer, e.g. fuelkeeper's `FK_OVERLAY_ADMIN_TOKEN`; a secret, never a console build arg), `ADMIN_CORS_ORIGINS`, `ARCADE_CALLBACK_TOKEN` — documented in `overlay/.env.example` and `overlay-go/.env.example`.
 
 **`lib/` (`@bsv/mandala`) additions:** `admission.ts` (`admissionDigestV2`, `verifyAdmission`), `bundle.ts` (`AdmissionBundle`, `canonicalBundleId`, pure `cover()`), `OverlayRefusedError` + `createOverlayFacilitator` in `overlay.ts`; σI is now captured on every admin/registry/transfer pipeline call and journaled; `receive.ts` verifies an optional `admission` body field (unverifiable ⇒ treated as absent, not rejected); `configureMandala({basket, storage})` is new. `lib/dist` has been rebuilt.
 
@@ -235,7 +259,7 @@ If admit fails again with “consumed by this action batch”: abort/reject any 
 ## What to do next
 
 1. Services are already up (overlay rebuilt + restarted 2026-09-15 ~23:44 with the wire-contract-v2 build, app + Mongo already running — see Local services). If not: start Mongo, native overlay (`npm run build` in `overlay/` if `dist/` is stale), Vite, ngrok.
-2. Confirm `GET /admin/registry` still points at `dc810603…0` (it did as of the ~23:44 restart — admitSeq 2, now Mongo-persisted so a restart cannot desync it).
+2. Confirm `GET /admin/registry` still points at `dc810603…0` (it did as of the ~23:44 restart — admitSeq 2, now Mongo-persisted so a restart cannot desync it). On overlay-go this route is issuer-signed: read it through the console's Identities page; a bare `curl` gets 401 unless it sends the `ADMIN_API_TOKEN` bearer.
 3. Hard-reload `http://127.0.0.1:5173/issuer/identities` with MetaNet on the overlay-go identity.
 4. If UI says re-attach, click **Re-attach identity chain** (internalize `dc810603…0`). Do **not** Open a new genesis.
 5. Admit `0299e597…` — **still not retried**. Wallet prompt must spend `dc810603…0` and create a new 1-sat registry output.
@@ -271,7 +295,7 @@ Settlement-contract tests (wire contract v2): `cd overlay && npm test -- src/sub
 
 - `overlay/.env`: `HOSTING_URL=https://deggen.ngrok.app`, `SERVER_PRIVATE_KEY` copied from **`overlay-go/.env`** (so overlay signs as `0215643b…`).
 - `app/.env`: `VITE_OVERLAY_URL=https://deggen.ngrok.app`, `VITE_OVERLAY_IDENTITY_KEY=0215643bc656ca42007faa32e94f70050f64a566ffd9e3a2ebc098389936dea57e`.
-- `ADMIN_API_TOKEN` and `ADMIN_CORS_ORIGINS` (documented in both `overlay/.env.example` and `overlay-go/.env.example`) are **unset** in the local overlay, so `/admin/registry`, `/admin/activity` and `/admin/admission/:txid` are unauthenticated. That is fine for local dev; set them before any public demo. `ARCADE_CALLBACK_TOKEN` is **required** now: `overlay/.env` sets `ARCADE_URL`, and since the P0 re-base (overlay-express 2.7.3) the TS overlay refuses to boot with Arcade unless the token is 32–16384 bytes with no trailing newline, and `HOSTING_URL` is an https origin (the ngrok URL qualifies). The ~23:44 2026-09-15 restart log, which showed the token unset and `/arc-ingest` unmounted, predates that and no longer describes a bootable configuration.
+- `ADMIN_API_TOKEN` and `ADMIN_CORS_ORIGINS` (documented in both `overlay/.env.example` and `overlay-go/.env.example`) are **unset** in the local overlay. On overlay-go `/admin/registry`, `/admin/activity` and `/admin/admission/:txid` still require a request signed by the console wallet for a `MANDALA_ISSUER_KEYS` identity (fail closed); the default admin CORS admits the Vite dev origins only when `HOSTING_URL` is itself `localhost`/`127.0.0.1`. With `HOSTING_URL=https://deggen.ngrok.app` (above), `0.0.0.0` or `host.docker.internal`, set `ADMIN_CORS_ORIGINS=http://127.0.0.1:5173,http://localhost:5173` or the console's admin reads are CORS-blocked. `HOSTING_URL` must carry its scheme (`http://` or `https://`): overlay-go refuses to boot without one, because the signed requests are bound to its origin. `ARCADE_CALLBACK_TOKEN` is **required** now: `overlay/.env` sets `ARCADE_URL`, and since the P0 re-base (overlay-express 2.7.3) the TS overlay refuses to boot with Arcade unless the token is 32–16384 bytes with no trailing newline, and `HOSTING_URL` is an https origin (the ngrok URL qualifies). The ~23:44 2026-09-15 restart log, which showed the token unset and `/arc-ingest` unmounted, predates that and no longer describes a bootable configuration.
 - Cancelled earlier: do not try to set admin from pubkey `02210a518b6accdc…` alone.
 
 Network is **main**. Overlay-first, then broadcast (Arcade).
@@ -283,7 +307,7 @@ Network is **main**. Overlay-first, then broadcast (Arcade).
 - `GET /admin/admission/:txid?payloadHash=<hex>` — a persisted refusal is served only on a matching hash; malformed txid → `400 ERR_SHAPE`; empty stored set → 404.
 - Store/provider faults inside any gate → `503 ERR_UNAVAILABLE`, never a final code (fail closed). Guard order both engines: unlinked-token → conflicting-spend → admin-chain → manager; unanchored admin actions reject the whole submission on Go too.
 - TS: per-request verdict scope (AsyncLocalStorage) + in-flight outpoint set (concurrent conflicting spends → one 200, one 503). Eviction stamps `evictedAt` only after the restore succeeded.
-- lib: `cover(tip, bundle, { expectedSignerKey })` — third arg required; `payloadHash()`, `fetchAdmission(url, txid, {payloadHash})`, `'retryable'`/`'stranded'` journal stages, `journalListStranded()`.
+- lib: `cover(tip, bundle, { expectedSignerKey })` — third arg required; `payloadHash()`, `fetchAdmission(url, txid, {payloadHash})` (since lib 0.6.0 `{wallet, payloadHash}`: the wallet is required, only issuer keys get a verdict, 401/403 is `{kind:'unauthorized'}`), `'retryable'`/`'stranded'` journal stages, `journalListStranded()`.
 - Live overlay on :8080 restarted ~00:05 on the v2.1 build (payload hash verified identical across lib/TS/Go). Suites: lib 467, app 53, overlay 339, Go 294 (all green).
 - bsv-wallet: full toolbox suite 3143/3144 (the one failure is `services/capWalletArgs.test.ts`, the maintainer's separate in-flight vault work). `@bsv/mandala` consumed via `file:../demos/mandala/lib` (symlink + lockfile) until published.
 
@@ -301,14 +325,15 @@ Cluster `bsva-us-1`, namespace `mandala-test`, manifests in
 | Mongo | `mongo:8` in-cluster, gp3-retain PVC | `mongodb:27017` (cluster-internal) |
 
 - `NETWORK=test`; Arcade = `https://arcade-v2-testnet-us-1.bsvblockchain.tech` (broadcast + chaintracks). `/arc-ingest` gated by `ARCADE_CALLBACK_TOKEN`.
-- Secrets: SSM us-east-2 `/apps/mandala-test/{SERVER_PRIVATE_KEY,ARCADE_CALLBACK_TOKEN,MONGO_URL,MONGO_ROOT_PASSWORD}` (profile `bsva`). `SERVER_PRIVATE_KEY` is the same key as `overlay-go/.env`, so issuer identity stays `0215643b…`.
+- Sanctions: `SANCTIONS_LIST_FILE` is optional on test (unset = no screening, one boot warning). A `NETWORK=main` deploy must set it, or set `SANCTIONS_DISABLED=true` deliberately; otherwise the overlay refuses to boot. Mount the list as a ConfigMap (or Secret) volume on a directory, **without `subPath`** (a `subPath` or single-file mount never sees an update), e.g. volume at `/etc/mandala/sanctions`, `SANCTIONS_LIST_FILE=/etc/mandala/sanctions/sanctions.json`. Edits land after the kubelet sync delay (up to a minute or two), not instantly. While the file is missing or malformed, token submits answer 503 `ERR_UNAVAILABLE`, the overlay logs the cause once, and `/health/ready` shows `mandala-sanctions-list` degraded (still 200). See `overlay-go/README.md` "Sanctions list".
+- Secrets: SSM us-east-2 `/apps/mandala-test/{SERVER_PRIVATE_KEY,ARCADE_CALLBACK_TOKEN,MONGO_URL,MONGO_ROOT_PASSWORD}` (profile `bsva`). `SERVER_PRIVATE_KEY` is still the same key as `overlay-go/.env` and the issuer identity `0215643b…`, so the testnet overlay logs the shared-key warning at boot until it is migrated (see "Issuer and overlay keys must differ").
 - Images are built by `.github/workflows/docker-publish.yml` on every `v*` tag (both images, linux/amd64, GHCR). Console `VITE_*` are baked at build time from repository variables (defaults = testnet values above). Release:
 
 ```bash
 git tag v0.1.0 && git push origin v0.1.0
 ```
 
-Then bump the tags in the flux manifests. `ADMIN_API_TOKEN` is deliberately unset (would have to be baked into the public bundle).
+Then bump the tags in the flux manifests. The console no longer carries any admin token: it signs `/admin/registry`, `/admin/activity` and `/admin/admission/:txid` with the issuer wallet, and overlay-go refuses anything else. The overlay deployment must set `ADMIN_CORS_ORIGINS=https://mandala-test.bsvblockchain.tech` (the default is only `HOSTING_URL`'s own origin), and the issuer wallet's identity key must be in `MANDALA_ISSUER_KEYS`. Set `ADMIN_API_TOKEN` (from SSM, never a build arg) only if a service caller such as fuelkeeper needs `/admin/admission`; it must equal that caller's `FK_OVERLAY_ADMIN_TOKEN`.
 
 Go bump reaches flux only via a new `v*` tag (user-pushed): a dependency or toolchain bump in `overlay-go/` (go-overlay-services v1.3.7, go-sdk v1.7.1, `golang:1.26`) changes nothing deployed until the user pushes a new `v*` tag, the workflow publishes the image, and the flux manifest is bumped to that tag.
 
@@ -355,7 +380,7 @@ export ISSUER_ROOT_KEY=<32-byte hex — the issuer's wallet root key, SSM in pro
 export FK_API_KEY=<random string, at least 32 chars>
 export FK_NETWORK=test
 export FK_STORAGE_CONFIG=./fuelkeeper-infra.yaml   # path to the yaml below
-export FUEL_ASSET_IDS=                             # comma list of "<64 hex>.<vout>" genesis outpoints, or empty = nothing eligible yet
+export FUEL_ASSET_IDS=                             # comma list of 1Color token ids "<64 hex deploy txid>_0", or empty = nothing eligible yet
 ```
 
 A few you would plausibly change for a local run (defaults shown; full surface

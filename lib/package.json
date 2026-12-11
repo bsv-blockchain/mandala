@@ -1,6 +1,6 @@
 {
   "name": "@bsv/mandala",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Token client for Mandala overlay assets — send, receive, and administer any asset with overlay-first commit and journaled recovery.",
   "license": "Apache-2.0",
   "type": "module",
