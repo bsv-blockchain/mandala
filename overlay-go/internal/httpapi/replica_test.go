@@ -17,6 +17,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/overlay"
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
+	"github.com/bsv-blockchain/go-sdk/transaction"
 
 	"github.com/gofiber/fiber/v2"
 
@@ -382,5 +383,33 @@ func TestReplicas_ReaderHoldsReadsUntilTheWriterPublishes(t *testing.T) {
 	resp := doRequest(t, reader.srv, req)
 	if body := decodeJSON(t, resp); resp.StatusCode != http.StatusServiceUnavailable || body["retryable"] != true {
 		t.Fatalf("a reader's token lookup before the writer published: %d %v, want a retryable 503", resp.StatusCode, body)
+	}
+}
+
+// failingSubmitter ends the tenure while the engine runs, then reports a broadcast failure.
+type failingSubmitter struct{ tenure *fakeTenure }
+
+func (f *failingSubmitter) Submit(ctx context.Context, _ overlay.TaggedBEEF, _ engine.SumbitMode, _ engine.OnSteakReady) (overlay.Steak, error) {
+	f.tenure.valid.Store(0)
+	close(f.tenure.done)
+	<-ctx.Done()
+	return nil, &transaction.BroadcastFailure{Code: "REJECTED", Description: "terminal"}
+}
+
+func (f *failingSubmitter) HasTopicManager(string) bool { return true }
+
+// F6: the broadcast-failure compensation runs on a ctx detached from the request (a tenure's end cancels the request,
+// not the compensation) and is handed the fence, so a writer whose tenure ended hands it off instead of writing.
+func TestSubmit_CompensationIsDetachedAndFenced(t *testing.T) {
+	comp := &stubCompensation{}
+	tenure := newFakeTenure(1 << 20)
+	app := newServer(&failingSubmitter{tenure: tenure}, nil, nil, nil, WithBroadcastCompensation(comp.prepare), WithWriterLease(fakeLease{tenure: tenure}))
+	resp := doRequest(t, app, submitReq([]byte{0xde, 0xad, 0xbe, 0xef}))
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status %d, want 503", resp.StatusCode)
+	}
+	if comp.compensateCalls != 1 || comp.gotCtxErr != nil || comp.gotFence {
+		t.Fatalf("compensation calls %d, ctx err %v, fence %v; want one call on a live ctx with the fence lost",
+			comp.compensateCalls, comp.gotCtxErr, comp.gotFence)
 	}
 }

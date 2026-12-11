@@ -2,11 +2,13 @@ package wiring
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/transaction"
 	"go.mongodb.org/mongo-driver/v2/bson"
 
 	"github.com/sirdeggen/mandala/overlay-go/internal/lease"
@@ -307,5 +309,37 @@ func TestReplicaSameEpochAfterALostTenureMarksPendingAgain(t *testing.T) {
 	}
 	if !a.TokenPending(topic) {
 		t.Fatal("the token is not pending again under the new tenure")
+	}
+}
+
+// F6 end to end: a broadcast failure whose compensation comes after the writer's tenure ended leaves the inputs marked
+// and hands the compensation off; the next writer runs it when it begins.
+func TestReplicaNextWriterRunsAHandedOffCompensation(t *testing.T) {
+	const node = "mandala3_test_wiring_replica_handoff"
+	a := buildV3App(t, replicaConfig(node, "a"))
+	b := rebuildV3App(t, replicaConfig(node, "b"))
+	startApp(t, a)
+	startApp(t, b)
+	ctx := context.Background()
+	topic := seamTopic("d")
+	src := seamHash(t, 0xa1)
+	beef, txid := seamSpendTx(t, transaction.Outpoint{Txid: *src, Index: 0})
+	seamSeedCoin(t, a.EngineStore, topic, src, 0)
+	seamMarkSpent(t, a.EngineStore, topic, src, 0, txid) // the engine marked it before the broadcast failed
+
+	compensate, _, err := a.PrepareSubmitCompensation(ctx, beef, []string{topic})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := compensate(ctx, func() bool { return false }); !errors.Is(err, ErrCompensationHandedOff) {
+		t.Fatalf("compensate after the tenure ended = %v", err)
+	}
+	if live, _ := a.EngineStore.IsUnspent(ctx, topic, src.String(), 0); live {
+		t.Fatal("the old writer unmarked the input")
+	}
+	a.Close()
+	eventually(t, 3*testLeaseTTL, "b becomes the writer", func() bool { return b.Replica.Role() == RoleWriter })
+	if live, err := b.EngineStore.IsUnspent(ctx, topic, src.String(), 0); err != nil || !live {
+		t.Fatalf("the next writer did not run the compensation: live=%v %v", live, err)
 	}
 }

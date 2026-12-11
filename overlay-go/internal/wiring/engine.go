@@ -94,7 +94,7 @@ type App struct {
 	// PrepareSubmitCompensation snapshots a submit's inputs before Engine.Submit and returns the broadcast-failure
 	// compensation (prepareSubmitCompensation). Always set: the snapshot is also what the admission record keeps for
 	// a later eviction.
-	PrepareSubmitCompensation func(ctx context.Context, beef []byte, topics []string) (compensate func(context.Context) error, restore *mandala.RestoreSnapshot, err error)
+	PrepareSubmitCompensation func(ctx context.Context, beef []byte, topics []string) (compensate func(ctx context.Context, fence func() bool) error, restore *mandala.RestoreSnapshot, err error)
 	// EvictTx evicts txid and its admitted descendants now (evictTx with no recorded closure and no plan), refusing a
 	// closure that holds a stored merkle proof. It asks Arcade nothing: production evictions go through Evictions,
 	// which decides first. Always set.
@@ -330,7 +330,7 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		OwnerIndex:                ownerIndex,
 		ArcadeEnabled:             cfg.ArcadeURL != "",
 		ArcadeCallbackToken:       cfg.ArcadeCallbackToken,
-		PrepareSubmitCompensation: prepareSubmitCompensation(es, store),
+		PrepareSubmitCompensation: prepareSubmitCompensation(es, store, db.Collection(OwedCompensationsCollection)),
 		EvictTx:                   directEvict(evict),
 		Evictions:                 evictions,
 		AppliedAdmissionProof:     appliedAdmissionProof(es),
@@ -395,7 +395,7 @@ func (a *App) acquired(ctx context.Context) error {
 
 // beginWriter is the start of a tenure: the token topics are synced (a deploy the previous writer admitted after this
 // replica's last poll), the registry's lost records restored (D-21; writer only, so it never races an eviction's
-// delete), and the maintenance started.
+// delete), the compensations an earlier writer handed off run (repairOwedCompensations), and the maintenance started.
 func (a *App) beginWriter(ctx context.Context) error {
 	if err := a.syncTopics(ctx); err != nil {
 		return err
@@ -406,6 +406,9 @@ func (a *App) beginWriter(ctx context.Context) error {
 	}
 	if len(restored) > 0 {
 		log.Printf("wiring: restored %d lost token registry record(s): %v", len(restored), restored)
+	}
+	if err := repairOwedCompensations(ctx, a.EngineStore, a.Store, a.Mongo.Collection(OwedCompensationsCollection), log.Printf); err != nil {
+		return err
 	}
 	a.OwnerIndex.Start(OwnerIndexInterval)
 	if a.Evictions != nil {
