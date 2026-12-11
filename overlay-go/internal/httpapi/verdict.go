@@ -74,22 +74,24 @@ func VerdictForCode(code mandala.Code) (Verdict, bool) {
 }
 
 // SubmitVerdict is a classified /submit failure: the wire row, the description, the competing spend (ERR_INPUT_SPENT
-// only), the refusing topic, and whether a manager typed it.
+// only), the refusing topic, whether a manager typed it, and whether the refusal read live state (mandala.RejectError.Live).
 type SubmitVerdict struct {
 	Verdict     Verdict
 	Description string
 	SpendTxid   string
 	Topic       string
 	Typed       bool
+	Live        bool
 	// Cause is an untyped fault's error, for the server log only: the wire gets Description (S19).
 	Cause error
 }
 
 // Persistable is A1.3: a refusal becomes the transaction's recorded verdict (for this payload) only when a manager
-// typed it with a final code, the refusing topic is tm_mandala or a tm_color_<assetId>, and it is not ERR_INPUT_SPENT, which is a
-// statement about live state that an eviction of the competitor undoes.
+// typed it with a final code, the refusing topic is tm_mandala or a tm_color_<assetId>, and it is neither ERR_INPUT_SPENT, which is a
+// statement about live state that an eviction of the competitor undoes, nor a Live refusal (S11: a child submitted
+// before its parent is admitted, a reissue before its freeze, a supply bound), which a later admission can undo.
 func (s SubmitVerdict) Persistable() bool {
-	return s.Typed && s.Verdict.Final && mandala.AdmissionSchemeOf(s.Topic) != mandala.SchemeNone && s.Verdict.Code != CodeInputSpent
+	return s.Typed && s.Verdict.Final && mandala.AdmissionSchemeOf(s.Topic) != mandala.SchemeNone && s.Verdict.Code != CodeInputSpent && !s.Live
 }
 
 // VerdictForSubmitError classifies an engine.Submit error. A typed manager refusal answers its row; an untyped one, or
@@ -102,7 +104,7 @@ func VerdictForSubmitError(err error) SubmitVerdict {
 	var rej *mandala.RejectError
 	if errors.As(err, &rej) {
 		if v, ok := VerdictForCode(rej.Code); ok {
-			return SubmitVerdict{Verdict: v, Description: rej.Reason, SpendTxid: rej.SpendTxid, Topic: rej.Topic, Typed: true}
+			return SubmitVerdict{Verdict: v, Description: rej.Reason, SpendTxid: rej.SpendTxid, Topic: rej.Topic, Typed: true, Live: rej.Live}
 		}
 		return SubmitVerdict{Verdict: verdictShape, Description: rej.Reason, Topic: rej.Topic}
 	}

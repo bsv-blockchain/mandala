@@ -34,6 +34,8 @@ type Fake struct {
 	listErr   error
 	detErr    error
 	listCalls int
+	// countCalls and balanceCalls count CountProven and BalanceSats calls.
+	countCalls, balanceCalls int
 	// intFailIn counts down Internalize calls to the one that returns
 	// intFailErr (see FailNthInternalize); 0 means no pending failure.
 	intFailIn  int
@@ -210,8 +212,32 @@ func (f *Fake) ListProven(_ context.Context, _ string, max int, minSats uint64) 
 	return out, nil
 }
 
-// ListProvenCalls is the number of ListProven calls so far (failed ones
-// included).
+// CountProven is len(ListProven(basket, ∞, minSats)), counted (and failed or
+// hidden) exactly like a ListProven call; CountProvenCalls counts it apart.
+func (f *Fake) CountProven(ctx context.Context, basket string, minSats uint64) (int, error) {
+	f.mu.Lock()
+	f.countCalls++
+	f.mu.Unlock()
+	rows, err := f.ListProven(ctx, basket, int(^uint(0)>>1), minSats)
+	return len(rows), err
+}
+
+// CountProvenCalls is the number of CountProven calls so far.
+func (f *Fake) CountProvenCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.countCalls
+}
+
+// BalanceCalls is the number of BalanceSats calls so far.
+func (f *Fake) BalanceCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.balanceCalls
+}
+
+// ListProvenCalls is the number of ListProven and CountProven calls so far
+// (failed ones included).
 func (f *Fake) ListProvenCalls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -252,9 +278,9 @@ func (f *Fake) StillSpendable(_ context.Context, outpoint string) (bool, error) 
 	return fr.spendable && fr.spentBy == "", nil
 }
 
-// FeePubKeyHash derives the issuer-side fee key exactly as WalletSource does.
-func (f *Fake) FeePubKeyHash(ctx context.Context, keyID string, requester *ec.PublicKey) ([]byte, error) {
-	return feePubKeyHash(ctx, f.pw, keyID, requester)
+// FeePubKeyHash derives the keeper-side fee key exactly as WalletSource does.
+func (f *Fake) FeePubKeyHash(ctx context.Context, assetID, prefix, suffix string, requester *ec.PublicKey) ([]byte, error) {
+	return feePubKeyHash(ctx, f.pw, assetID, prefix, suffix, requester)
 }
 
 // Unlocker is the same toolbox-change unlocker WalletSource returns.
@@ -292,6 +318,7 @@ func (f *Fake) Internalize(_ context.Context, args sdk.InternalizeActionArgs) er
 func (f *Fake) BalanceSats(context.Context) (uint64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.balanceCalls++
 	return f.Balance, nil
 }
 

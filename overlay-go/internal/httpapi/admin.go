@@ -34,11 +34,11 @@ type OutputBeefWhereFunc func(ctx context.Context, txid string, vout uint32, acc
 // registryTxNotFound is shared with overlay/src/index.ts.
 const registryTxNotFound = "registry tx not in overlay storage"
 
-// registerAdminRoutes wires the KYC registry routes (A1.5: same URLs, tm_mandala_kyc). /admin/registry is gated;
-// its BEEF recovery route is public.
-func registerAdminRoutes(f *fiber.App, store AdminStore, beefWhere OutputBeefWhereFunc, adminToken string) {
+// registerAdminRoutes wires the KYC registry routes (A1.5: same URLs, tm_mandala_kyc). /admin/registry is behind
+// adminGate (AdminAuthMiddleware); its BEEF recovery route is public.
+func registerAdminRoutes(f *fiber.App, store AdminStore, beefWhere OutputBeefWhereFunc, adminGate fiber.Handler) {
 	f.Get("/admin/registry/beef/:txid", beefWhereHandler(beefWhere, isKYCTopic, registryTxNotFound))
-	f.Get("/admin/registry", AdminAuthMiddleware(adminToken), registryHandler(store))
+	f.Get("/admin/registry", adminGate, registryHandler(store))
 }
 
 func isKYCTopic(topic string) bool { return topic == mandala.KYCTopic }
@@ -60,9 +60,9 @@ func registryHandler(store AdminStore) fiber.Handler {
 	}
 }
 
-// registerAdmissionRoute wires GET /admin/admission/:txid, gated like /admin/registry (bearer + narrowed CORS).
-func registerAdmissionRoute(f *fiber.App, rec AdmissionRecorder, proof AppliedAdmissionProof, signer mandala.AdmissionSigner, adminToken string) {
-	f.Get("/admin/admission/:txid", AdminAuthMiddleware(adminToken), admissionHandler(rec, proof, signer))
+// registerAdmissionRoute wires GET /admin/admission/:txid, gated like /admin/registry (adminGate + narrowed CORS).
+func registerAdmissionRoute(f *fiber.App, rec AdmissionRecorder, proof AppliedAdmissionProof, signer mandala.AdmissionSigner, adminGate fiber.Handler) {
+	f.Get("/admin/admission/:txid", adminGate, admissionHandler(rec, proof, signer))
 }
 
 // txid64Hex matches the only txid shape this API accepts, after lowercasing.

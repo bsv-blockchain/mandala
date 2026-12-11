@@ -224,6 +224,35 @@ func TestCheckAuthorityStep6Commitments(t *testing.T) {
 	}
 }
 
+// S18: a token's authority stays with the identity that holds it (by induction, its deployer): an
+// authority output owned by another key is refused even when that key is a trusted issuer, and a
+// transaction creates at most one authority output per token, so there is one live authority.
+func TestCheckAuthorityAuthorityStaysWithOneHolder(t *testing.T) {
+	issuer, other := mt.Issuer.Identity, mt.Receiver.Identity
+	both := map[string]bool{issuer: true, other: true}
+	authIn := []brc162.Input{acIn(0, acTokA, 0)}
+	byOther := []VerifiedOwner{{Index: 0, TokenID: acTokA, Role: brc162.RoleAuthority, IdentityKey: other, Prover: issuer}}
+	_, err := acCase{outs: []brc162.Output{acAuthority(0, acTokA, nil)}, ins: authIn, owners: byOther, trusted: both}.run(t)
+	requireReject(t, err, CodeAuthority, "output 0: authority of token "+acTokA+" must stay with its holder "+issuer+", not "+other)
+
+	_, err = acCase{outs: []brc162.Output{acAuthority(0, acTokA, nil)}, ins: append(authIn, acIn(1, acTokA, 0)),
+		inputOwners: map[uint32]string{0: issuer, 1: other}, trusted: both}.run(t)
+	requireReject(t, err, CodeAuthority, "input 1: authority of token "+acTokA+" must stay with its holder "+issuer+", not "+other)
+
+	_, err = acCase{outs: []brc162.Output{acAuthority(0, acTokA, nil), acAuthority(1, acTokA, nil)}, ins: authIn}.run(t)
+	requireReject(t, err, CodeAuthority, "token "+acTokA+": more than one authority output")
+
+	// the holder's own key in another spelling, proved by another trusted issuer, and two inputs it holds (a merge)
+	upper := []VerifiedOwner{{Index: 0, TokenID: acTokA, Role: brc162.RoleAuthority, IdentityKey: strings.ToUpper(issuer), Prover: other}}
+	merge := acCase{outs: []brc162.Output{acAuthority(0, acTokA, nil)}, ins: append(authIn, acIn(1, acTokA, 0)), owners: upper, trusted: both}
+	if _, err := merge.run(t); err != nil {
+		t.Fatalf("the holder re-creating its authority: %v", err)
+	}
+	// a registry authority is held the same way
+	_, err = acCase{outs: []brc162.Output{acAuthority(0, acTokA, nil)}, ins: authIn, owners: byOther, trusted: both, registry: true}.run(t)
+	requireReject(t, err, CodeAuthority, "output 0: authority of token "+acTokA+" must stay with its holder "+issuer+", not "+other)
+}
+
 func TestCheckAuthorityStep7Registry(t *testing.T) {
 	admit := acDetails(t, brc162.CborMap{"kind": "admitIdentity", "identityKey": dtKey(t, mt.Holder)})
 	authIn := []brc162.Input{acIn(0, acTokA, 0)}
@@ -313,7 +342,7 @@ func TestIssueBeyondStorageRangeRefused(t *testing.T) {
 	authIn := acIn(0, acTokA, 0)
 	outs, env := acCommit(t, "issue")
 	_, err := acCase{outs: append(outs, acValue(1, acTokA, 2)), ins: []brc162.Input{authIn}, env: env, store: acNearMax(t, 1)}.run(t)
-	// ERR_SHAPE is a final verdict (HTTP 400, persisted and replayed by payload hash).
+	// ERR_SHAPE, Live (S11): answered 400 but not persisted, since it reads the supply.
 	requireReject(t, err, CodeShape, "token "+acTokA+": amount aggregate exceeds storage range")
 	if _, err := (acCase{outs: append(outs, acValue(1, acTokA, 1)), ins: []brc162.Input{authIn}, env: env, store: acNearMax(t, 1)}).run(t); err != nil {
 		t.Fatalf("an issue up to exactly 10^34-1: %v", err)
@@ -401,5 +430,25 @@ func TestCheckAuthorityResult(t *testing.T) {
 	}
 	if _, err := ReadAssetState(context.Background(), newMemStore(), acTokA); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// S17 follow-up: a target that is both frozen and evicted (a freeze of a reissued outpoint admitted
+// before that freeze was refused) cannot be reissued again. Live: a refold can un-evict it.
+func TestCheckAuthorityReissueOfAnEvictedTargetRefused(t *testing.T) {
+	target := strings.Repeat("ab", 32) + ".0"
+	reissue := acDetails(t, brc162.CborMap{"kind": "reissue", "outpoint": dtOutpoint36(0xab, 0), "recipient": dtKey(t, mt.Holder)})
+	env := acEnv(AdminEntry{Index: 0, Details: hex.EncodeToString(reissue)})
+	s := newMemStore()
+	st := DefaultAssetState(acTokA, nil)
+	st.FrozenOutpoints = []FrozenRef{{Outpoint: target, Amount: amt(30), Owner: mt.Rogue.Identity}}
+	st.EvictedOutpoints = []string{strings.ToUpper(target[:64]) + ".0"}
+	s.putState(st)
+	outs := []brc162.Output{acAuthority(0, acTokA, reissue), acValue(1, acTokA, 30)}
+	owners := acOwnedBy(outs, mt.Issuer.Identity, mt.Issuer.Identity)
+	owners[1].IdentityKey = mt.Holder.Identity
+	_, err := acCase{outs: outs, owners: owners, ins: []brc162.Input{acIn(0, acTokA, 0)}, env: env, store: s}.run(t)
+	if rej := requireReject(t, err, CodeShape, "token "+acTokA+": reissue target was already reissued"); !rej.Live {
+		t.Fatal("the refusal reads the asset state and must be Live")
 	}
 }

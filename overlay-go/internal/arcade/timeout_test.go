@@ -77,7 +77,7 @@ func TestBroadcastFailureClassification(t *testing.T) {
 		definite bool
 	}{
 		{"terminal status on 200", 200, `{"txStatus":"REJECTED","extraInfo":"bad script"}`, true},
-		{"double spend on 200", 200, `{"txStatus":"DOUBLE_SPEND_ATTEMPTED"}`, true},
+		{"invalid on 200", 200, `{"txStatus":"INVALID"}`, true},
 		{"4xx", 422, `{"detail":"malformed"}`, true},
 		{"5xx", 503, `{"detail":"busy"}`, false},
 		{"gateway timeout", 504, ``, false},

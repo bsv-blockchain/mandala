@@ -473,8 +473,8 @@ func TestRateLimitSkipsInvalidProxyHeaderEntries(t *testing.T) {
 func TestAdminRoutesAreLimitedAndBounded(t *testing.T) {
 	lim := DefaultLimits()
 	lim.AdminPerMinute = 1
-	app := newServer(&stubSubmitter{}, nil, &stubAdminStore{}, nil, WithLimits(lim))
-	if resp := doRequest(t, app, httptest.NewRequest(http.MethodGet, "/admin/registry", nil)); resp.StatusCode != http.StatusOK {
+	app := newServer(&stubSubmitter{}, nil, &stubAdminStore{}, nil, WithLimits(lim), withTestAdmin())
+	if resp := doRequest(t, app, adminGet("/admin/registry")); resp.StatusCode != http.StatusOK {
 		t.Fatalf("first = %d", resp.StatusCode)
 	}
 	if resp := doRequest(t, app, httptest.NewRequest(http.MethodGet, "/admin/tokens", nil)); resp.StatusCode != http.StatusTooManyRequests {
@@ -482,8 +482,8 @@ func TestAdminRoutesAreLimitedAndBounded(t *testing.T) {
 	}
 
 	l := &deadlineLinkage{}
-	app = newServer(&stubSubmitter{}, nil, nil, nil, WithActivity(l, func(context.Context, []string) (map[string]string, error) { return nil, nil }))
-	if resp := doRequest(t, app, httptest.NewRequest(http.MethodGet, "/admin/activity", nil)); resp.StatusCode != http.StatusOK {
+	app = newServer(&stubSubmitter{}, nil, nil, nil, WithActivity(l, func(context.Context, []string) (map[string]string, error) { return nil, nil }), withTestAdmin())
+	if resp := doRequest(t, app, adminGet("/admin/activity")); resp.StatusCode != http.StatusOK {
 		t.Fatalf("activity = %d", resp.StatusCode)
 	}
 	if !l.hadDeadline {

@@ -28,7 +28,7 @@ import (
 	"github.com/sirdeggen/mandala/fuelkeeper/internal/store"
 )
 
-const testAsset = "abababababababababababababababababababababababababababababababab.0"
+const testAsset = "abababababababababababababababababababababababababababababababab_0"
 
 // Canonical txids and outpoints: the API refuses any other shape (ERR_SHAPE).
 var (
@@ -123,20 +123,21 @@ type harness struct {
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	vars := map[string]string{
-		"ISSUER_ROOT_KEY":      "dc745c57de627a6d3a3ca549e0f9fb6b8f779108a1fe6fe290cc4df3461125d6",
-		"FK_API_KEY":           "0123456789abcdef0123456789abcdef",
-		"FK_STORAGE_CONFIG":    "x",
-		"FK_NETWORK":           "test",
-		"FUEL_ASSET_IDS":       testAsset,
-		"FK_POOL_TARGET":       "100",
-		"FK_LOW_WATER_PERCENT": "60",
+		"FK_FUEL_ROOT_KEY":       "dc745c57de627a6d3a3ca549e0f9fb6b8f779108a1fe6fe290cc4df3461125d6",
+		"FK_ISSUER_IDENTITY_KEY": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+		"FK_API_KEY":             "0123456789abcdef0123456789abcdef",
+		"FK_STORAGE_CONFIG":      "x",
+		"FK_NETWORK":             "test",
+		"FUEL_ASSET_IDS":         testAsset,
+		"FK_POOL_TARGET":         "100",
+		"FK_LOW_WATER_PERCENT":   "60",
 	}
 	cfg, err := config.Load(func(k string) string { return vars[k] })
 	require.NoError(t, err)
 
-	issuer, err := ec.PrivateKeyFromHex(cfg.IssuerRootKeyHex)
+	fuelKey, err := ec.PrivateKeyFromHex(cfg.FuelRootKeyHex)
 	require.NoError(t, err)
-	src := fuel.NewFake(issuer)
+	src := fuel.NewFake(fuelKey)
 
 	now := time.Unix(1_758_500_000, 0)
 	st, err := store.Open("sqlite", filepath.Join(t.TempDir(), "fk.sqlite"), func() time.Time { return now })
@@ -165,7 +166,7 @@ func (h *harness) seedReserved(outpoint, requestID, requester string) {
 	ok, err := h.st.Claim(ctx, cand, requestID, requester, testAsset, 0, 60)
 	require.NoError(h.t, err)
 	require.True(h.t, ok)
-	_, err = h.st.Commit(ctx, requestID, []store.CommitPair{{Outpoint: outpoint, FeeScript: "cc", KeyID: "kid", FeeAmount: "20"}}, 600)
+	_, err = h.st.Commit(ctx, requestID, []store.CommitPair{{Outpoint: outpoint, FeeScript: "cc", FeePrefix: "pre", FeeSuffix: "suf", FeeAmount: "20"}}, 600)
 	require.NoError(h.t, err)
 }
 
@@ -270,7 +271,8 @@ func TestDraft_ResponseHasExactSpecFieldNames(t *testing.T) {
 		DraftTx: "aa", FuelBeef: "bb",
 		Pairs: []draft.Pair{{
 			Vin: 0, Vout: 0, FuelOutpoint: "txid.0", FuelSatoshis: 200,
-			KeyID: "fee-txid.0", Counterparty: "cp", FeeScript: "cc", FeeAmount: "20",
+			ProtocolID: [2]any{2, "p color x"}, KeyID: "color", DerivationPrefix: "pre", DerivationSuffix: "suf",
+			Counterparty: "cp", FeeScript: "cc", FeeAmount: "20",
 		}},
 	}
 	rec := h.do("POST", "/draft", draft.Request{AssetID: testAsset}, h.apiKey)
@@ -285,7 +287,7 @@ func TestDraft_ResponseHasExactSpecFieldNames(t *testing.T) {
 	require.Len(t, pairs, 1)
 	p, ok := pairs[0].(map[string]any)
 	require.True(t, ok)
-	for _, k := range []string{"vin", "vout", "fuelOutpoint", "fuelSatoshis", "keyID", "counterparty", "feeScript", "feeAmount"} {
+	for _, k := range []string{"vin", "vout", "fuelOutpoint", "fuelSatoshis", "protocolID", "keyID", "derivationPrefix", "derivationSuffix", "counterparty", "feeScript", "feeAmount"} {
 		require.Contains(t, p, k)
 	}
 }
@@ -454,6 +456,44 @@ func TestSettle_InvalidMapsTo400Final(t *testing.T) {
 	require.Contains(t, logs.String(), `"level":"ERROR"`)
 }
 
+// A settle refused because the overlay has not admitted the tx is a typed
+// 409, not a 503 or a final 400: the overlay may admit it later, and sweeper
+// rule 4 owns the stuck case.
+func TestSettle_NotAdmittedMapsTo409(t *testing.T) {
+	h := newHarness(t)
+	h.settler.err = fmt.Errorf("settle: %w", &settle.NotAdmittedError{Txid: txid1, Status: 404})
+	rec := h.do("POST", "/settle", map[string]any{"txid": txid1, "atomicBeef": "aa"}, h.apiKey)
+	require.Equal(t, 409, rec.Code)
+	m := decodeMap(t, rec)
+	require.Equal(t, "error", m["status"])
+	require.Equal(t, "ERR_SETTLE_NOT_ADMITTED", m["code"])
+	require.Equal(t, true, m["retryable"])
+}
+
+// An eviction or a final refusal by the overlay is a 409 nobody should retry,
+// and the message carries the overlay's status.
+func TestSettle_FinalNotAdmittedIsNotRetryable(t *testing.T) {
+	h := newHarness(t)
+	h.settler.err = fmt.Errorf("settle: %w", &settle.NotAdmittedError{Txid: txid1, Status: 410, Final: true})
+	rec := h.do("POST", "/settle", map[string]any{"txid": txid1, "atomicBeef": "aa"}, h.apiKey)
+	require.Equal(t, 409, rec.Code)
+	m := decodeMap(t, rec)
+	require.Equal(t, "ERR_SETTLE_NOT_ADMITTED", m["code"])
+	require.Equal(t, false, m["retryable"])
+	require.Contains(t, m["description"], "HTTP 410")
+}
+
+// A failed admission lookup (wrong admin token, overlay outage) says nothing
+// about the tx: 503, retryable, logged as an error.
+func TestSettle_AdmissionLookupFailureIs503(t *testing.T) {
+	h := newHarness(t)
+	h.settler.err = fmt.Errorf("%w: overlay answered HTTP 401", settle.ErrAdmissionLookup)
+	rec := h.do("POST", "/settle", map[string]any{"txid": txid1, "atomicBeef": "aa"}, h.apiKey)
+	require.Equal(t, 503, rec.Code)
+	m := decodeMap(t, rec)
+	require.Equal(t, true, m["retryable"])
+}
+
 // ---------------------------------------------------------------------------
 // GET /health
 
@@ -589,6 +629,30 @@ func TestHealth_CachesListingAndCountsFor10s(t *testing.T) {
 	require.Equal(t, 2, h.src.ListProvenCalls(), "refreshed after 10 s")
 	require.Equal(t, float64(2), m["provenFuel"])
 	require.Equal(t, float64(1), m["pool"].(map[string]any)["reserved"])
+}
+
+// /health counts the pool without building fuel BEEF (CountProven, not
+// ListProven), and reuses the wallet balance for 10 s like the listing.
+func TestHealth_CountsPoolAndCachesBalance(t *testing.T) {
+	h := newHarness(t)
+	h.src.AddFuel(t, h.cfg.Denomination)
+	h.src.Balance = 500
+	rec := h.do("GET", "/health", nil, "")
+	m := decodeMap(t, rec)
+	require.Equal(t, float64(500), m["issuerBsvSats"])
+	require.Equal(t, 1, h.src.CountProvenCalls(), "the pool is counted, not listed")
+	require.Equal(t, 1, h.src.BalanceCalls())
+
+	h.src.Balance = 600
+	h.clock.add(healthCacheTTL - time.Second)
+	m = decodeMap(t, h.do("GET", "/health", nil, ""))
+	require.Equal(t, 1, h.src.BalanceCalls(), "the second call within 10 s hits the cache")
+	require.Equal(t, float64(500), m["issuerBsvSats"])
+
+	h.clock.add(time.Second)
+	m = decodeMap(t, h.do("GET", "/health", nil, ""))
+	require.Equal(t, 2, h.src.BalanceCalls(), "refreshed after 10 s")
+	require.Equal(t, float64(600), m["issuerBsvSats"])
 }
 
 // A failed listing is not cached: the next probe retries at once.

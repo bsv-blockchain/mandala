@@ -276,7 +276,9 @@ func TestSubmit_KYCOnlySubmitIsNeitherSignedNorRecorded(t *testing.T) {
 	}
 }
 
-func TestSubmit_ProvisionalAndFinalRecordsCarryTheRestoreSnapshot(t *testing.T) {
+// The provisional write makes the snapshot durable; the final write, which always follows one, leaves it alone
+// (re-merging it would cost the store a read per admission).
+func TestSubmit_ProvisionalRecordCarriesTheRestoreSnapshot(t *testing.T) {
 	beef, txid := submitBeef(t, 0x13)
 	restore := &mandala.RestoreSnapshot{SpentOutpoints: []string{strings.Repeat("cd", 32) + ".1"}}
 	comp := &stubCompensation{restore: restore}
@@ -293,8 +295,8 @@ func TestSubmit_ProvisionalAndFinalRecordsCarryTheRestoreSnapshot(t *testing.T) 
 	if len(rec.provisional) != 1 || !rec.provisional[0].Pending || rec.provisional[0].Txid != txid || rec.provisional[0].Restore != restore {
 		t.Fatalf("provisional = %+v, want one pending write carrying the snapshot", rec.provisional)
 	}
-	if len(rec.recorded) != 1 || rec.recorded[0].Restore != restore || rec.recorded[0].Pending {
-		t.Fatalf("finalize = %+v, want the snapshot kept on the final record", rec.recorded)
+	if len(rec.recorded) != 1 || rec.recorded[0].Restore != nil || rec.recorded[0].Pending {
+		t.Fatalf("finalize = %+v, want one final write that leaves the stored snapshot alone", rec.recorded)
 	}
 }
 
@@ -668,9 +670,9 @@ func TestAdmissionEndpoint_ReturnsThePerTopicMap(t *testing.T) {
 		},
 		AdmissionIdentityKey: ident, At: "2026-10-05T01:02:03.000Z",
 	}}
-	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithAdmissionSigner(signer), WithAdmissionStore(rec, nil))
+	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithAdmissionSigner(signer), WithAdmissionStore(rec, nil), withTestAdmin())
 
-	resp := doRequest(t, app, admissionReq(vectorTxid, ""))
+	resp := doRequest(t, app, admissionReq(vectorTxid, testAdminToken))
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d", resp.StatusCode)
 	}
@@ -692,9 +694,9 @@ func TestAdmissionEndpoint_ReturnsThePerTopicMap(t *testing.T) {
 
 func TestAdmissionEndpoint_ReSignsFromTheAppliedProof(t *testing.T) {
 	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithAdmissionSigner(testSigner(t)),
-		WithAdmissionStore(&stubAdmissionStore{}, proofOf(map[string][]uint32{testTopicA: {2, 0}, mandala.KYCTopic: {0}, mandala.MandalaTopic: {}})))
+		WithAdmissionStore(&stubAdmissionStore{}, proofOf(map[string][]uint32{testTopicA: {2, 0}, mandala.KYCTopic: {0}, mandala.MandalaTopic: {}})), withTestAdmin())
 
-	resp := doRequest(t, app, admissionReq(vectorTxid, ""))
+	resp := doRequest(t, app, admissionReq(vectorTxid, testAdminToken))
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d", resp.StatusCode)
 	}
@@ -716,8 +718,8 @@ func TestAdmissionEndpoint_ReSignsFromTheAppliedProof(t *testing.T) {
 
 func TestAdmissionEndpoint_410ForAnEvictedTxid(t *testing.T) {
 	rec := &stubAdmissionStore{record: &mandala.AdmissionRecord{Txid: vectorTxid, EvictedAt: "2026-10-05T00:00:00.000Z"}}
-	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithAdmissionStore(rec, proofOf(map[string][]uint32{testTopicA: {0}})))
-	resp := doRequest(t, app, admissionReq(vectorTxid, ""))
+	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithAdmissionStore(rec, proofOf(map[string][]uint32{testTopicA: {0}})), withTestAdmin())
+	resp := doRequest(t, app, admissionReq(vectorTxid, testAdminToken))
 	if body := decodeJSON(t, resp); resp.StatusCode != http.StatusGone || body["code"] != CodeEvicted {
 		t.Fatalf("%d %v", resp.StatusCode, body)
 	}
@@ -728,21 +730,21 @@ func TestAdmissionEndpoint_RefusalIsGatedOnThePayloadHash(t *testing.T) {
 		Txid: vectorTxid, RefusedCode: CodeConservation, RefusedDescription: "token x_0: value in 1 != value out 2 without an authority",
 		RefusedPayloadHash: emptyPayloadHash(), RefusedTopic: testTopicA,
 	}}
-	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithAdmissionStore(rec, proofOf(nil)))
+	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithAdmissionStore(rec, proofOf(nil)), withTestAdmin())
 
-	resp := doRequest(t, app, admissionReq(vectorTxid+"?payloadHash="+strings.ToUpper(emptyPayloadHash()), ""))
+	resp := doRequest(t, app, admissionReq(vectorTxid+"?payloadHash="+strings.ToUpper(emptyPayloadHash()), testAdminToken))
 	if body := decodeJSON(t, resp); resp.StatusCode != 400 || body["code"] != CodeConservation {
 		t.Fatalf("matching hash: %d %v", resp.StatusCode, body)
 	}
-	resp = doRequest(t, app, admissionReq(vectorTxid, ""))
+	resp = doRequest(t, app, admissionReq(vectorTxid, testAdminToken))
 	if body := decodeJSON(t, resp); resp.StatusCode != 404 || body["message"] != "no admission on record for "+vectorTxid {
 		t.Fatalf("no hash: %d %v", resp.StatusCode, body)
 	}
 }
 
 func TestAdmissionEndpoint_MalformedTxidIs400ErrShape(t *testing.T) {
-	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithAdmissionStore(&stubAdmissionStore{}, nil))
-	resp := doRequest(t, app, admissionReq("abc", ""))
+	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithAdmissionStore(&stubAdmissionStore{}, nil), withTestAdmin())
+	resp := doRequest(t, app, admissionReq("abc", testAdminToken))
 	body := decodeJSON(t, resp)
 	if resp.StatusCode != 400 || body["code"] != CodeShape || body["description"] != "invalid txid: expected 64 hex characters, got 3" {
 		t.Fatalf("%d %v", resp.StatusCode, body)
@@ -751,8 +753,8 @@ func TestAdmissionEndpoint_MalformedTxidIs400ErrShape(t *testing.T) {
 
 func TestAdmissionEndpoint_TxidIsLowercased(t *testing.T) {
 	rec := &stubAdmissionStore{}
-	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithAdmissionStore(rec, nil))
-	resp := doRequest(t, app, admissionReq(strings.ToUpper(vectorTxid), ""))
+	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithAdmissionStore(rec, nil), withTestAdmin())
+	resp := doRequest(t, app, admissionReq(strings.ToUpper(vectorTxid), testAdminToken))
 	if body := decodeJSON(t, resp); resp.StatusCode != 404 || body["message"] != "no admission on record for "+vectorTxid {
 		t.Fatalf("%d %v", resp.StatusCode, body)
 	}
@@ -763,8 +765,8 @@ func TestAdmissionEndpoint_TxidIsLowercased(t *testing.T) {
 
 func TestAdmissionEndpoint_EmptyAdmittedSetIs404NotA200(t *testing.T) {
 	app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithAdmissionSigner(testSigner(t)),
-		WithAdmissionStore(&stubAdmissionStore{}, proofOf(map[string][]uint32{testTopicA: {}})))
-	if resp := doRequest(t, app, admissionReq(vectorTxid, "")); resp.StatusCode != http.StatusNotFound {
+		WithAdmissionStore(&stubAdmissionStore{}, proofOf(map[string][]uint32{testTopicA: {}})), withTestAdmin())
+	if resp := doRequest(t, app, admissionReq(vectorTxid, testAdminToken)); resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404", resp.StatusCode)
 	}
 }
@@ -807,5 +809,35 @@ func TestAdmissionEndpoint_UsesNarrowedCORS(t *testing.T) {
 	resp := doRequest(t, app, req)
 	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "" {
 		t.Fatalf("Access-Control-Allow-Origin = %q, want it withheld from a non-console origin", got)
+	}
+}
+
+// S18 review P2-6: a refusal persisted before S11 with a code a Live refusal can carry may be a
+// poisoned child-before-parent verdict, so it is re-evaluated instead of replayed; one persisted
+// since (marked RefusedStateFree) replays.
+func TestSubmit_PreUpgradeLiveCapableRefusalIsReEvaluated(t *testing.T) {
+	beef, txid := submitBeef(t, 0x1b)
+	for _, c := range []struct {
+		code      string
+		stateFree bool
+		replay    bool
+	}{
+		{CodeConservation, false, false},
+		{CodeAuthority, false, false},
+		{CodeShape, false, false},
+		{CodeLinkage, false, true},
+		{CodeConservation, true, true},
+		{CodeShape, true, true},
+	} {
+		rec := &stubAdmissionStore{record: &mandala.AdmissionRecord{
+			Txid: txid, RefusedCode: c.code, RefusedDescription: "r", RefusedPayloadHash: emptyPayloadHash(), RefusedTopic: testTopicA,
+			RefusedStateFree: c.stateFree,
+		}}
+		stub := &stubSubmitter{steak: overlay.Steak{testTopicA: {OutputsToAdmit: []uint32{0}}}}
+		app := newServer(stub, nil, nil, nil, WithAdmissionSigner(testSigner(t)), WithAdmissionStore(rec, proofOf(nil)))
+		resp := doRequest(t, app, submitBeefReq(beef))
+		if replayed := resp.StatusCode == http.StatusBadRequest && stub.gotCtx == nil; replayed != c.replay {
+			t.Fatalf("%s stateFree=%v: status %d, reached Submit %v; want replay=%v", c.code, c.stateFree, resp.StatusCode, stub.gotCtx != nil, c.replay)
+		}
 	}
 }

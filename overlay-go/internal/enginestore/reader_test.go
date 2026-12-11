@@ -78,7 +78,7 @@ func TestFindAdmittedOutputFailsClosedOnACorruptBEEF(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, beef := range map[string][]byte{"garbage": {0x01, 0x02, 0x03}, "empty": {}} {
-		if _, err := st.outputs.UpdateOne(ctx, bson.D{{Key: "txid", Value: txid.String()}},
+		if _, err := st.beefs.UpdateOne(ctx, bson.D{{Key: "_id", Value: txid.String()}},
 			bson.D{{Key: "$set", Value: bson.D{{Key: "beef", Value: beef}}}}); err != nil {
 			t.Fatal(err)
 		}
@@ -120,7 +120,7 @@ func TestAdmittedOutputStateReadsSpentOutputsAndTheirSpender(t *testing.T) {
 			t.Fatalf("%s: %x %v %q %v %v, want absent", name, s, spent, by, found, err)
 		}
 	}
-	if _, err := st.outputs.UpdateOne(ctx, bson.D{{Key: "txid", Value: txid.String()}, {Key: "outputIndex", Value: 1}},
+	if _, err := st.beefs.UpdateOne(ctx, bson.D{{Key: "_id", Value: txid.String()}},
 		bson.D{{Key: "$set", Value: bson.D{{Key: "beef", Value: []byte{0x01, 0x02}}}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -292,4 +292,28 @@ func TestOutputBeefWhereChoosesTheAcceptedTopic(t *testing.T) {
 	if _, topic, found, err := st.OutputBeefWhere(ctx, txid.String(), 0, mandala.IsTokenTopic); err != nil || !found || topic != tokenTopicA {
 		t.Fatalf("a spent output is still served: %q %v %v", topic, found, err)
 	}
+}
+
+// HasEngineFootprint (eviction's test of a record-only spender) and UnmarkSpentBySpendTxid filter outputs on
+// {spendTxid} alone; a sparse index keeps that off a collection scan under the eviction's exclusive hold.
+func TestNewStoreIndexesOutputsBySpendTxid(t *testing.T) {
+	ctx := context.Background()
+	st := readerStore(t)
+	cur, err := st.outputs.Indexes().List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var specs []struct {
+		Key    bson.D `bson:"key"`
+		Sparse bool   `bson:"sparse"`
+	}
+	if err := cur.All(ctx, &specs); err != nil {
+		t.Fatal(err)
+	}
+	for _, spec := range specs {
+		if len(spec.Key) == 1 && spec.Key[0].Key == "spendTxid" && spec.Sparse {
+			return
+		}
+	}
+	t.Fatalf("no sparse {spendTxid: 1} index on engineOutputs: %+v", specs)
 }

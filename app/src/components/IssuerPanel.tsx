@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
-import { Hash, Utils } from '@bsv/sdk'
 import { useAdminAssets } from '../hooks/useAdminAssets'
 import { useIssuerMutations } from '../hooks/useIssuerMutations'
 import { useTreasuryBalances } from '../hooks/useTreasuryBalances'
@@ -25,9 +24,10 @@ export default function IssuerPanel({ assetId: controlledAssetId }: IssuerPanelP
   const [redeemAsset, setRedeemAsset] = useState('')
   const [redeemAmount, setRedeemAmount] = useState('')
 
-  // Deposit reference backing an issuance. Hashed client-side (sha256) before
-  // it leaves the panel, so the bank record stays off-chain while the issue
-  // commits to it as `bankRef` (R12 "commits a hash of the deposit record").
+  // Deposit reference backing an issuance. The issue mutation digests it with
+  // the issuer's wallet (bankRefDigest, an HMAC) before anything leaves the
+  // app, so the bank record stays off-chain and a short reference cannot be
+  // brute-forced from the on-chain `bankRef` (R12, S15).
   const [issueRef, setIssueRef] = useState('')
   // Settlement note is display-only (not passed to any core function).
   const [redeemNote, setRedeemNote] = useState('')
@@ -73,11 +73,10 @@ export default function IssuerPanel({ assetId: controlledAssetId }: IssuerPanelP
       return
     }
     const ref = issueRef.trim()
-    const depositHash = ref === '' ? undefined : Utils.toHex(Hash.sha256(Utils.toArray(ref, 'utf8')))
+    const depositRef = ref === '' ? undefined : ref
     const gate = guardIssueSubmit({
       assetId: asset.assetId,
       amount,
-      bankRef: depositHash,
       walletReady: true
     })
     if (!gate.ok) {
@@ -86,7 +85,7 @@ export default function IssuerPanel({ assetId: controlledAssetId }: IssuerPanelP
     }
     issueStartedRef.current = true
     issue.mutate(
-      { asset, amount, depositHash },
+      { asset, amount, depositRef },
       {
         onSuccess: () => { setIssueAmount(''); setIssueRef('') },
         onSettled: () => { issueStartedRef.current = false }

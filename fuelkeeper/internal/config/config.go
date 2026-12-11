@@ -6,17 +6,27 @@ package config
 import (
 	"encoding/hex"
 	"fmt"
-	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/defs"
+
+	"github.com/sirdeggen/mandala/fuelkeeper/internal/token"
 )
 
 // Config is the fully validated process configuration.
 type Config struct {
-	IssuerRootKeyHex string
-	Network          defs.BSVNetwork
+	// FuelRootKeyHex is the root key of the keeper's own wallet: it owns the
+	// fuel pool, signs fuel inputs and holds the fee outputs /settle credits.
+	// It is never the token issuer's key (Load refuses that).
+	FuelRootKeyHex string
+	// IssuerIdentityKey is the token issuer's identity PUBLIC key, canonical
+	// lowercase compressed hex. The keeper only compares the overlay's
+	// issuerIdentityKey against it; it never needs the issuer's private key.
+	IssuerIdentityKey string
+	Network           defs.BSVNetwork
 
 	APIPort     int
 	APIKey      string
@@ -35,6 +45,14 @@ type Config struct {
 	MaxOutstanding      int
 	DailyPairs          int
 	PairsPerMinute      int
+	// GlobalDailyPairs caps pairs over 24 h across every requester. The fuel
+	// is a bearer instrument and any fresh keypair passes the signed-request
+	// check, so per-requester quotas alone do not bound a sybil drain.
+	GlobalDailyPairs int
+	// RequesterAllowlist, when non-empty, is the only requesters (canonical
+	// lowercase compressed keys) that may draft: a stand-in for the overlay
+	// registry gate the design assumed and that was never built.
+	RequesterAllowlist []string
 
 	OverlayURL        string
 	OverlayAdminToken string
@@ -55,7 +73,11 @@ type Config struct {
 	WoCAPIKey string // optional; enables the WhatsOnChain IsUtxo chain check
 }
 
-var assetIDRe = regexp.MustCompile(`^[0-9a-f]{64}\.[0-9]+$`)
+// AllowsRequester reports whether requester (canonical lowercase compressed
+// hex) may draft: anyone when RequesterAllowlist is empty.
+func (c Config) AllowsRequester(requester string) bool {
+	return len(c.RequesterAllowlist) == 0 || slices.Contains(c.RequesterAllowlist, requester)
+}
 
 // AllowsAsset reports whether assetId is on the operator allowlist (§2.1).
 func (c Config) AllowsAsset(assetID string) bool {
@@ -73,9 +95,31 @@ func Load(getenv func(string) string) (Config, error) {
 	var errs []string
 	fail := func(f string, a ...any) { errs = append(errs, fmt.Sprintf(f, a...)) }
 
-	c.IssuerRootKeyHex = strings.TrimSpace(getenv("ISSUER_ROOT_KEY"))
-	if b, err := hex.DecodeString(c.IssuerRootKeyHex); err != nil || len(b) != 32 {
-		fail("ISSUER_ROOT_KEY must be 32 bytes hex")
+	// The keeper used to run on ISSUER_ROOT_KEY. A deployment that still sets
+	// it is refused rather than silently ignored: the issuer key must not be
+	// in this process's environment at all.
+	if strings.TrimSpace(getenv("ISSUER_ROOT_KEY")) != "" {
+		fail("ISSUER_ROOT_KEY must not be set: the keeper runs on its own FK_FUEL_ROOT_KEY and takes only the issuer's public FK_ISSUER_IDENTITY_KEY")
+	}
+	var fuelPub *ec.PublicKey
+	c.FuelRootKeyHex = strings.TrimSpace(getenv("FK_FUEL_ROOT_KEY"))
+	if b, err := hex.DecodeString(c.FuelRootKeyHex); err != nil || len(b) != 32 {
+		fail("FK_FUEL_ROOT_KEY must be 32 bytes hex")
+	} else if k, err := ec.PrivateKeyFromHex(c.FuelRootKeyHex); err != nil {
+		fail("FK_FUEL_ROOT_KEY: %v", err)
+	} else {
+		fuelPub = k.PubKey()
+	}
+	issuerRaw := strings.TrimSpace(getenv("FK_ISSUER_IDENTITY_KEY"))
+	if b, err := hex.DecodeString(issuerRaw); err != nil || len(b) != 33 {
+		fail("FK_ISSUER_IDENTITY_KEY must be a 33-byte compressed public key, hex")
+	} else if pub, err := ec.PublicKeyFromBytes(b); err != nil {
+		fail("FK_ISSUER_IDENTITY_KEY is not a valid public key: %v", err)
+	} else {
+		c.IssuerIdentityKey = pub.ToDERHex()
+		if fuelPub != nil && fuelPub.ToDERHex() == c.IssuerIdentityKey {
+			fail("FK_FUEL_ROOT_KEY is the issuer's key (its identity equals FK_ISSUER_IDENTITY_KEY): give the keeper a fuel-only key")
+		}
 	}
 	c.APIKey = getenv("FK_API_KEY")
 	if len(c.APIKey) < 32 {
@@ -127,8 +171,8 @@ func Load(getenv func(string) string) (Config, error) {
 		if a == "" {
 			continue
 		}
-		if !assetIDRe.MatchString(a) {
-			fail("FUEL_ASSET_IDS: %q is not <64 hex>.<vout>", a)
+		if !token.ValidAssetID(a) {
+			fail("FUEL_ASSET_IDS: %q is not a 1Color token id <64 lowercase hex txid>_0", a)
 			continue
 		}
 		c.AssetIDs = append(c.AssetIDs, a)
@@ -136,8 +180,27 @@ func Load(getenv func(string) string) (Config, error) {
 	c.MaxOutstanding = intOr(getenv, "FUEL_MAX_OUTSTANDING", 2, &errs)
 	c.DailyPairs = intOr(getenv, "FUEL_DAILY_PAIRS", 20, &errs)
 	c.PairsPerMinute = intOr(getenv, "FUEL_PAIRS_PER_MIN", 60, &errs)
+	c.GlobalDailyPairs = intOr(getenv, "FUEL_GLOBAL_DAILY_PAIRS", 2000, &errs)
+	for _, raw := range strings.Split(getenv("FUEL_REQUESTER_ALLOWLIST"), ",") {
+		k := strings.TrimSpace(raw)
+		if k == "" {
+			continue
+		}
+		b, err := hex.DecodeString(k)
+		pub, perr := ec.PublicKeyFromBytes(b)
+		if err != nil || len(b) != 33 || perr != nil {
+			fail("FUEL_REQUESTER_ALLOWLIST: %q is not a compressed public key", k)
+			continue
+		}
+		c.RequesterAllowlist = append(c.RequesterAllowlist, pub.ToDERHex())
+	}
 	c.OverlayURL = strings.TrimRight(getenv("FK_OVERLAY_URL"), "/")
 	c.OverlayAdminToken = getenv("FK_OVERLAY_ADMIN_TOKEN")
+	// The overlay's GET /admin/admission/:txid fails closed (issuer signature or its ADMIN_API_TOKEN bearer), so a
+	// sweeper pointed at it without the bearer would get 401 on every tick and never resettle consumed fuel.
+	if c.OverlayURL != "" && c.OverlayAdminToken == "" {
+		fail("FK_OVERLAY_ADMIN_TOKEN is required when FK_OVERLAY_URL is set (it must equal the overlay's ADMIN_API_TOKEN)")
+	}
 
 	c.PoolBasket = orDefault(getenv("FK_POOL_BASKET"), "fuel")
 	c.ReserveBasket = orDefault(getenv("FK_RESERVE_BASKET"), "reserve")

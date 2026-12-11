@@ -11,10 +11,14 @@
  * Lookups and submits share one rule:
  *
  * - `transport: true` (`ERR_UNAVAILABLE`, retryable): the overlay could not be
- *   reached or gave no verdict: a fetch failure, a timeout, a 5xx, a 408/429,
- *   a non-OK status below 400, a non-OK answer whose body is empty or not
- *   JSON, an untyped JSON 4xx other than 400 (an intermediary, never
- *   overlay-go), a non-JSON 200, or a typed `ERR_UNAVAILABLE` at any status.
+ *   reached or something in front of it answered: a fetch failure, a
+ *   timeout, an untyped 5xx, a 408/429, a non-OK status below 400, a non-OK
+ *   answer whose body is empty or not JSON, an untyped JSON 4xx other than
+ *   400 (an intermediary, never overlay-go), or a non-JSON 200.
+ * - `transport: false`, `ERR_UNAVAILABLE`, retryable: a typed
+ *   `{status:'error', code}` body at 5xx, or a typed `ERR_UNAVAILABLE` at any
+ *   status. The overlay answered, so this never opens the offline path (the
+ *   same rule as receive's isTransportFailure).
  * - `transport: false`: a typed verdict (`(body.code, body.retryable)`),
  *   overlay-go's untyped JSON 400 (`ERR_REQUEST` on submit, `ERR_LOOKUP` on
  *   lookup, final), or an answer that fails validation
@@ -30,6 +34,7 @@
  * of the same bytes is the overlay's idempotent replay); arguments are
  * validated before any network call; a timeout aborts the request.
  */
+import { assertSecureEndpoint } from './endpointUrl.js'
 import { PublicKey, Utils } from '@bsv/sdk'
 import type { ColorOverlayProvider } from '@bsv/color-permission-module'
 import { ColorProviderError } from './providerError.js'
@@ -88,6 +93,7 @@ function checkUrl (url: unknown): string {
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     throw new TypeError(`@bsv/mandala: the Mandala overlay url ${JSON.stringify(url)} must be http or https`)
   }
+  assertSecureEndpoint('the Mandala overlay url', url)
   return url
 }
 
@@ -119,8 +125,6 @@ function fromLookupError (e: unknown): ColorProviderError {
   if (x?.name === 'LookupError' && typeof x.code === 'string') {
     const message = typeof x.message === 'string' ? x.message : ''
     const description = LOOKUP_MESSAGE_RE.exec(message)?.[1] ?? message
-    // A typed ERR_UNAVAILABLE is "no verdict" whatever its status (C§2.1 transport rule).
-    if (x.code === 'ERR_UNAVAILABLE') return unavailable(description)
     return providerError(x.code, x.retryable === true, x.transport === true, description)
   }
   // Not a classified answer (should not happen: the url is validated): no verdict, so transport.
@@ -205,11 +209,16 @@ async function postSubmit (
     const description = typeof parsed?.description === 'string'
       ? parsed.description
       : typeof parsed?.message === 'string' ? parsed.message : `overlay returned ${status}`
+    const typed = isJson && parsed?.status === 'error' && typeof parsed.code === 'string' && CODE_RE.test(parsed.code)
+    // A typed body proves the overlay answered: never transport (as in
+    // postLookup and receive). At 5xx, or as ERR_UNAVAILABLE, still no verdict.
+    if (typed && (status >= 500 || parsed.code === 'ERR_UNAVAILABLE')) {
+      throw providerError('ERR_UNAVAILABLE', true, false, description)
+    }
     if (!isJson || status >= 500 || status === 408 || status === 429 || status < 400) {
       throw unavailable(description)
     }
-    if (parsed?.status === 'error' && typeof parsed.code === 'string' && CODE_RE.test(parsed.code)) {
-      if (parsed.code === 'ERR_UNAVAILABLE') throw unavailable(description)
+    if (typed) {
       throw providerError(parsed.code, parsed.retryable === true, false, description)
     }
     // overlay-go's untyped refusal is a 400 ({status, message}): it refused the

@@ -53,14 +53,14 @@ describe('loadTreasuryCandidates', () => {
   // for 'locking scripts'; the loader must still find the coin via the BEEF
   // listing it fetches anyway.
   it('decodes the token output from the BEEF when the listing lacks lockingScript', async () => {
-    configureMandala({ overlayUrl: 'http://test-overlay', overlayIdentityKey: '02' + 'ab'.repeat(32) })
+    configureMandala({ overlayUrl: 'https://test-overlay', overlayIdentityKey: '02' + 'ab'.repeat(32) })
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503, json: async () => ({}) })))
     const assetId = 'cc'.repeat(32) + '_0'
     const { tx, beef } = fund([{ assetId, amount: 25n }])
     const outpoint = `${tx.id('hex')}.0`
     const wallet = {
       listOutputs: vi.fn(async (args: { include?: string }) => args.include === 'entire transactions'
-        ? { outputs: [{ outpoint, satoshis: 1, spendable: true }], BEEF: beef }
+        ? { outputs: [{ outpoint, satoshis: 1, spendable: true, customInstructions: JSON.stringify({ keyID: 'k', counterparty: '02' + '11'.repeat(32) }) }], BEEF: beef }
         : { outputs: [{ outpoint, satoshis: 1, spendable: true, customInstructions: JSON.stringify({ keyID: 'k', counterparty: '02' + '11'.repeat(32) }) }] }),
       listActions: vi.fn(async () => ({ actions: [] }))
     }
@@ -71,7 +71,7 @@ describe('loadTreasuryCandidates', () => {
   })
 
   it('reads MAX_UINT64 value coins exactly and skips authority coins and other assets', async () => {
-    configureMandala({ overlayUrl: 'http://test-overlay', overlayIdentityKey: '02' + 'ab'.repeat(32) })
+    configureMandala({ overlayUrl: 'https://test-overlay', overlayIdentityKey: '02' + 'ab'.repeat(32) })
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503, json: async () => ({}) })))
     const assetId = 'cc'.repeat(32) + '_0'
     const other = 'dd'.repeat(32) + '_0'
@@ -94,5 +94,33 @@ describe('loadTreasuryCandidates', () => {
     expect(candidates).toEqual([{
       outpoint: `${txid}.0`, amount: MAX_UINT64, keyID: 'k0', counterparty: '02' + '11'.repeat(32), confirmed: true, order: 0
     }])
+  })
+
+  // S13 + P9: the basket is read once (entire transactions, paged), and a
+  // value coin past the first 1000 outputs is still a candidate.
+  it('pages the treasury once, with BEEF, and finds a value coin at position 1100', async () => {
+    configureMandala({ overlayUrl: 'https://test-overlay', overlayIdentityKey: '02' + 'ab'.repeat(32) })
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503, json: async () => ({}) })))
+    const assetId = 'cc'.repeat(32) + '_0'
+    const other = 'dd'.repeat(32) + '_0'
+    const outs = Array.from({ length: 1200 }, (_, i) => i === 1100 ? { assetId, amount: 9n } : { assetId: other, amount: 1n })
+    const { tx, beef } = fund(outs)
+    const txid = tx.id('hex')
+    const listed = outs.map((_, i) => ({ outpoint: `${txid}.${i}`, satoshis: 1, spendable: true, customInstructions: JSON.stringify({ keyID: `k${i}`, counterparty: '' }) }))
+    const wallet = {
+      listOutputs: vi.fn(async (a: { include?: string, includeCustomInstructions?: boolean, limit?: number, offset?: number }) => ({
+        totalOutputs: listed.length,
+        outputs: listed.slice(a.offset ?? 0, (a.offset ?? 0) + (a.limit ?? 10))
+          .map(o => a.includeCustomInstructions === true ? o : { ...o, customInstructions: undefined }),
+        ...(a.include === 'entire transactions' ? { BEEF: beef } : {})
+      })),
+      listActions: vi.fn(async () => ({ totalActions: 1, actions: [{ txid, status: 'completed' }] }))
+    }
+    const { candidates, beef: got } = await loadTreasuryCandidates(wallet as any, assetId, { requireSpendable: `${txid}.1150` })
+    expect(candidates).toEqual([{ outpoint: `${txid}.1100`, amount: 9n, keyID: 'k1100', counterparty: '', confirmed: true, order: 0 }])
+    expect(got).toBeDefined()
+    // One listing (two pages), never a second pass without BEEF.
+    expect(wallet.listOutputs).toHaveBeenCalledTimes(2)
+    for (const [a] of wallet.listOutputs.mock.calls) expect(a).toMatchObject({ include: 'entire transactions', includeCustomInstructions: true })
   })
 })
