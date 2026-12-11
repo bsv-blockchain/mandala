@@ -25,9 +25,10 @@ import (
 	"github.com/sirdeggen/mandala/fuelkeeper/internal/config"
 	"github.com/sirdeggen/mandala/fuelkeeper/internal/fuel"
 	"github.com/sirdeggen/mandala/fuelkeeper/internal/store"
+	"github.com/sirdeggen/mandala/fuelkeeper/internal/token"
 )
 
-const asset = "abababababababababababababababababababababababababababababababab.0"
+const asset = "abababababababababababababababababababababababababababababababab_0"
 
 type harness struct {
 	d      *Drafter
@@ -210,9 +211,27 @@ func TestDraft_WorkedExample(t *testing.T) {
 	p := res.Pairs[0]
 	require.Equal(t, 0, p.Vin)
 	require.Equal(t, 0, p.Vout)
-	require.Equal(t, "fee-"+p.FuelOutpoint, p.KeyID)
+	require.Equal(t, token.ColorKeyID, p.KeyID)
+	require.True(t, token.ValidRemittance(p.DerivationPrefix), p.DerivationPrefix)
+	require.True(t, token.ValidRemittance(p.DerivationSuffix), p.DerivationSuffix)
+	require.NotEqual(t, p.DerivationPrefix, p.DerivationSuffix)
+	protocol, err := token.ColorProtocol(asset, p.DerivationPrefix, p.DerivationSuffix)
+	require.NoError(t, err)
+	require.Equal(t, [2]any{2, protocol.Protocol}, p.ProtocolID)
 	require.Equal(t, h.issuer.PubKey().ToDERHex(), p.Counterparty)
 	require.Equal(t, "20", p.FeeAmount)
+
+	// The fee output is a 1Color value output of F tokens locked to the key the
+	// requester derives for the issuer under the returned p color tuple.
+	issuerKey, err := h.reqPW.GetPublicKey(context.Background(), sdk.GetPublicKeyArgs{EncryptionArgs: sdk.EncryptionArgs{
+		ProtocolID:   protocol,
+		KeyID:        p.KeyID,
+		Counterparty: sdk.Counterparty{Type: sdk.CounterpartyTypeOther, Counterparty: h.issuer.PubKey()},
+	}}, "test")
+	require.NoError(t, err)
+	wantFee, err := token.LockValue(asset, 20, issuerKey.PublicKey.Hash())
+	require.NoError(t, err)
+	require.Equal(t, wantFee.String(), p.FeeScript)
 
 	tx, err := transaction.NewTransactionFromHex(res.DraftTx)
 	require.NoError(t, err)
@@ -289,7 +308,7 @@ func TestDraft_SkeletonSurvivesExtension(t *testing.T) {
 func TestDraft_Refusals(t *testing.T) {
 	h := newHarness(t, 4) // two k=2 drafts below fill MaxOutstanding
 	ctx := context.Background()
-	const other = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd.0"
+	const other = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd_0"
 
 	// shape/auth precede eligibility: an assetId changed after signing
 	// invalidates the signature.
