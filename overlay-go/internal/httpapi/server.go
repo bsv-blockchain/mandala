@@ -153,13 +153,15 @@ func newServer(submitter Submitter, lookuper Lookuper, store AdminStore, ping Pi
 
 	f := fiber.New(fiber.Config{BodyLimit: bodyLimit})
 	f.Use(corsMiddleware(o.adminCORSOrigins))
-	// Use("/submit") prefix-matches. submitPath inside each handler limits it to the path POST /submit matches,
-	// including Fiber's case-insensitive and trailing-slash forms.
+	// The gate (step 0) and the host rules (steps 2a and 2b) are handlers of POST /submit, not app.Use mounts.
+	// Fiber's route match is the gate: a prefix such as /submitX, another method, or a rewrite that does not hit
+	// this route never enters them. Case folding and trailing-slash trimming stay Fiber's, from the app config.
+	var submitBefore []fiber.Handler
 	if o.submitGate != nil {
-		f.Use("/submit", submitGateMiddleware(o.submitGate))
+		submitBefore = append(submitBefore, submitGateMiddleware(o.submitGate))
 	}
 	if o.tokenRegistrar != nil && o.deployPrecheck != nil && submitter != nil {
-		f.Use("/submit", submitHostRulesMiddleware(hostRules{
+		submitBefore = append(submitBefore, submitHostRulesMiddleware(hostRules{
 			submitter: submitter,
 			registrar: o.tokenRegistrar,
 			precheck:  o.deployPrecheck,
@@ -173,7 +175,7 @@ func newServer(submitter Submitter, lookuper Lookuper, store AdminStore, ping Pi
 		signer:    o.admissionSigner,
 		recorder:  o.admissionRecorder,
 		proof:     o.appliedProof,
-	})
+	}, submitBefore...)
 	registerLookupRoutes(f, lookuper)
 	registerAdminRoutes(f, store, o.outputBeefWhere, o.adminAPIToken)
 	registerAdmissionRoute(f, o.admissionRecorder, o.appliedProof, o.admissionSigner, o.adminAPIToken)

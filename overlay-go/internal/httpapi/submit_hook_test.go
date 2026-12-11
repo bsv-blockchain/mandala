@@ -1023,9 +1023,30 @@ func hookRequireNoHostRuleSideEffects(t *testing.T, sub *hookStubSubmitter, reg 
 	}
 }
 
-// TestPostSubmitXIsPlain404WithoutHostRuleSideEffects: Use("/submit") prefix-matches, but POST /submitX is the
-// plain route 404. A body that would pass pairing and reach Ensure or MarkRefused on POST /submit does neither,
-// and Fiber's case-insensitive and trailing-slash forms of /submit still run the host rules.
+// hookRequireDeployHookEnsured is the positive control for a body that passes pairing and is admitted at vout 0:
+// the deploy hook's precheck and Ensure ran once, the gate was taken, and the core submitted.
+func hookRequireDeployHookEnsured(t *testing.T, path string, code int, resp []byte, txid string, sub *hookStubSubmitter, reg *hookStubRegistrar, pre *hookStubPrecheck, gate *hookCountingGate) {
+	t.Helper()
+	if code != http.StatusOK {
+		t.Fatalf("POST %s: status = %d, want 200; body %s", path, code, resp)
+	}
+	if got := reg.ensured(); !slices.Equal(got, []string{txid + "_0"}) {
+		t.Fatalf("POST %s: Ensure calls = %v, want [%s_0]", path, got, txid)
+	}
+	if n := pre.count(); n != 1 {
+		t.Fatalf("POST %s: precheck called %d times, want 1", path, n)
+	}
+	if n := gate.n.Load(); n != 1 {
+		t.Fatalf("POST %s: submit gate entered %d times, want 1", path, n)
+	}
+	if n := sub.calls.Load(); n != 1 {
+		t.Fatalf("POST %s: Submit called %d times, want 1", path, n)
+	}
+}
+
+// TestPostSubmitXIsPlain404WithoutHostRuleSideEffects: POST /submit is one route, so a prefix such as /submitX is
+// the plain route 404 and never enters the gate, the pairing rule or the deploy hook. The same fixture on POST
+// /submit does reach Ensure or MarkRefused, and Fiber's case-insensitive and trailing-slash forms run the deploy hook.
 func TestPostSubmitXIsPlain404WithoutHostRuleSideEffects(t *testing.T) {
 	dep := mandalatest.Deploy(t, mandalatest.Issuer, "USD")
 	tm := mandala.TokenTopicOfTxid(dep.Txid)
@@ -1043,6 +1064,12 @@ func TestPostSubmitXIsPlain404WithoutHostRuleSideEffects(t *testing.T) {
 			hookRequireRouteNotFound(t, code, resp)
 		}
 		hookRequireNoHostRuleSideEffects(t, sub, reg, pre, rec, gate)
+
+		code, resp, err := hookDoPath(f, "/submit", both, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hookRequireDeployHookEnsured(t, "/submit", code, resp, dep.Txid, sub, reg, pre, gate)
 	})
 
 	t.Run("precheck refusal that would MarkRefused", func(t *testing.T) {
@@ -1056,6 +1083,45 @@ func TestPostSubmitXIsPlain404WithoutHostRuleSideEffects(t *testing.T) {
 		}
 		hookRequireRouteNotFound(t, code, resp)
 		hookRequireNoHostRuleSideEffects(t, sub, reg, pre, rec, gate)
+
+		code, resp, err = hookDoPath(f, "/submit", both, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hookRequireError(t, code, resp, 400, "ERR_SHAPE", "deploy dry run refused")
+		want := mandala.Refusal{
+			Txid: dep.Txid, Code: "ERR_SHAPE", Description: "deploy dry run refused",
+			PayloadHash: mandala.PayloadHashHex(dep.OffChain), Topic: mandala.MandalaTopic,
+		}
+		if _, _, refusals := rec.snapshot(); len(refusals) != 1 || refusals[0] != want {
+			t.Fatalf("MarkRefused = %+v, want [%+v]", refusals, want)
+		}
+		if got := reg.ensured(); len(got) != 0 {
+			t.Fatalf("Ensure called: %v", got)
+		}
+		if n := pre.count(); n != 1 {
+			t.Fatalf("precheck called %d times, want 1", n)
+		}
+		if n := gate.n.Load(); n != 1 {
+			t.Fatalf("submit gate entered %d times, want 1", n)
+		}
+		if n := sub.calls.Load(); n != 0 {
+			t.Fatalf("Submit called %d times", n)
+		}
+	})
+
+	t.Run("case and trailing slash run the deploy hook", func(t *testing.T) {
+		for _, path := range []string{"/Submit", "/submit/"} {
+			t.Run(path, func(t *testing.T) {
+				pre := &hookStubPrecheck{admit: []uint32{0}}
+				f, sub, reg, _, gate := newSubmitPathProbe(t, pre)
+				code, resp, err := hookDoPath(f, path, both, body)
+				if err != nil {
+					t.Fatalf("POST %s: %v", path, err)
+				}
+				hookRequireDeployHookEnsured(t, path, code, resp, dep.Txid, sub, reg, pre, gate)
+			})
+		}
 	})
 
 	t.Run("case and trailing slash still run the host rules", func(t *testing.T) {

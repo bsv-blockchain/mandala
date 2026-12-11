@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"log"
 	"slices"
-	"strings"
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -59,8 +58,14 @@ type submitDeps struct {
 	proof     AppliedAdmissionProof
 }
 
-func registerSubmitRoutes(f *fiber.App, d submitDeps) {
-	f.Post("/submit", submitHandler(d))
+// registerSubmitRoutes mounts POST /submit. before runs in order ahead of the core handler: the maintenance gate
+// (step 0), then the host rules (steps 2a and 2b), when newServer configured them. They are route handlers, so they
+// run only for the path Fiber matches to POST /submit.
+func registerSubmitRoutes(f *fiber.App, d submitDeps, before ...fiber.Handler) {
+	handlers := make([]fiber.Handler, 0, len(before)+1)
+	handlers = append(handlers, before...)
+	handlers = append(handlers, submitHandler(d))
+	f.Post("/submit", handlers...)
 }
 
 // submitHandler is POST /submit on v3 (steps numbered as in the plan's Task 20 order).
@@ -488,33 +493,14 @@ func hostRuleVerdict(code mandala.Code) Verdict {
 	return Verdict{Code: string(code), HTTP: fiber.StatusServiceUnavailable, Retryable: true}
 }
 
-// submitPath reports whether Fiber would route this request to POST /submit. app.Use("/submit") prefix-matches,
-// so /submitX reaches middleware mounted there; these handlers run only for the path the route itself matches.
-// Case folding and trailing-slash trimming follow the app config, which keeps Fiber's default /Submit and /submit/
-// forms on this route.
-func submitPath(c *fiber.Ctx) bool {
-	p := c.Path()
-	cfg := c.App().Config()
-	if !cfg.CaseSensitive {
-		p = strings.ToLower(p)
-	}
-	if !cfg.StrictRouting && len(p) > 1 && p[len(p)-1] == '/' {
-		p = strings.TrimRight(p, "/")
-	}
-	return p == "/submit"
-}
-
 // submitGateMiddleware is /submit step 0: one shared slot of the maintenance gate for the whole request (host
 // rules, known-verdict path, Submit and finalize). The owner-index refold and eviction take the exclusive side, so
 // they never run beside a submit, and a waiting exclusive section holds new submits back (writer preference).
 // Lock order (Global Constraints): this shared slot is taken BEFORE the registrar mutex (Ensure, in
 // submitHostRulesMiddleware) and released after it; Ensure never waits on the gate; the gate is not re-entrant.
-// A path Fiber would not route to POST /submit (a prefix such as /submitX) takes no slot.
+// It is a handler of POST /submit, so a path that route does not match (a prefix such as /submitX) takes no slot.
 func submitGateMiddleware(g SubmitGate) fiber.Handler {
 	return func(c *fiber.Ctx) error {
-		if !submitPath(c) || c.Method() != fiber.MethodPost {
-			return c.Next()
-		}
 		release, err := g.Enter(c.UserContext())
 		if err != nil {
 			return verdictResponse(c, hostRuleVerdict(mandala.CodeUnavailable), "maintenance gate unavailable: "+err.Error(), "")
@@ -534,13 +520,10 @@ type hostRules struct {
 
 // submitHostRulesMiddleware runs /submit steps 2a and 2b for submits that name tm_mandala. It re-reads X-Topics,
 // the CompactSize framing and the BEEF itself and hands every malformed request to the core handler (c.Next), so
-// Task 20's steps 1-2 keep their answers and the wire order is 1-2 → 2a → 2b → 3-10. A path Fiber would not
-// route to POST /submit is passed on untouched, so a prefix such as /submitX is a plain 404.
+// Task 20's steps 1-2 keep their answers and the wire order is 1-2 → 2a → 2b → 3-10. It is a handler of POST
+// /submit, so a path that route does not match (a prefix such as /submitX) is never seen here.
 func submitHostRulesMiddleware(h hostRules) fiber.Handler {
 	return func(c *fiber.Ctx) error {
-		if !submitPath(c) || c.Method() != fiber.MethodPost {
-			return c.Next()
-		}
 		topics, ok := hostRuleTopics(c.Get("X-Topics"))
 		if !ok || !slices.Contains(topics, mandala.MandalaTopic) {
 			return c.Next()
