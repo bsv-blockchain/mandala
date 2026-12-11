@@ -291,6 +291,15 @@ func authRequireReissue(ctx context.Context, l *brc162.TokenLedger, a *Committed
 	if err != nil {
 		return err
 	}
+	// An evicted outpoint has already been reissued and its coin is gone from the supply view.
+	// Reissuing it again would mint replacement units a second time and inflate supply (audit
+	// finding 2). The fold already refuses to re-freeze an evicted coin, so this is defence in
+	// depth: a reissue target must never be one that was already evicted.
+	for _, e := range st.EvictedOutpoints {
+		if strings.ToLower(e) == target {
+			return rReissue(l.TokenID, "target was already reissued")
+		}
+	}
 	var frozen *FrozenRef
 	for i := range st.FrozenOutpoints {
 		if strings.ToLower(st.FrozenOutpoints[i].Outpoint) == target {
