@@ -57,6 +57,14 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=sha
 
+      # The issuer key defaults to the testnet issuer only while the overlay key is
+      # on its testnet default too; a build with its own overlay key must name its issuer.
+      - name: Require VITE_ISSUER_IDENTITY_KEY with a custom overlay key
+        if: matrix.image == 'mandala-app' && vars.VITE_OVERLAY_IDENTITY_KEY != '' && vars.VITE_ISSUER_IDENTITY_KEY == ''
+        run: |
+          echo "::error::vars.VITE_OVERLAY_IDENTITY_KEY is set but vars.VITE_ISSUER_IDENTITY_KEY is not. Set it to the issuer wallet's identity key; the testnet default applies only with the testnet overlay key."
+          exit 1
+
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
@@ -69,5 +77,6 @@ jobs:
           build-args: |
             VITE_OVERLAY_URL=${{ vars.VITE_OVERLAY_URL || 'https://mandala-test-overlay.bsvblockchain.tech' }}
             VITE_OVERLAY_IDENTITY_KEY=${{ vars.VITE_OVERLAY_IDENTITY_KEY || '0215643bc656ca42007faa32e94f70050f64a566ffd9e3a2ebc098389936dea57e' }}
+            VITE_ISSUER_IDENTITY_KEY=${{ vars.VITE_ISSUER_IDENTITY_KEY || '0215643bc656ca42007faa32e94f70050f64a566ffd9e3a2ebc098389936dea57e' }}
             VITE_MESSAGEBOX_URL=${{ vars.VITE_MESSAGEBOX_URL || 'https://messagebox.bsvblockchain.tech' }}
             VITE_ADMIN_API_TOKEN=${{ vars.VITE_ADMIN_API_TOKEN || '' }}

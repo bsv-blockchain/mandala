@@ -202,14 +202,17 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 
 	spends := spendChecker(es, store)
 	deps := mandala.TokenTopicDeps{
-		Verifier:         verifier,
-		TrustedIssuers:   cfg.IssuerKeys,
-		MembershipExempt: []string{overlayPriv.PubKey().ToDERHex()},
-		Store:            store,
-		Engine:           es,
-		Screening:        screening,
-		Membership:       mandala.KYCMembership{Store: store},
-		Spends:           spends,
+		Verifier:       verifier,
+		TrustedIssuers: cfg.IssuerKeys,
+		// No MembershipExempt: the trusted issuers are already exempt from access mode and membership, and no flow
+		// makes the overlay identity a token owner or input (it only verifies linkage and signs admissions). Exempting
+		// it would let whoever holds the overlay key receive and move tokens past an active KYC registry, an
+		// issuer-grade privilege the overlay key must not have.
+		Store:      store,
+		Engine:     es,
+		Screening:  screening,
+		Membership: mandala.KYCMembership{Store: store},
+		Spends:     spends,
 		// the K every deploy's req must name (contract §4): this overlay's SERVER_PRIVATE_KEY pub
 		OverlayIdentityKey: overlayPriv.PubKey().ToDERHex(),
 	}

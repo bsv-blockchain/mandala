@@ -13,7 +13,9 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
+	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -44,6 +46,15 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	// The overlay key must not also be a trusted issuer. Refused on main; on test, one loud warning.
+	source := keySource(os.Getenv)
+	warn, err := checkKeySplit(cfg.Network, source, cfg.ServerPrivKeyHex, cfg.IssuerKeys)
+	if err != nil {
+		return err
+	}
+	if warn != "" {
+		log.Print(warn)
+	}
 
 	// A13: an unset ADMIN_API_TOKEN is a supported dev default (the identity-bearing admin routes stay open), but it
 	// must be loud: one startup warning, not a per-request log.
@@ -53,6 +64,15 @@ func run() error {
 	// FIX E: with Arcade on but no callback token, httpapi.New refuses to mount /arc-ingest. Say so once at boot.
 	if cfg.ArcadeURL != "" && cfg.ArcadeCallbackToken == "" {
 		log.Print("mandala overlay-go: ARCADE_CALLBACK_TOKEN is not set — /arc-ingest will NOT be mounted, so merkle proofs and terminal transaction statuses from Arcade are ignored. Set ARCADE_CALLBACK_TOKEN.")
+	}
+
+	// PPROF_ADDR (optional, e.g. 127.0.0.1:6060) serves net/http/pprof on a separate listener for load tests.
+	pprofSrv, err := startPprof(os.Getenv("PPROF_ADDR"))
+	if err != nil {
+		return err
+	}
+	if pprofSrv != nil {
+		defer func() { _ = pprofSrv.Close() }()
 	}
 
 	if w := sanctionsWarning(cfg); w != "" {
@@ -86,7 +106,7 @@ func run() error {
 	priv, err := ec.PrivateKeyFromHex(cfg.ServerPrivKeyHex)
 	if err != nil {
 		_ = stop(context.Background())
-		return fmt.Errorf("SERVER_PRIVATE_KEY: %w", err)
+		return fmt.Errorf("%s: %w", source, err)
 	}
 	log.Printf(
 		"mandala overlay-go: node=%s network=%s arcade=%s mongo_db=%s identity=%s tokens=%d port=%s",
@@ -143,8 +163,8 @@ func requireEnv(getenv envLookup, name string) (string, error) {
 	return v, nil
 }
 
-// loadConfig builds a wiring.Config from the environment. Order: the required NODE_NAME, SERVER_PRIVATE_KEY,
-// HOSTING_URL, MONGO_URL, NETWORK (first missing wins), the NETWORK value, MANDALA_ISSUER_KEYS (required; TS
+// loadConfig builds a wiring.Config from the environment. Order: the required NODE_NAME, SERVER_PRIVATE_KEY (or
+// SERVER_PRIVATE_KEY_FILE, see serverPrivateKey), HOSTING_URL, MONGO_URL, NETWORK (first missing wins), the NETWORK value, MANDALA_ISSUER_KEYS (required; TS
 // parseIssuerKeys errors byte for byte), MANDALA_TOKEN_ALLOWLIST (optional; unset or blank follows every token,
 // [] hosts none), then the optional Arcade, Chaintracks and admin variables (wiring.Build applies their defaults),
 // then SANCTIONS_DISABLED and SANCTIONS_LIST_FILE (loadSanctions).
@@ -162,7 +182,13 @@ func loadConfig(getenv envLookup) (wiring.Config, error) {
 		{"NETWORK", &cfg.Network},
 	}
 	for _, r := range required {
-		v, err := requireEnv(getenv, r.name)
+		var v string
+		var err error
+		if r.name == "SERVER_PRIVATE_KEY" {
+			v, err = serverPrivateKey(getenv)
+		} else {
+			v, err = requireEnv(getenv, r.name)
+		}
 		if err != nil {
 			return wiring.Config{}, err
 		}
@@ -199,6 +225,64 @@ func loadConfig(getenv envLookup) (wiring.Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// serverPrivateKey reads the overlay key from SERVER_PRIVATE_KEY or, for a mounted secret that keeps the key out of
+// the process environment, from the file SERVER_PRIVATE_KEY_FILE names. Exactly one of the two may be set. Surrounding
+// whitespace (a trailing newline, a CRLF .env) is stripped from either source; a blank SERVER_PRIVATE_KEY counts as
+// unset, and an empty file is an error.
+func serverPrivateKey(getenv envLookup) (string, error) {
+	inline, path := strings.TrimSpace(getenv("SERVER_PRIVATE_KEY")), getenv("SERVER_PRIVATE_KEY_FILE")
+	switch {
+	case inline != "" && path != "":
+		return "", errors.New("set only one of SERVER_PRIVATE_KEY and SERVER_PRIVATE_KEY_FILE")
+	case inline != "":
+		return inline, nil
+	case path == "":
+		return "", errors.New("missing required environment variable: SERVER_PRIVATE_KEY (or SERVER_PRIVATE_KEY_FILE)")
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("SERVER_PRIVATE_KEY_FILE: %w", err)
+	}
+	key := strings.TrimSpace(string(b))
+	if key == "" {
+		return "", errors.New("SERVER_PRIVATE_KEY_FILE: file is empty")
+	}
+	return key, nil
+}
+
+// keySource names the variable the overlay key came from, for boot messages. loadConfig has already checked that
+// exactly one of the two is set.
+func keySource(getenv envLookup) string {
+	if getenv("SERVER_PRIVATE_KEY_FILE") != "" {
+		return "SERVER_PRIVATE_KEY_FILE"
+	}
+	return "SERVER_PRIVATE_KEY"
+}
+
+// checkKeySplit enforces key separation: the overlay key (decrypts every linkage, signs every admission) must not also be a
+// trusted issuer, or one compromised overlay pod holds both the admission signature and the issuer's authority
+// (mint, freeze, reissue, new deploys). On NETWORK=main a shared key is a boot error; on test it returns one warning
+// for the caller to log and the boot continues, so a shared-key testnet keeps running until it migrates. Moving the
+// overlay to a new key changes K, which every deploy's req names, so it needs new deploys (runbook.md). source names
+// the variable the key came from (keySource), so the messages point at what the operator set.
+func checkKeySplit(network, source, serverPrivHex string, issuerKeys []string) (string, error) {
+	priv, err := ec.PrivateKeyFromHex(serverPrivHex)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", source, err)
+	}
+	k := priv.PubKey().ToDERHex()
+	if !slices.Contains(issuerKeys, k) {
+		return "", nil
+	}
+	if network == "main" {
+		return "", fmt.Errorf("the overlay identity key %s (%s) is in MANDALA_ISSUER_KEYS: the overlay "+
+			"key must not be a trusted issuer on NETWORK=main. Give the overlay its own key (see runbook.md)", k, source)
+	}
+	return fmt.Sprintf("mandala overlay-go: WARNING the overlay identity key %s (%s) is in "+
+		"MANDALA_ISSUER_KEYS — a compromised overlay holds the issuer's authority. Refused on NETWORK=main; "+
+		"give the overlay its own key (see runbook.md).", k, source), nil
 }
 
 // loadSanctions reads SANCTIONS_LIST_FILE and SANCTIONS_DISABLED. On main the list is required unless

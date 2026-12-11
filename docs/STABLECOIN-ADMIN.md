@@ -244,8 +244,8 @@ To independently verify an audit-log row:
 1. **Re-derive the expected admin pubKeyHash.**
    - Take `canonicalDetailsJson` from the CSV row.
    - Compute `sha256(canonicalDetailsJson)` — this must equal `commitment`.
-   - Use `commitment` as `keyID` and call `getPublicKey({ protocolID: [2, 'mandala admin'], keyID: commitment, counterparty: 'self' })` on the issuer's overlay wallet (or the public key the overlay was initialised with). Hash the result with `hash160` → `expectedPubKeyHash`.
-   - Fetch the tx by `txid` and decode `outputs[outputIndex]` as a `MandalaAdmin` script. Compare its `pubKeyHash` against `expectedPubKeyHash`. A match proves this output was produced by the legitimate overlay/issuer key for exactly these action parameters.
+   - Use `commitment` as `keyID` and call `getPublicKey({ protocolID: [2, 'mandala admin'], keyID: commitment, counterparty: <issuer identity key> })` on the issuer's wallet (the wallet whose identity key is in the overlay's `MANDALA_ISSUER_KEYS`; lib `lockIssuerToken` passes the issuer's own identity key as counterparty, which derives the same key as `'self'`). Hash the result with `hash160` → `expectedPubKeyHash`. The overlay's key plays no part: it only verifies the linkage the issuer reveals and signs the admission.
+   - Fetch the tx by `txid` and decode `outputs[outputIndex]` as a `MandalaAdmin` script. Compare its `pubKeyHash` against `expectedPubKeyHash`. A match proves this output was produced by the issuer key for exactly these action parameters.
 
 2. **Verify the auth-chain order.**
    - Follow `priorOutpoint` from row to row. Each row's admin output (`txid.outputIndex`) should equal the next row's `priorOutpoint`. Gaps indicate a missing row; forks indicate a branch (should not occur under normal operation).

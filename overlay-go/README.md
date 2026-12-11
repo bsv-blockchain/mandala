@@ -74,9 +74,10 @@ silent 0 or a truncated value.
 | Variable | Required | Meaning |
 |---|---|---|
 | `NODE_NAME` | yes | Database `<NODE_NAME>_lookup_services`. Use a fresh name (e.g. `mandala_1color`); never reuse `mandala`, `mandala162` or `mandala_q3`, and never drop an existing database. An old-format database fails closed on every amount read. |
-| `SERVER_PRIVATE_KEY` | yes | The overlay key: decrypts linkage, signs the attested (`tm_color_*`) and σI v3 (`tm_mandala`) admission signatures; its identity key is the K every deploy `req` must name. |
+| `SERVER_PRIVATE_KEY` | yes, or `SERVER_PRIVATE_KEY_FILE` | The overlay key: decrypts linkage, signs the attested (`tm_color_*`) and σI v3 (`tm_mandala`) admission signatures; its identity key is the K every deploy `req` must name. It must not be an issuer key: with `NETWORK=main` boot fails when its identity key is in `MANDALA_ISSUER_KEYS`; with `NETWORK=test` boot logs a warning and continues. |
+| `SERVER_PRIVATE_KEY_FILE` | instead of `SERVER_PRIVATE_KEY` | Path to a file holding the hex overlay key (a mounted secret, so the key stays out of the environment). Surrounding whitespace is stripped. Setting both is a boot error. |
 | `HOSTING_URL`, `MONGO_URL`, `NETWORK` | yes | `NETWORK` is `main` or `test`; the `MONGO_URL` path is ignored. |
-| `MANDALA_ISSUER_KEYS` | yes | JSON array of trusted issuer identity keys. |
+| `MANDALA_ISSUER_KEYS` | yes | JSON array of trusted issuer identity keys. The issuer keys belong to the issuer's wallets, never to this overlay. |
 | `MANDALA_TOKEN_ALLOWLIST` | no | JSON array of deploy txids to host; unset follows every token, `[]` hosts none. |
 | `SANCTIONS_LIST_FILE` | on `main` | Path to a JSON array of sanctioned compressed identity keys (`[]` lists nobody). See "Sanctions list" below. |
 | `SANCTIONS_DISABLED` | no | `true` runs `NETWORK=main` without a list (loud startup warning); cannot be combined with `SANCTIONS_LIST_FILE`. On `test` the list is optional and its absence is one startup warning. |
@@ -249,15 +250,11 @@ type AdmittanceInstructions struct {
 func NewProtoWallet(rootKeyOrKeyDeriver ProtoWalletArgs) (*ProtoWallet, error)
 ```
 
-### `wallet.ProtoWallet.Decrypt` (go-sdk)
+### BRC-2 linkage decryption (go-sdk `ProtoWallet.Decrypt`, reimplemented)
 
-```
-func (p *ProtoWallet) Decrypt(
-	ctx context.Context,
-	args DecryptArgs,
-	originator string,
-) (*DecryptResult, error)
-```
+`internal/mandala` decrypts a revealed linkage itself (`decryptLinkage`), with the shared secret cached per
+prover, and copies go-sdk's unexported `KeyDeriver.computeInvoiceNumber` rules (v1.7.1). On a go-sdk bump,
+re-check those rules: `TestDecryptLinkageMatchesProtoWallet` compares the result with `ProtoWallet.Decrypt`.
 
 ### `engine.Storage` (go-overlay-services v1.3.7) — the interface a Mongo/BEEF store must satisfy
 
