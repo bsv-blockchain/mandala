@@ -71,18 +71,19 @@ func TestNewStoreCreatesEveryIndex(t *testing.T) {
 	ctx := context.Background()
 	_, db := newTestStore(t)
 	want := map[string][]string{
-		OwnersCollection:           {"txid_1_outputIndex_1_topic_1 unique"},
-		TokensCollection:           {"identityKey_1", "tokenId_1", "txid_1_outputIndex_1 unique"},
-		AuthoritiesCollection:      {"topic_1_tokenId_1", "txid_1_outputIndex_1 unique"},
-		LinkageCollection:          {"createdAt_-1", "identityKey_1", "txid_1_outputIndex_1 unique"},
-		BalancesCollection:         {"identityKey_1 unique"},
-		MetadataCollection:         {"tokenId_1 unique"},
-		AssetStatesCollection:      {"tokenId_1 unique"},
-		AdminHistoryCollection:     {"tokenId_1_admitSeq_-1", "tokenId_1_height_1_offset_1_admitSeq_1", "tokenId_1_txid_1_outputIndex_1 unique", "txid_1"},
-		TokenRegistryCollection:    {"createdAt_1", "tokenId_1 unique"},
-		KYCRegistryCollection:      {"identityKey_1 unique", "prior.txid_1", "status_1", "txid_1"},
-		AdmissionsCollection:       {"restore.spentOutpoints_1", "txid_1 unique"},
-		PendingEvictionsCollection: {"nextCheckAt_1", "txid_1 unique"},
+		OwnersCollection:            {"txid_1_outputIndex_1_topic_1 unique"},
+		TokensCollection:            {"identityKey_1", "tokenId_1_txid_1_outputIndex_1", "txid_1_outputIndex_1 unique"},
+		AuthoritiesCollection:       {"topic_1_tokenId_1", "txid_1_outputIndex_1 unique"},
+		LinkageCollection:           {"createdAt_-1", "identityKey_1", "txid_1_outputIndex_1 unique"},
+		BalancesCollection:          {"identityKey_1 unique"},
+		MetadataCollection:          {"tokenId_1 unique"},
+		AssetStatesCollection:       {"tokenId_1 unique"},
+		AssetStateEntriesCollection: {"tokenId_1_kind_1_key_1 unique"},
+		AdminHistoryCollection:      {"tokenId_1_admitSeq_-1", "tokenId_1_height_1_offset_1_admitSeq_1", "tokenId_1_txid_1_outputIndex_1 unique", "txid_1"},
+		TokenRegistryCollection:     {"createdAt_1", "tokenId_1 unique"},
+		KYCRegistryCollection:       {"identityKey_1 unique", "prior.txid_1", "status_1", "txid_1"},
+		AdmissionsCollection:        {"restore.spentOutpoints_1", "txid_1 unique"},
+		PendingEvictionsCollection:  {"nextCheckAt_1", "txid_1 unique"},
 	}
 	for coll, wantIdx := range want {
 		cur, err := db.Collection(coll).Indexes().List(ctx)
@@ -886,8 +887,8 @@ func TestAssetStateDefaultPutAndIfAbsent(t *testing.T) {
 	if got.AccessMode != "allowlist" || got.FeeRatePerKb != nil || len(got.FrozenOutpoints) != 1 || got.FrozenOutpoints[0].Amount.Cmp(amt(10)) != 0 || got.LastAdmitSeq != 9 {
 		t.Fatalf("put replaces: %+v", got)
 	}
-	if v := stRaw(t, db, AssetStatesCollection, bson.D{{Key: "tokenId", Value: tok}}, "blockedIdentities"); v.Type != bson.TypeArray {
-		t.Fatalf("a nil list must be written as [], got %v", v.Type)
+	if v := stRaw(t, db, AssetStatesCollection, bson.D{{Key: "tokenId", Value: tok}}, "blockedIdentities"); v.Type != 0 {
+		t.Fatalf("the lists live in %s, not in the state document: got %v", AssetStateEntriesCollection, v.Type)
 	}
 	if got.BlockedIdentities == nil || got.EvictedOutpoints == nil {
 		t.Fatalf("lists must read non-nil: %+v", got)
@@ -1209,8 +1210,12 @@ func TestGetTokenRowRefusesOldDoubleAmount(t *testing.T) {
 	if row, err := s.GetTokenRow(ctx, stHex(1), 0); err == nil {
 		t.Fatalf("old double read as %+v", row)
 	}
-	if _, err := s.CirculatingSupply(ctx, tok); err == nil {
-		t.Fatal("supply read an old double")
+	// The supply counter is built from the rows (boot runs EnsureSupplyCounters), so that build refuses the store.
+	if _, err := s.RebuildSupply(ctx); err == nil {
+		t.Fatal("the supply rebuild read an old double row")
+	}
+	if _, err := s.EnsureSupplyCounters(ctx); err == nil {
+		t.Fatal("the boot's supply build read an old double row")
 	}
 	if _, err := s.RebuildBalances(ctx); err == nil {
 		t.Fatal("rebuild read an old double row")

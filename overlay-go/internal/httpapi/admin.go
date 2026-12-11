@@ -19,7 +19,8 @@ type AdminStore interface {
 	ListKYC(ctx context.Context) ([]mandala.KYCRow, error)
 	GetAssetState(ctx context.Context, tokenID string) (mandala.AssetAdminState, error)
 	GetTokenRow(ctx context.Context, txid string, vout uint32) (*mandala.TokenRecord, error)
-	FindAdminHistory(ctx context.Context, tokenID string, limit, skip int64) ([]mandala.AdminHistoryEntry, error)
+	EachAdminHistory(ctx context.Context, tokenID string, fn func(mandala.AdminHistoryEntry) error) error
+	SummarizeAdminHistory(ctx context.Context, tokenID string) (mandala.AdminHistorySummary, error)
 	PageAdminHistoryNewestFirst(ctx context.Context, tokenID string, limit, offset int64) ([]mandala.AdminHistoryEntry, error)
 	ListAuthorities(ctx context.Context, topic, tokenID string) ([]mandala.AuthorityRecord, error)
 	ListRegistryRecords(ctx context.Context, limit, skip int64) ([]mandala.TokenRegistryRecord, error)

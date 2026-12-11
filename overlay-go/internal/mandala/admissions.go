@@ -523,6 +523,32 @@ func (s *Store) GetAdmission(ctx context.Context, txid string) (*AdmissionRecord
 	return &rec, nil
 }
 
+// LiveAdmissions reports, in one query over the unique txid index, which of txids have an admission record that is
+// not evicted (a provisional record counts); txids with no record are absent. Only txid and evictedAt are read.
+func (s *Store) LiveAdmissions(ctx context.Context, txids []string) (map[string]bool, error) {
+	out := make(map[string]bool, len(txids))
+	if len(txids) == 0 {
+		return out, nil
+	}
+	cur, err := s.admissions.Find(ctx, liveAdmissionsFilter(txids),
+		options.Find().SetProjection(bson.D{{Key: "_id", Value: 0}, {Key: "txid", Value: 1}, {Key: "evictedAt", Value: 1}}))
+	rows, err := storeAll[struct {
+		Txid      string `bson:"txid"`
+		EvictedAt string `bson:"evictedAt"`
+	}](ctx, cur, err)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		out[r.Txid] = r.EvictedAt == ""
+	}
+	return out, nil
+}
+
+func liveAdmissionsFilter(txids []string) bson.D {
+	return bson.D{{Key: "txid", Value: bson.D{{Key: "$in", Value: txids}}}}
+}
+
 // MarkRefused persists a final refusal (A1.3) unless the record holds an admission or an eviction. A later refusal replaces an earlier
 // one: the replayable refusal is the latest fresh evaluation (wire contract §9.1). spendTxid and
 // topic are unset when empty, so no field of an older refusal survives.

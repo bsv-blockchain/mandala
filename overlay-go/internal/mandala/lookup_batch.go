@@ -228,7 +228,9 @@ func (s *Store) StoreLinkages(ctx context.Context, rs []LinkageRecord) error {
 }
 
 // StoreTokensIfAbsent is StoreTokenIfAbsent for many rows in one unordered bulk: inserted[i] reports whether
-// this call inserted rows[i], also alongside an error. A duplicate-key race is a lost race, not a fault.
+// this call inserted rows[i], also alongside an error. A duplicate-key race is a lost race, not a fault. Like
+// StoreTokenIfAbsent, the inserting call adds each inserted row's amount to its token's supply counter (supply.go);
+// a counter fault is returned with inserted, so the caller still credits the owners.
 func (s *Store) StoreTokensIfAbsent(ctx context.Context, rows []TokenRecord) ([]bool, error) {
 	inserted := make([]bool, len(rows))
 	if len(rows) == 0 {
@@ -250,7 +252,25 @@ func (s *Store) StoreTokensIfAbsent(ctx context.Context, rows []TokenRecord) ([]
 			}
 		}
 	}
-	return inserted, err
+	return inserted, errors.Join(err, s.creditSupply(ctx, rows, inserted))
+}
+
+// creditSupply is adjustSupply(+amount) for every inserted row in one unordered bulk.
+func (s *Store) creditSupply(ctx context.Context, rows []TokenRecord, inserted []bool) error {
+	models := make([]mongo.WriteModel, 0, len(rows))
+	for i, r := range rows {
+		if !inserted[i] {
+			continue
+		}
+		models = append(models, mongo.NewUpdateOneModel().
+			SetFilter(bson.D{{Key: "tokenId", Value: r.TokenID}, {Key: "shard", Value: supplyShard(r.Txid)}}).
+			SetUpdate(bson.D{{Key: "$inc", Value: bson.D{{Key: "supply", Value: r.Amount}}}}).SetUpsert(true))
+	}
+	if len(models) == 0 {
+		return nil
+	}
+	_, err := s.supply.BulkWrite(ctx, models, options.BulkWrite().SetOrdered(false))
+	return err
 }
 
 // CreditBalances is AdjustBalance(+amount) for every row's owner in one unordered bulk.

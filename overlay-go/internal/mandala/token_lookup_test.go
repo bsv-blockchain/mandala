@@ -386,7 +386,7 @@ func TestTokenLookupNamesAndMetaData(t *testing.T) {
 		t.Fatalf("bad id = %v", err)
 	}
 	id := strings.Repeat("ab", 32) + "_0"
-	for name, eng := range map[string]EngineOutputReader{"no engine reader": nil, "no store": &memEngine{}} {
+	for name, eng := range map[string]ColorOutputReader{"no engine reader": nil, "no store": &memEngine{}} {
 		store := st
 		if eng != nil {
 			store = nil
@@ -422,5 +422,40 @@ func TestTokenLookupLegacyStoreFaultIsUnavailable(t *testing.T) {
 		if !errors.As(err, &qe) || errors.Is(err, ErrLookupUnavailable) {
 			t.Fatalf("%s: a query error must stay a *LookupQueryError: %v", q, err)
 		}
+	}
+}
+
+// P7: the live fold reads and writes only the action's own entries; every other list entry stays, in order.
+func TestTokenLookupFoldKeepsTheEntriesItDidNotRead(t *testing.T) {
+	st, _, ctx := lkStore(t)
+	d := mandalatest.Deploy(t, mandalatest.Issuer, "USD")
+	id := brc162.DeployTokenID(d.Txid, 0)
+	ls := lkToken(t, st, id)
+	iss := mandalatest.Issue(t, d, 0, mandalatest.Issuer, mandalatest.Holder, 100)
+	lkAdmit(t, ls, d, ls.Topic(), 0)
+	lkAdmit(t, ls, iss, ls.Topic(), 0, 1)
+	before, err := st.GetAssetState(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before.BlockedIdentities = []string{"02" + strings.Repeat("11", 32), "03" + strings.Repeat("22", 32)}
+	before.FrozenOutpoints = []FrozenRef{{Outpoint: strings.Repeat("33", 32) + ".0", Amount: amt(5), Owner: mandalatest.Receiver.Identity}}
+	before.EvictedOutpoints = []string{strings.Repeat("44", 32) + ".1"}
+	if err := st.PutAssetState(ctx, before); err != nil {
+		t.Fatal(err)
+	}
+	frozenOp := iss.Txid + ".1"
+	freeze := mandalatest.Build(t, []mandalatest.In{{Src: iss, Vout: 0}},
+		[]mandalatest.Out{mgrActionOut(t, id, AdminDetails{Kind: "freezeOutput", Outpoint: frozenOp})}, nil)
+	lkAdmit(t, ls, freeze, ls.Topic(), 0)
+	after, err := st.GetAssetState(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := before
+	want.FrozenOutpoints = append(slices.Clone(before.FrozenOutpoints), FrozenRef{Outpoint: frozenOp, Amount: amt(100), Owner: mandalatest.Holder.Identity})
+	want.LastProcessedHeight, want.LastProcessedOffset, want.LastAdmitSeq = after.LastProcessedHeight, after.LastProcessedOffset, after.LastAdmitSeq
+	if !sameJSON(after, want) || after.LastAdmitSeq <= before.LastAdmitSeq {
+		t.Fatalf("after the freeze:\n got %+v\nwant %+v", after, want)
 	}
 }

@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"log"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
@@ -887,6 +888,57 @@ func (s *Store) RawTxHexByTxid(ctx context.Context, txid string) (string, bool, 
 	return tx.Hex(), true, nil
 }
 
+// rawTxFilter selects the pre-split output documents of txid, which carry their BEEF inline (the txid index serves
+// it). txBeefBytes reads one of them only when the txid has no engineBeefs document.
+func rawTxFilter(txid string) bson.D {
+	return bson.D{{Key: "txid", Value: txid}, {Key: "beef", Value: bson.D{{Key: "$exists", Value: true}}}}
+}
+
+// rawTxReaders bounds the concurrent reads of one RawTxHexesByTxid call.
+const rawTxReaders = 8
+
+// RawTxHexesByTxid is RawTxHexByTxid for many txids: one single-document read per txid (at most rawTxReaders at a
+// time), so a txid with many outputs ships one BEEF, not one per output. Txids with no such document, or whose BEEF
+// lacks them, are absent. A malformed txid or an unparseable BEEF is an error.
+func (s *Store) RawTxHexesByTxid(ctx context.Context, txids []string) (map[string]string, error) {
+	out := make(map[string]string, len(txids))
+	for _, txid := range txids {
+		if _, err := chainhash.NewHashFromHex(txid); err != nil {
+			return nil, fmt.Errorf("enginestore: bad txid %q: %w", txid, err)
+		}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		mu       sync.Mutex
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	slots := make(chan struct{}, rawTxReaders)
+	for _, txid := range txids {
+		slots <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer func() { <-slots; wg.Done() }()
+			hex, ok, err := s.RawTxHexByTxid(ctx, txid)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err != nil && firstErr == nil:
+				firstErr = err
+				cancel()
+			case err == nil && ok:
+				out[txid] = hex
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return out, nil
+}
+
 // OutputBeefBytes returns the BEEF bytes stored for one (topic, txid, vout) —
 // exactly what InsertOutputs recorded, spent or not — or (nil, false, nil)
 // when the topic never admitted that outpoint. It backs the
@@ -1218,6 +1270,70 @@ func (s *Store) AdmittedOutputState(ctx context.Context, txid string, vout uint3
 		return script, false, "", true, nil
 	}
 	return script, true, doc.SpendTxid, true, nil
+}
+
+// OutputSpendStates reads, in one query and without the BEEF, whether each of ops has an output document on topic
+// (a key of the result) and whether it is marked spent (its value); outpoints with no document are absent. The
+// query reads the unique {topic, txid, outputIndex} index at the asked outpoints only (outputSpendStatesFilter). It
+// backs the color-* lookups, which need no script. Not part of engine.Storage.
+func (s *Store) OutputSpendStates(ctx context.Context, topic string, ops []transaction.Outpoint) (map[transaction.Outpoint]bool, error) {
+	out := make(map[transaction.Outpoint]bool, len(ops))
+	if len(ops) == 0 {
+		return out, nil
+	}
+	asked := make(map[transaction.Outpoint]bool, len(ops))
+	for _, op := range ops {
+		asked[op] = true
+	}
+	cur, err := s.outputs.Find(ctx, outputSpendStatesFilter(topic, ops),
+		options.Find().SetProjection(bson.D{{Key: "_id", Value: 0}, {Key: "txid", Value: 1}, {Key: "outputIndex", Value: 1}, {Key: "spent", Value: 1}}))
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(ctx)
+	for cur.Next(ctx) {
+		var doc struct {
+			Txid        string `bson:"txid"`
+			OutputIndex uint32 `bson:"outputIndex"`
+			Spent       bool   `bson:"spent"`
+		}
+		if err := cur.Decode(&doc); err != nil {
+			return nil, err
+		}
+		h, err := chainhash.NewHashFromHex(doc.Txid)
+		if err != nil {
+			return nil, fmt.Errorf("enginestore: bad stored txid %q: %w", doc.Txid, err)
+		}
+		if op := (transaction.Outpoint{Txid: *h, Index: doc.OutputIndex}); asked[op] {
+			out[op] = doc.Spent
+		}
+	}
+	return out, cur.Err()
+}
+
+// outputSpendStatesFilter is an $or with one arm per asked txid, each {topic, txid, outputIndex $in that txid's asked
+// vouts}, so it matches exactly the asked outpoints (never the cross pairs of their txids and vouts) and every arm is
+// one range of the unique {topic, txid, outputIndex} index (topic sits in each arm, so no topic-only index wins).
+func outputSpendStatesFilter(topic string, ops []transaction.Outpoint) bson.D {
+	var txids []string
+	vouts := map[string]bson.A{}
+	seen := map[transaction.Outpoint]bool{}
+	for _, op := range ops {
+		if seen[op] {
+			continue
+		}
+		seen[op] = true
+		t := op.Txid.String()
+		if _, ok := vouts[t]; !ok {
+			txids = append(txids, t)
+		}
+		vouts[t] = append(vouts[t], op.Index)
+	}
+	or := make(bson.A, 0, len(txids))
+	for _, t := range txids {
+		or = append(or, bson.D{{Key: "topic", Value: topic}, {Key: "txid", Value: t}, {Key: "outputIndex", Value: bson.D{{Key: "$in", Value: vouts[t]}}}})
+	}
+	return bson.D{{Key: "$or", Value: or}}
 }
 
 // storedOutputScript decodes output vout of txid from an output document's stored BEEF (fail closed on any fault).

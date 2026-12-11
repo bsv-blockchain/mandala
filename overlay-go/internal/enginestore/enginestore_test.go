@@ -11,6 +11,7 @@ package enginestore
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -1047,6 +1048,58 @@ func TestRawTxHexByTxid(t *testing.T) {
 
 	if _, _, err := st.RawTxHexByTxid(ctx, "not-a-txid"); err == nil {
 		t.Fatal("bad txid: want an error, got nil")
+	}
+}
+
+// P8 / review P2-5: the activity route's raw-tx read answers exactly what RawTxHexByTxid answers per txid, and
+// reads one document per txid (one BEEF shipped per txid), however many outputs the transaction has: the txid's
+// engineBeefs document (P5), by _id. The pre-split fallback (rawTxFilter) stays served by the txid index.
+func TestRawTxHexesByTxidReadsOneDocumentPerTxid(t *testing.T) {
+	ctx := context.Background()
+	db := testDB(t)
+	st := mustNew(t, db)
+	a, b, noBeef := newTx(0x51, 20), newTx(0x52, 1), newTx(0x53, 1)
+	if err := st.InsertOutputs(ctx, topic, a.TxID(), []uint32{0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}, nil, beefFor(t, a), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertOutputs(ctx, topic, b.TxID(), []uint32{0}, nil, beefFor(t, b), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertOutputs(ctx, "tm_other", a.TxID(), []uint32{1, 2}, nil, beefFor(t, a), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertOutputs(ctx, topic, noBeef.TxID(), []uint32{0}, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	missing := newTx(0x54, 1).TxID().String()
+	got, err := st.RawTxHexesByTxid(ctx, []string{a.TxID().String(), b.TxID().String(), noBeef.TxID().String(), missing})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{a.TxID().String(): a.Hex(), b.TxID().String(): b.Hex()}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("hexes = %v, want %v", got, want)
+	}
+	if got, err := st.RawTxHexesByTxid(ctx, nil); err != nil || len(got) != 0 {
+		t.Fatalf("no txids = %v, %v", got, err)
+	}
+	if _, err := st.RawTxHexesByTxid(ctx, []string{"not-a-txid"}); err == nil {
+		t.Fatal("bad txid: want an error, got nil")
+	}
+	legacy := testmongo.FindCmd("engineOutputs", rawTxFilter(a.TxID().String()), nil, 0, 1)
+	testmongo.RequireIndexServed(t, "RawTxHexesByTxid (pre-split fallback)", testmongo.WinningPlan(t, db, legacy), "txid_1")
+	cmd := testmongo.FindCmd("engineBeefs", bson.D{{Key: "_id", Value: a.TxID().String()}}, nil, 0, 1)
+	var stats struct {
+		ExecutionStats struct {
+			NReturned         int64 `bson:"nReturned"`
+			TotalDocsExamined int64 `bson:"totalDocsExamined"`
+		} `bson:"executionStats"`
+	}
+	if err := db.RunCommand(ctx, bson.D{{Key: "explain", Value: cmd}, {Key: "verbosity", Value: "executionStats"}}).Decode(&stats); err != nil {
+		t.Fatal(err)
+	}
+	if e := stats.ExecutionStats; e.NReturned != 1 || e.TotalDocsExamined != 1 {
+		t.Fatalf("read of a 20-output tx: returned %d, examined %d; want one document", e.NReturned, e.TotalDocsExamined)
 	}
 }
 

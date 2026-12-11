@@ -31,7 +31,7 @@ var (
 
 func tokHex(id string) string { return strings.TrimSuffix(id, "_0") }
 
-// noTokenReads gives a stub AdminStore the six token-route reads Task 24 added to AdminStore. Every call fails, so a
+// noTokenReads gives a stub AdminStore the token-route reads Task 24 added to AdminStore. Every call fails, so a
 // stub that embeds it and is asked for a token route answers 500, never a fabricated 200.
 type noTokenReads struct{}
 
@@ -43,8 +43,11 @@ func (noTokenReads) GetAssetState(context.Context, string) (mandala.AssetAdminSt
 func (noTokenReads) GetTokenRow(context.Context, string, uint32) (*mandala.TokenRecord, error) {
 	return nil, errNoTokenReads
 }
-func (noTokenReads) FindAdminHistory(context.Context, string, int64, int64) ([]mandala.AdminHistoryEntry, error) {
-	return nil, errNoTokenReads
+func (noTokenReads) EachAdminHistory(context.Context, string, func(mandala.AdminHistoryEntry) error) error {
+	return errNoTokenReads
+}
+func (noTokenReads) SummarizeAdminHistory(context.Context, string) (mandala.AdminHistorySummary, error) {
+	return mandala.AdminHistorySummary{}, errNoTokenReads
 }
 func (noTokenReads) PageAdminHistoryNewestFirst(context.Context, string, int64, int64) ([]mandala.AdminHistoryEntry, error) {
 	return nil, errNoTokenReads
@@ -78,8 +81,11 @@ func (s *tokStubStore) GetAssetState(_ context.Context, id string) (mandala.Asse
 func (s *tokStubStore) GetTokenRow(context.Context, string, uint32) (*mandala.TokenRecord, error) {
 	return nil, s.hit()
 }
-func (s *tokStubStore) FindAdminHistory(context.Context, string, int64, int64) ([]mandala.AdminHistoryEntry, error) {
-	return nil, s.hit()
+func (s *tokStubStore) EachAdminHistory(context.Context, string, func(mandala.AdminHistoryEntry) error) error {
+	return s.hit()
+}
+func (s *tokStubStore) SummarizeAdminHistory(context.Context, string) (mandala.AdminHistorySummary, error) {
+	return mandala.AdminHistorySummary{}, s.hit()
 }
 func (s *tokStubStore) PageAdminHistoryNewestFirst(_ context.Context, _ string, limit, offset int64) ([]mandala.AdminHistoryEntry, error) {
 	s.pageLimit.Store(limit)
@@ -388,6 +394,15 @@ func TestAdminHistoryRoutesReadTheToken(t *testing.T) {
 		!strings.Contains(string(body), `"delta":"-200"`) || !strings.Contains(string(body), `"delta":"500"`) {
 		t.Fatalf("history (fold order, string deltas): %d %s", code, body)
 	}
+	// The streamed body is byte-for-byte what encoding the whole slice gives.
+	rows, err := s.FindAdminHistory(ctx, tokA, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := json.Marshal(rows)
+	if code, hdr, body := tokGet(t, f, "/admin/admin-history/"+tokA, nil); code != 200 || string(body) != string(want) || !strings.HasPrefix(hdr.Get("Content-Type"), "application/json") {
+		t.Fatalf("history body = %d %q %s, want %s", code, hdr.Get("Content-Type"), body, want)
+	}
 	if code, _, body := tokGet(t, f, "/admin/admin-history-page/"+tokA+"?limit=2", nil); code != 200 || strings.Join(kinds(body), ",") != "pause,redeem" {
 		t.Fatalf("history page (newest first): %d %s", code, body)
 	}
@@ -420,19 +435,6 @@ func TestAdminHistoryPageClampsLikeTS(t *testing.T) {
 	}
 }
 
-func TestSummarizeAdminHistoryDedupesPerOutpoint(t *testing.T) {
-	got, err := summarizeAdminHistory([]mandala.AdminHistoryEntry{
-		{Txid: "a", OutputIndex: 1, Kind: "issue", Delta: amt(500)},
-		{Txid: "a", OutputIndex: 1, Kind: "issue", Delta: amt(500)},
-		{Txid: "b", OutputIndex: 1, Kind: "redeem", Delta: amt(-200)},
-		{Txid: "c", OutputIndex: 1, Kind: "pause", Delta: amt(0)},
-		{Txid: "d", OutputIndex: 1, Kind: "reissue", Delta: amt(50)},
-	})
-	if err != nil || got.TotalIssued.String() != "550" || got.TotalRedeemed.String() != "200" || got.ActionCount != 4 {
-		t.Fatalf("summary = %+v, %v", got, err)
-	}
-}
-
 // Every token amount in JSON is a decimal string (contract §0, §6); actionCount stays a number.
 func TestAdminSummaryTotalsAreStrings(t *testing.T) {
 	s := tokStore(t)
@@ -449,19 +451,6 @@ func TestAdminSummaryTotalsAreStrings(t *testing.T) {
 	f := newServer(nil, nil, s, nil, WithTokenHosting(tokHosting(tokA)))
 	code, _, body := tokGet(t, f, "/admin/admin-summary/"+tokA, nil)
 	tokRequireJSON(t, code, body, 200, `{"totalIssued":"18446744073709551615","totalRedeemed":"5","actionCount":2}`)
-	// Σ issued past 2^64 is exact
-	two, err := summarizeAdminHistory([]mandala.AdminHistoryEntry{
-		{Txid: "a", OutputIndex: 0, Delta: amount.FromUint64(math.MaxUint64)},
-		{Txid: "b", OutputIndex: 0, Delta: amount.FromUint64(math.MaxUint64)},
-	})
-	if err != nil || two.TotalIssued.String() != "36893488147419103230" || two.TotalRedeemed.String() != "0" {
-		t.Fatalf("summary = %+v, %v", two, err)
-	}
-	// a total beyond the storage range is an error, never a clamp
-	max, _ := amount.FromBig(amount.MaxStorable())
-	if got, err := summarizeAdminHistory([]mandala.AdminHistoryEntry{{Txid: "a", Delta: max}, {Txid: "b", Delta: amt(1)}}); err == nil {
-		t.Fatalf("summary beyond 10^34-1 = %+v", got)
-	}
 }
 
 func TestAssetStateFrozenAmountIsString(t *testing.T) {

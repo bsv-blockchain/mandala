@@ -125,16 +125,16 @@ type TokenLookupService struct {
 	tokenID, topic, name string
 	verifier             LinkageVerifier
 	store                *Store
-	eng                  EngineOutputReader // the color-* reads (the engine's documents on topic)
-	admissions           AdmissionReader    // = store
-	states               assetStateReader   // = store
+	eng                  ColorOutputReader   // the color-* reads (the engine's documents on topic)
+	admissions           liveAdmissionReader // = store
+	states               assetStateReader    // = store
 }
 
 var _ engine.LookupService = (*TokenLookupService)(nil)
 
 // NewTokenLookupService builds ls_color_<tokenID> on the shared store and the engine's output reader;
 // a missing store or engine reader is refused (the color-* answers cannot fail open).
-func NewTokenLookupService(tokenID string, v LinkageVerifier, store *Store, eng EngineOutputReader) (*TokenLookupService, error) {
+func NewTokenLookupService(tokenID string, v LinkageVerifier, store *Store, eng ColorOutputReader) (*TokenLookupService, error) {
 	topic, err := TokenTopic(tokenID)
 	if err != nil {
 		return nil, err
@@ -218,11 +218,13 @@ func (l *TokenLookupService) recordAction(ctx context.Context, a *lookupAdmitted
 	if readErr != nil {
 		return readErr // the row is kept without a context; the boot refold folds it
 	}
-	state, err := l.store.GetAssetState(ctx, a.output.TokenID)
+	// The fold changes no list entry but the action's own outpoint or identity key: read those and write the delta.
+	ops, ids := foldKeys(action.Details)
+	state, err := l.store.GetAssetStateFor(ctx, a.output.TokenID, ops, ids)
 	if err != nil {
 		return err
 	}
-	return l.store.PutAssetState(ctx, foldEntry(state, action.Details, entry, fc))
+	return l.store.ApplyAssetState(ctx, state, foldEntry(state, action.Details, entry, fc))
 }
 
 // indexDeploy stores the decoded deploy payload and the token's first state with its fee rate.
@@ -297,10 +299,11 @@ func (l *TokenLookupService) storeOwnerRow(ctx context.Context, a *lookupAdmitte
 	}
 	inserted, err := l.store.StoreTokenIfAbsent(ctx, TokenRecord{Txid: a.txid, OutputIndex: o.Index, TokenID: o.TokenID,
 		Amount: amount.FromUint64(o.Amount), IdentityKey: identityKey, CreatedAt: createdAt})
-	if err != nil || !inserted {
+	if !inserted {
 		return err // credit on insert only: a replay never credits twice
 	}
-	return l.store.AdjustBalance(ctx, identityKey, amount.FromUint64(o.Amount))
+	// The row is in even when its supply-counter write failed (err): credit it, a retry would find it and not credit.
+	return errors.Join(err, l.store.AdjustBalance(ctx, identityKey, amount.FromUint64(o.Amount)))
 }
 
 func (l *TokenLookupService) OutputSpent(ctx context.Context, p *engine.OutputSpent) error {

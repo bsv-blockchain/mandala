@@ -46,7 +46,8 @@ type Store struct {
 	linkage       *mongo.Collection // mandalaLinkageRecords
 	balances      *mongo.Collection // mandalaBalances
 	metadata      *mongo.Collection // mandalaMetadata
-	states        *mongo.Collection // mandalaAssetStates
+	states        *mongo.Collection // mandalaAssetStates (scalars)
+	stateEntries  *mongo.Collection // mandalaAssetStateEntries (the lists, assetstate_store.go)
 	history       *mongo.Collection // mandalaAdminHistory
 	counters      *mongo.Collection // mandalaCounters
 	tokenRegistry *mongo.Collection // mandalaTokenRegistry
@@ -55,6 +56,7 @@ type Store struct {
 
 	fresh   *freshJournals    // owner batches RecordOwners inserted whole, for the token lookups (lookup_batch.go)
 	pending *mongo.Collection // mandalaPendingEvictions
+	supply  *mongo.Collection // mandalaSupply (supply.go)
 }
 
 var (
@@ -89,6 +91,7 @@ func NewStore(db *mongo.Database) (*Store, error) {
 		balances:      db.Collection(BalancesCollection),
 		metadata:      db.Collection(MetadataCollection),
 		states:        db.Collection(AssetStatesCollection),
+		stateEntries:  db.Collection(AssetStateEntriesCollection),
 		history:       db.Collection(AdminHistoryCollection),
 		counters:      db.Collection(CountersCollection),
 		tokenRegistry: db.Collection(TokenRegistryCollection),
@@ -96,6 +99,7 @@ func NewStore(db *mongo.Database) (*Store, error) {
 		admissions:    db.Collection(AdmissionsCollection),
 		fresh:         newFreshJournals(freshJournalsSize),
 		pending:       db.Collection(PendingEvictionsCollection),
+		supply:        db.Collection(SupplyCollection),
 	}
 	// A fresh options builder per unique index: IndexView.CreateMany calls SetName on the builder it
 	// is given, so one shared builder would hand its first index name to every later index.
@@ -103,7 +107,9 @@ func NewStore(db *mongo.Database) (*Store, error) {
 	indexes := []storeIndexSpec{
 		{s.owners, OwnersCollection, mongo.IndexModel{Keys: storeAsc("txid", "outputIndex", "topic"), Options: uniq()}},
 		{s.tokens, TokensCollection, mongo.IndexModel{Keys: storeAsc("txid", "outputIndex"), Options: uniq()}},
-		{s.tokens, TokensCollection, mongo.IndexModel{Keys: storeAsc("tokenId")}},
+		// Every token-row page and every {tokenId} read (its prefix). It replaces the {tokenId} index older stores also
+		// carry, which is left in place there: a redundant index costs writes, not answers.
+		{s.tokens, TokensCollection, mongo.IndexModel{Keys: storeAsc("tokenId", "txid", "outputIndex")}},
 		{s.tokens, TokensCollection, mongo.IndexModel{Keys: storeAsc("identityKey")}},
 		{s.authorities, AuthoritiesCollection, mongo.IndexModel{Keys: storeAsc("txid", "outputIndex"), Options: uniq()}},
 		{s.authorities, AuthoritiesCollection, mongo.IndexModel{Keys: storeAsc("topic", "tokenId")}},
@@ -113,6 +119,7 @@ func NewStore(db *mongo.Database) (*Store, error) {
 		{s.balances, BalancesCollection, mongo.IndexModel{Keys: storeAsc("identityKey"), Options: uniq()}},
 		{s.metadata, MetadataCollection, mongo.IndexModel{Keys: storeAsc("tokenId"), Options: uniq()}},
 		{s.states, AssetStatesCollection, mongo.IndexModel{Keys: storeAsc("tokenId"), Options: uniq()}},
+		{s.stateEntries, AssetStateEntriesCollection, mongo.IndexModel{Keys: storeAsc("tokenId", "kind", "key"), Options: uniq()}},
 		{s.history, AdminHistoryCollection, mongo.IndexModel{Keys: storeAsc("tokenId", "height", "offset", "admitSeq")}},
 		{s.history, AdminHistoryCollection, mongo.IndexModel{Keys: storeAsc("tokenId", "txid", "outputIndex"), Options: uniq()}},
 		{s.history, AdminHistoryCollection, mongo.IndexModel{Keys: storeAsc("txid")}},
@@ -128,12 +135,16 @@ func NewStore(db *mongo.Database) (*Store, error) {
 		{s.admissions, AdmissionsCollection, mongo.IndexModel{Keys: storeAsc("restore.spentOutpoints")}},
 		{s.pending, PendingEvictionsCollection, mongo.IndexModel{Keys: storeAsc("txid"), Options: uniq()}},
 		{s.pending, PendingEvictionsCollection, mongo.IndexModel{Keys: storeAsc("nextCheckAt")}},
+		{s.supply, SupplyCollection, mongo.IndexModel{Keys: storeAsc("tokenId", "shard"), Options: uniq()}},
 	}
 	ctx := context.Background()
 	for _, ix := range indexes {
 		if _, err := ix.coll.Indexes().CreateOne(ctx, ix.model); err != nil {
 			return nil, fmt.Errorf("mandala store: index creation failed on %s: %w", ix.name, err)
 		}
+	}
+	if err := s.migrateAssetStateLists(ctx); err != nil {
+		return nil, fmt.Errorf("mandala store: moving the asset-state lists into %s: %w", AssetStateEntriesCollection, err)
 	}
 	return s, nil
 }
@@ -274,12 +285,19 @@ func (s *Store) GetTokenRow(ctx context.Context, txid string, vout uint32) (*Tok
 	return &r, nil
 }
 
-// StoreTokenIfAbsent stores the value row unless one exists: true iff this call inserted.
+// StoreTokenIfAbsent stores the value row unless one exists: true iff this call inserted. The inserting call adds
+// the amount to the token's supply counter (supply.go).
 func (s *Store) StoreTokenIfAbsent(ctx context.Context, r TokenRecord) (bool, error) {
-	return storeInsertIfAbsent(ctx, s.tokens, storeOutpoint(r.Txid, r.OutputIndex), r)
+	inserted, err := storeInsertIfAbsent(ctx, s.tokens, storeOutpoint(r.Txid, r.OutputIndex), r)
+	if err != nil || !inserted {
+		return inserted, err
+	}
+	return true, s.adjustSupply(ctx, r.TokenID, r.Txid, r.Amount)
 }
 
-// TakeToken removes and returns the value row of (txid, vout), or nil: exactly one caller gets it.
+// TakeToken removes and returns the value row of (txid, vout), or nil: exactly one caller gets it, and that call
+// takes the amount off the token's supply counter. A counter fault is returned with the row: the row is gone, so the
+// caller still debits the owner. StoreTokenIfAbsent likewise returns inserted=true with a counter fault.
 func (s *Store) TakeToken(ctx context.Context, txid string, vout uint32) (*TokenRecord, error) {
 	var r TokenRecord
 	err := s.tokens.FindOneAndDelete(ctx, storeOutpoint(txid, vout),
@@ -290,7 +308,7 @@ func (s *Store) TakeToken(ctx context.Context, txid string, vout uint32) (*Token
 	if err != nil {
 		return nil, err
 	}
-	return &r, nil
+	return &r, s.adjustSupply(ctx, r.TokenID, r.Txid, r.Amount.Neg())
 }
 
 // storeOutpointText is TS MandalaStorageManager OUTPOINT: case-insensitive txid, vout of 1-10 digits.
@@ -299,15 +317,13 @@ var storeOutpointText = regexp.MustCompile(`^([0-9a-fA-F]{64})\.(0|[1-9]\d{0,9})
 // liveTokenFilter is TS liveTokenFilter: the token's rows minus its evicted outpoints (txid
 // lowercased; malformed entries ignored).
 func (s *Store) liveTokenFilter(ctx context.Context, tokenID string) (bson.D, error) {
-	var st struct {
-		EvictedOutpoints []string `bson:"evictedOutpoints"`
-	}
-	if _, err := storeFindOne(ctx, s.states, bson.D{{Key: "tokenId", Value: tokenID}}, &st); err != nil {
+	evicted, err := s.evictedOutpoints(ctx, tokenID)
+	if err != nil {
 		return nil, err
 	}
 	filter := bson.D{{Key: "tokenId", Value: tokenID}}
 	nor := bson.A{}
-	for _, op := range st.EvictedOutpoints {
+	for _, op := range evicted {
 		m := storeOutpointText.FindStringSubmatch(op)
 		if m == nil {
 			continue
@@ -324,13 +340,32 @@ func (s *Store) liveTokenFilter(ctx context.Context, tokenID string) (bson.D, er
 	return filter, nil
 }
 
-// FindTokensByTokenID pages the token's live value rows in (txid, outputIndex) order; limit 0 = all.
+// tokenRowsSort is the order of every page over a token's value rows. Under the tokenId equality it is the order of
+// the {tokenId, txid, outputIndex} index, which serves it: a page never sorts the token's rows in memory.
+var tokenRowsSort = storeAsc("txid", "outputIndex")
+
+// tokenRowsAfter narrows filter to the rows strictly after the keyset cursor in tokenRowsSort order (nil = from the
+// start). The bound is one index range, txid >= after.txid, plus a residual that drops the cursor's own tx up to and
+// including its vout: those are at most one transaction's outputs.
+func tokenRowsAfter(filter bson.D, after *Outpoint) bson.D {
+	if after == nil {
+		return filter
+	}
+	return append(slices.Clone(filter),
+		bson.E{Key: "txid", Value: bson.D{{Key: "$gte", Value: after.Txid}}},
+		bson.E{Key: "$nor", Value: bson.A{bson.D{{Key: "txid", Value: after.Txid}, {Key: "outputIndex", Value: bson.D{{Key: "$lte", Value: after.OutputIndex}}}}}},
+	)
+}
+
+// FindTokensByTokenID pages the token's live value rows in (txid, outputIndex) order; limit 0 = all. It backs the
+// /lookup tokenId query, whose wire takes a skip (0-100000): the {tokenId, txid, outputIndex} index serves the
+// order, so the skip walks index keys and nothing is sorted in memory.
 func (s *Store) FindTokensByTokenID(ctx context.Context, tokenID string, limit, skip int64) ([]TokenRecord, error) {
 	filter, err := s.liveTokenFilter(ctx, tokenID)
 	if err != nil {
 		return nil, err
 	}
-	opts := options.Find().SetSort(storeAsc("txid", "outputIndex")).SetSkip(skip).SetProjection(bson.D{{Key: "_id", Value: 0}})
+	opts := options.Find().SetSort(tokenRowsSort).SetSkip(skip).SetProjection(bson.D{{Key: "_id", Value: 0}})
 	if limit > 0 {
 		opts = opts.SetLimit(limit)
 	}
@@ -338,41 +373,17 @@ func (s *Store) FindTokensByTokenID(ctx context.Context, tokenID string, limit, 
 	return storeAll[TokenRecord](ctx, cur, err)
 }
 
-// ListTokenRowsByTokenID pages every value row of the token in (txid, outputIndex) order, evicted
-// outpoints included (a plain {tokenId} filter, unlike FindTokensByTokenID); limit 0 = all. The
-// V-13 sweep reads it, so a dead row is seen whatever the asset state lists.
-func (s *Store) ListTokenRowsByTokenID(ctx context.Context, tokenID string, limit, skip int64) ([]TokenRecord, error) {
-	opts := options.Find().SetSort(storeAsc("txid", "outputIndex")).SetSkip(skip).SetProjection(bson.D{{Key: "_id", Value: 0}})
+// ListTokenRowsByTokenID pages every value row of the token in (txid, outputIndex) order, strictly after the keyset
+// cursor (nil = from the start), evicted outpoints included (a plain {tokenId} filter, unlike FindTokensByTokenID);
+// limit 0 = all. The V-13 sweep reads it, so a dead row is seen whatever the asset state lists. Each page is one
+// index range of {tokenId, txid, outputIndex}: its cost is the page, not the rows before it.
+func (s *Store) ListTokenRowsByTokenID(ctx context.Context, tokenID string, limit int64, after *Outpoint) ([]TokenRecord, error) {
+	opts := options.Find().SetSort(tokenRowsSort).SetProjection(bson.D{{Key: "_id", Value: 0}})
 	if limit > 0 {
 		opts = opts.SetLimit(limit)
 	}
-	cur, err := s.tokens.Find(ctx, bson.D{{Key: "tokenId", Value: tokenID}}, opts)
+	cur, err := s.tokens.Find(ctx, tokenRowsAfter(bson.D{{Key: "tokenId", Value: tokenID}}, after), opts)
 	return storeAll[TokenRecord](ctx, cur, err)
-}
-
-// CirculatingSupply sums the token's live value rows exactly (big.Int over Decimal128 rows). A row
-// whose amount is not a Decimal128 (an old-format store) fails the read.
-func (s *Store) CirculatingSupply(ctx context.Context, tokenID string) (*big.Int, error) {
-	filter, err := s.liveTokenFilter(ctx, tokenID)
-	if err != nil {
-		return nil, err
-	}
-	cur, err := s.tokens.Find(ctx, filter, options.Find().SetProjection(bson.D{{Key: "_id", Value: 0}, {Key: "amount", Value: 1}}))
-	if err != nil {
-		return nil, err
-	}
-	defer cur.Close(ctx)
-	sum := new(big.Int)
-	for cur.Next(ctx) {
-		var row struct {
-			Amount Amount `bson:"amount"`
-		}
-		if err := cur.Decode(&row); err != nil {
-			return nil, err
-		}
-		sum.Add(sum, row.Amount.Big())
-	}
-	return sum, cur.Err()
 }
 
 // IndexedVoutsByTxid lists, ascending and unique, the vouts of txid that hold a value or an
@@ -478,9 +489,9 @@ func (s *Store) RepairOwnerRow(ctx context.Context, journal OwnerRecord) (bool, 
 		return false, err
 	}
 	if journal.Role == brc162.RoleValue {
-		if err := s.AdjustBalance(ctx, journal.IdentityKey, journal.Amount); err != nil {
-			return true, err
-		}
+		// Both derived writes run whatever the other's outcome: the row is in, and a retry would not credit it.
+		return true, errors.Join(s.adjustSupply(ctx, journal.TokenID, journal.Txid, journal.Amount),
+			s.AdjustBalance(ctx, journal.IdentityKey, journal.Amount))
 	}
 	return true, nil
 }
@@ -677,49 +688,7 @@ func (s *Store) AllMetadata(ctx context.Context) ([]MetadataRecord, error) {
 	return storeAll[MetadataRecord](ctx, cur, err)
 }
 
-// ---- asset state ----
-
-// storeNormalizedState gives every list a non-nil value, so a state is never written with a BSON null
-// list and always reads back as JSON [].
-func storeNormalizedState(st AssetAdminState) AssetAdminState {
-	if st.BlockedIdentities == nil {
-		st.BlockedIdentities = []string{}
-	}
-	if st.AllowedIdentities == nil {
-		st.AllowedIdentities = []string{}
-	}
-	if st.FrozenOutpoints == nil {
-		st.FrozenOutpoints = []FrozenRef{}
-	}
-	if st.EvictedOutpoints == nil {
-		st.EvictedOutpoints = []string{}
-	}
-	return st
-}
-
-// GetAssetState reads the token's state; a token with none reads DefaultAssetState(tokenID, nil),
-// which is not persisted.
-func (s *Store) GetAssetState(ctx context.Context, tokenID string) (AssetAdminState, error) {
-	var st AssetAdminState
-	found, err := storeFindOne(ctx, s.states, bson.D{{Key: "tokenId", Value: tokenID}}, &st)
-	if err != nil {
-		return AssetAdminState{}, err
-	}
-	if !found {
-		return DefaultAssetState(tokenID, nil), nil
-	}
-	return storeNormalizedState(st), nil
-}
-
-// PutAssetState replaces the token's state ($set upsert by tokenId).
-func (s *Store) PutAssetState(ctx context.Context, st AssetAdminState) error {
-	return storeUpsertSet(ctx, s.states, bson.D{{Key: "tokenId", Value: st.TokenID}}, storeNormalizedState(st))
-}
-
-// PutAssetStateIfAbsent stores the state unless the token has one: true iff this call inserted.
-func (s *Store) PutAssetStateIfAbsent(ctx context.Context, st AssetAdminState) (bool, error) {
-	return storeInsertIfAbsent(ctx, s.states, bson.D{{Key: "tokenId", Value: st.TokenID}}, storeNormalizedState(st))
-}
+// ---- asset state: assetstate_store.go ----
 
 // ---- admin history ----
 
@@ -734,14 +703,97 @@ func (s *Store) AppendAdminHistory(ctx context.Context, e AdminHistoryEntry) (bo
 	}, e)
 }
 
+// adminFoldSort is the fold order, served by the {tokenId, height, offset, admitSeq} index.
+var adminFoldSort = storeAsc("height", "offset", "admitSeq")
+
 // FindAdminHistory lists the token's history in fold order (height, offset, admitSeq); limit 0 = all.
 func (s *Store) FindAdminHistory(ctx context.Context, tokenID string, limit, skip int64) ([]AdminHistoryEntry, error) {
-	opts := options.Find().SetSort(storeAsc("height", "offset", "admitSeq")).SetSkip(skip).SetProjection(bson.D{{Key: "_id", Value: 0}})
+	opts := options.Find().SetSort(adminFoldSort).SetSkip(skip).SetProjection(bson.D{{Key: "_id", Value: 0}})
 	if limit > 0 {
 		opts = opts.SetLimit(limit)
 	}
 	cur, err := s.history.Find(ctx, bson.D{{Key: "tokenId", Value: tokenID}}, opts)
 	return storeAll[AdminHistoryEntry](ctx, cur, err)
+}
+
+// EachAdminHistory calls fn with every history row of the token in fold order, read through a cursor so the whole
+// history is never held decoded at once (the /admin/admin-history route encodes each row into its buffered body as it
+// reads). An error from fn stops the walk and is returned.
+func (s *Store) EachAdminHistory(ctx context.Context, tokenID string, fn func(AdminHistoryEntry) error) error {
+	cur, err := s.history.Find(ctx, bson.D{{Key: "tokenId", Value: tokenID}}, options.Find().SetSort(adminFoldSort).SetProjection(bson.D{{Key: "_id", Value: 0}}))
+	if err != nil {
+		return err
+	}
+	defer cur.Close(ctx)
+	for cur.Next(ctx) {
+		var e AdminHistoryEntry
+		if err := cur.Decode(&e); err != nil {
+			return err
+		}
+		if err := fn(e); err != nil {
+			return err
+		}
+	}
+	return cur.Err()
+}
+
+// AdminHistorySummary is the /admin/admin-summary body: the totals are exact decimal strings in JSON, actionCount a
+// number (contract §0, §6).
+type AdminHistorySummary struct {
+	TotalIssued   Amount `json:"totalIssued"`
+	TotalRedeemed Amount `json:"totalRedeemed"`
+	ActionCount   int64  `json:"actionCount"`
+}
+
+func adminSummaryPipeline(tokenID string) mongo.Pipeline {
+	zero := zeroAmount() // a Decimal128 0, so a sum of only zero deltas still reads as an Amount
+	return mongo.Pipeline{
+		{{Key: "$match", Value: bson.D{{Key: "tokenId", Value: tokenID}}}},
+		{{Key: "$group", Value: bson.D{
+			{Key: "_id", Value: nil},
+			{Key: "issued", Value: bson.D{{Key: "$sum", Value: bson.D{{Key: "$cond", Value: bson.A{bson.D{{Key: "$gt", Value: bson.A{"$delta", zero}}}, "$delta", zero}}}}}},
+			{Key: "redeemed", Value: bson.D{{Key: "$sum", Value: bson.D{{Key: "$cond", Value: bson.A{bson.D{{Key: "$lt", Value: bson.A{"$delta", zero}}},
+				bson.D{{Key: "$subtract", Value: bson.A{zero, "$delta"}}}, zero}}}}}},
+			{Key: "count", Value: bson.D{{Key: "$sum", Value: 1}}},
+			// $sum adds doubles and ints and skips strings: count the rows whose delta is not a Decimal128 (missing
+			// included) so the summary fails on them as the per-row decode did.
+			{Key: "nonDecimal", Value: bson.D{{Key: "$sum", Value: bson.D{{Key: "$cond", Value: bson.A{
+				bson.D{{Key: "$ne", Value: bson.A{bson.D{{Key: "$type", Value: "$delta"}}, "decimal"}}}, 1, 0}}}}}},
+		}}},
+	}
+}
+
+// SummarizeAdminHistory is TS summarizeHistory as one aggregate: Σ positive delta issued, Σ |negative delta|
+// redeemed, one action per row. TS dedupes per (txid, outputIndex) because its re-admits append duplicates; here the
+// unique (tokenId, txid, outputIndex) index means a token's rows are already one per outpoint. Decimal128 sums of
+// integers are exact below 10^34; a total beyond the storage range comes back rounded, does not decode, and is an
+// error, never a clamp. A row whose delta is not a Decimal128 (old-format data) is an error too.
+func (s *Store) SummarizeAdminHistory(ctx context.Context, tokenID string) (AdminHistorySummary, error) {
+	cur, err := s.history.Aggregate(ctx, adminSummaryPipeline(tokenID))
+	rows, err := storeAll[struct {
+		Issued     bson.RawValue `bson:"issued"`
+		Redeemed   bson.RawValue `bson:"redeemed"`
+		Count      int64         `bson:"count"`
+		NonDecimal int64         `bson:"nonDecimal"`
+	}](ctx, cur, err)
+	if err != nil {
+		return AdminHistorySummary{}, err
+	}
+	sum := AdminHistorySummary{TotalIssued: zeroAmount(), TotalRedeemed: zeroAmount()}
+	if len(rows) == 0 {
+		return sum, nil
+	}
+	if n := rows[0].NonDecimal; n > 0 {
+		return AdminHistorySummary{}, fmt.Errorf("admin summary: %d row(s) with a delta not stored as decimal128 (old-format data: use a fresh NODE_NAME)", n)
+	}
+	if err := sum.TotalIssued.UnmarshalBSONValue(byte(rows[0].Issued.Type), rows[0].Issued.Value); err != nil {
+		return AdminHistorySummary{}, fmt.Errorf("admin summary: total issued: %w", err)
+	}
+	if err := sum.TotalRedeemed.UnmarshalBSONValue(byte(rows[0].Redeemed.Type), rows[0].Redeemed.Value); err != nil {
+		return AdminHistorySummary{}, fmt.Errorf("admin summary: total redeemed: %w", err)
+	}
+	sum.ActionCount = rows[0].Count
+	return sum, nil
 }
 
 // PageAdminHistoryNewestFirst lists a page of the token's history by admitSeq descending. The
@@ -769,21 +821,24 @@ func (s *Store) DeleteAdminHistoryByTxid(ctx context.Context, txid string) error
 }
 
 // nextSeq increments counter id and returns its new value (TS: findOneAndUpdate $inc, upsert,
-// returnDocument after; a missing result reads 1). A duplicate-key race on the first upsert is
-// retried: the document exists then, so the retry increments it.
-func (s *Store) nextSeq(ctx context.Context, id string) (int64, error) {
+// returnDocument after; a missing result reads 1).
+func (s *Store) nextSeq(ctx context.Context, id string) (int64, error) { return s.addSeq(ctx, id, 1) }
+
+// addSeq adds n (>= 1) to counter id and returns its new value: the caller owns the n values ending there. A
+// duplicate-key race on the first upsert is retried: the document exists then, so the retry increments it.
+func (s *Store) addSeq(ctx context.Context, id string, n int64) (int64, error) {
 	for attempt := 0; ; attempt++ {
 		var doc struct {
 			Seq int64 `bson:"seq"`
 		}
 		err := s.counters.FindOneAndUpdate(ctx, bson.D{{Key: "_id", Value: id}},
-			bson.D{{Key: "$inc", Value: bson.D{{Key: "seq", Value: 1}}}},
+			bson.D{{Key: "$inc", Value: bson.D{{Key: "seq", Value: n}}}},
 			options.FindOneAndUpdate().SetUpsert(true).SetReturnDocument(options.After)).Decode(&doc)
 		if mongo.IsDuplicateKeyError(err) && attempt < 3 {
 			continue
 		}
 		if errors.Is(err, mongo.ErrNoDocuments) {
-			return 1, nil
+			return n, nil
 		}
 		if err != nil {
 			return 0, err

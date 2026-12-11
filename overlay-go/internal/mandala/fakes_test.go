@@ -36,6 +36,9 @@ type memStore struct {
 	claim       *string
 	claimAt     time.Time
 	failures    map[string]error
+
+	fullStateReads int      // GetAssetState calls
+	stateReadsFor  []string // GetAssetStateFor calls: "<tokenId> ops=[..] ids=[..]"
 }
 
 var (
@@ -137,6 +140,7 @@ func (m *memStore) fail(method string) error {
 func (m *memStore) GetAssetState(_ context.Context, tokenID string) (AssetAdminState, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.fullStateReads++
 	if err := m.fail("GetAssetState"); err != nil {
 		return AssetAdminState{}, err
 	}
@@ -144,6 +148,41 @@ func (m *memStore) GetAssetState(_ context.Context, tokenID string) (AssetAdminS
 		return st, nil
 	}
 	return DefaultAssetState(tokenID, nil), nil
+}
+
+// GetAssetStateFor mirrors Store.GetAssetStateFor: the state with its lists cut down to the asked outpoints (frozen,
+// evicted) and identities (blocked, allowed), case-insensitively. A pending "GetAssetState" failure fails it too.
+func (m *memStore) GetAssetStateFor(_ context.Context, tokenID string, outpoints, identities []string) (AssetAdminState, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stateReadsFor = append(m.stateReadsFor, fmt.Sprintf("%s ops=%v ids=%v", tokenID, outpoints, identities))
+	if err := m.fail("GetAssetState"); err != nil {
+		return AssetAdminState{}, err
+	}
+	st, ok := m.states[tokenID]
+	if !ok {
+		st = DefaultAssetState(tokenID, nil)
+	}
+	ops, ids := ctlLowerSet(outpoints), ctlLowerSet(identities)
+	keep := func(xs []string, set map[string]bool) []string {
+		out := []string{}
+		for _, x := range xs {
+			if set[strings.ToLower(x)] {
+				out = append(out, x)
+			}
+		}
+		return out
+	}
+	st.BlockedIdentities, st.AllowedIdentities = keep(st.BlockedIdentities, ids), keep(st.AllowedIdentities, ids)
+	st.EvictedOutpoints = keep(st.EvictedOutpoints, ops)
+	frozen := []FrozenRef{}
+	for _, f := range st.FrozenOutpoints {
+		if ops[strings.ToLower(f.Outpoint)] {
+			frozen = append(frozen, f)
+		}
+	}
+	st.FrozenOutpoints = frozen
+	return st, nil
 }
 
 func (m *memStore) GetTokenRow(_ context.Context, txid string, vout uint32) (*TokenRecord, error) {
@@ -333,8 +372,8 @@ func (m *memStore) FindTokensByTokenID(_ context.Context, tokenID string, limit,
 }
 
 // ListTokenRowsByTokenID mirrors Store.ListTokenRowsByTokenID: every value row of the token, evicted
-// outpoints included, in (txid, outputIndex) order.
-func (m *memStore) ListTokenRowsByTokenID(_ context.Context, tokenID string, limit, skip int64) ([]TokenRecord, error) {
+// outpoints included, in (txid, outputIndex) order, strictly after the keyset cursor (nil = from the start).
+func (m *memStore) ListTokenRowsByTokenID(_ context.Context, tokenID string, limit int64, after *Outpoint) ([]TokenRecord, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.fail("ListTokenRowsByTokenID"); err != nil {
@@ -349,7 +388,13 @@ func (m *memStore) ListTokenRowsByTokenID(_ context.Context, tokenID string, lim
 	slices.SortFunc(rows, func(a, b TokenRecord) int {
 		return cmp.Or(strings.Compare(a.Txid, b.Txid), cmp.Compare(a.OutputIndex, b.OutputIndex))
 	})
-	rows = rows[min(int(skip), len(rows)):]
+	if after != nil {
+		i := 0
+		for i < len(rows) && cmp.Or(strings.Compare(rows[i].Txid, after.Txid), cmp.Compare(rows[i].OutputIndex, after.OutputIndex)) <= 0 {
+			i++
+		}
+		rows = rows[i:]
+	}
 	if limit > 0 {
 		rows = rows[:min(int(limit), len(rows))]
 	}
@@ -420,6 +465,8 @@ type memEngine struct {
 	coins   map[string][]byte // "<txid>.<vout>" -> locking script bytes
 	spentBy map[string]string // "<txid>.<vout>" -> the transaction that marked the coin spent (the document stays)
 	fail    error
+
+	stateCalls, batchCalls int // AdmittedOutputState calls, OutputSpendStates calls
 }
 
 var _ EngineOutputReader = (*memEngine)(nil)
@@ -472,9 +519,33 @@ func (e *memEngine) SpentBy(_ context.Context, topic, txid string, vout uint32) 
 	return e.spentBy[fmt.Sprintf("%s.%d", txid, vout)], nil
 }
 
+// OutputSpendStates mirrors enginestore.Store.OutputSpendStates: spent-or-not of every asked outpoint the engine
+// holds on topic; absent outpoints are left out.
+func (e *memEngine) OutputSpendStates(_ context.Context, topic string, ops []transaction.Outpoint) (map[transaction.Outpoint]bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.batchCalls++
+	if e.fail != nil {
+		return nil, e.fail
+	}
+	out := map[transaction.Outpoint]bool{}
+	if topic != e.topic {
+		return out, nil
+	}
+	for _, op := range ops {
+		key := fmt.Sprintf("%s.%d", op.Txid.String(), op.Index)
+		if _, ok := e.coins[key]; ok {
+			_, spent := e.spentBy[key]
+			out[op] = spent
+		}
+	}
+	return out, nil
+}
+
 func (e *memEngine) AdmittedOutputState(_ context.Context, txid string, vout uint32, topic string) ([]byte, bool, string, bool, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.stateCalls++
 	if e.fail != nil {
 		return nil, false, "", false, e.fail
 	}

@@ -369,10 +369,7 @@ func (s *Store) txBeefBytes(ctx context.Context, txid string) ([]byte, bool, err
 	var legacy struct {
 		Beef []byte `bson:"beef"`
 	}
-	err = s.outputs.FindOne(ctx,
-		bson.D{{Key: "txid", Value: txid}, {Key: "beef", Value: bson.D{{Key: "$exists", Value: true}}}},
-		options.FindOne().SetProjection(bson.D{{Key: "beef", Value: 1}}),
-	).Decode(&legacy)
+	err = s.outputs.FindOne(ctx, rawTxFilter(txid), options.FindOne().SetProjection(bson.D{{Key: "beef", Value: 1}})).Decode(&legacy)
 	if err == mongo.ErrNoDocuments {
 		return nil, false, nil
 	}

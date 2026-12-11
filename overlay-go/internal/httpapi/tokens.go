@@ -6,9 +6,9 @@ package httpapi
 // (404 token not hosted). All of them are public with wildcard CORS (none is an adminGatedPath).
 
 import (
-	"fmt"
+	"bytes"
+	"encoding/json"
 	"math"
-	"math/big"
 	"net/url"
 	"sort"
 	"strconv"
@@ -16,7 +16,6 @@ import (
 
 	"github.com/gofiber/fiber/v2"
 
-	"github.com/sirdeggen/mandala/overlay-go/internal/amount"
 	"github.com/sirdeggen/mandala/overlay-go/internal/mandala"
 )
 
@@ -241,15 +240,29 @@ func splitTokenOutpoint(op string) (string, uint32, bool) {
 
 // ---- GET /admin/admin-history/:tokenId, /admin/admin-history-page/:tokenId, /admin/admin-summary/:tokenId ------
 
+// tokenAdminHistoryHandler serves every history row in fold order (the console's CSV export). Each row is encoded into
+// a buffered body as the store's cursor yields it, so the history is never held as a decoded slice; the encoded body
+// is still buffered in full (it is not streamed) and is the same JSON array c.JSON would write. A read fault before
+// the end is a 500, since nothing is sent until the walk completes.
 func tokenAdminHistoryHandler(c *fiber.Ctx, store AdminStore, tokenID string) error {
-	rows, err := store.FindAdminHistory(c.UserContext(), tokenID, 0, 0) // fold order, all rows
+	var body bytes.Buffer
+	body.WriteByte('[')
+	n := 0
+	err := store.EachAdminHistory(c.UserContext(), tokenID, func(e mandala.AdminHistoryEntry) error {
+		if n > 0 {
+			body.WriteByte(',')
+		}
+		n++
+		b, err := json.Marshal(e)
+		body.Write(b)
+		return err
+	})
 	if err != nil {
 		return tokenRouteFailure(c, err)
 	}
-	if rows == nil {
-		rows = []mandala.AdminHistoryEntry{}
-	}
-	return c.Status(fiber.StatusOK).JSON(rows)
+	body.WriteByte(']')
+	c.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
+	return c.Status(fiber.StatusOK).Send(body.Bytes())
 }
 
 // tokenAdminHistoryPageHandler pages newest first by admitSeq with TS's clamps (tokenRoutes.ts:100-109).
@@ -294,51 +307,10 @@ func jsClampedInt(raw string, def, min, max int64) int64 {
 	return int64(t)
 }
 
-// adminSummary: the totals are token amounts, so they are exact decimal strings in JSON; actionCount is a
-// count and stays a number (contract §0, §6).
-type adminSummary struct {
-	TotalIssued   amount.Amount `json:"totalIssued"`
-	TotalRedeemed amount.Amount `json:"totalRedeemed"`
-	ActionCount   int64         `json:"actionCount"`
-}
-
-// summarizeAdminHistory is TS summarizeHistory: one row per (txid, outputIndex) (re-admits append duplicates),
-// Σ positive delta issued, Σ |negative delta| redeemed, distinct actions counted. The sums are exact; a total
-// past the storage range (only reachable through repeated issue/redeem cycles near 10^34-1) is an error, never
-// a clamp.
-func summarizeAdminHistory(rows []mandala.AdminHistoryEntry) (adminSummary, error) {
-	seen := make(map[string]bool, len(rows))
-	issued, redeemed := new(big.Int), new(big.Int)
-	for _, r := range rows {
-		key := r.Txid + ":" + strconv.FormatUint(uint64(r.OutputIndex), 10)
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		switch d := r.Delta.Big(); d.Sign() {
-		case 1:
-			issued.Add(issued, d)
-		case -1:
-			redeemed.Sub(redeemed, d)
-		}
-	}
-	totalIssued, err := amount.FromBig(issued)
-	if err != nil {
-		return adminSummary{}, fmt.Errorf("admin summary: total issued: %w", err)
-	}
-	totalRedeemed, err := amount.FromBig(redeemed)
-	if err != nil {
-		return adminSummary{}, fmt.Errorf("admin summary: total redeemed: %w", err)
-	}
-	return adminSummary{TotalIssued: totalIssued, TotalRedeemed: totalRedeemed, ActionCount: int64(len(seen))}, nil
-}
-
+// tokenAdminSummaryHandler serves the whole-history totals, aggregated in Mongo (mandala.Store.SummarizeAdminHistory):
+// no history row leaves the database.
 func tokenAdminSummaryHandler(c *fiber.Ctx, store AdminStore, tokenID string) error {
-	rows, err := store.FindAdminHistory(c.UserContext(), tokenID, 0, 0)
-	if err != nil {
-		return tokenRouteFailure(c, err)
-	}
-	summary, err := summarizeAdminHistory(rows)
+	summary, err := store.SummarizeAdminHistory(c.UserContext(), tokenID)
 	if err != nil {
 		return tokenRouteFailure(c, err)
 	}
