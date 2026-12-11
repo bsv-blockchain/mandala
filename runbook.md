@@ -8,7 +8,7 @@ Previous (2026-09-15): TS overlay (`:8080`) rebuilt from `overlay/dist` and rest
 
 ## BRC-162 P2 overlay (2026-10-03)
 
-- `MANDALA_ISSUER_KEYS` (required, JSON array of compressed identity pubkeys, lowercase) is set to `["0215643bc656ca42007faa32e94f70050f64a566ffd9e3a2ebc098389936dea57e"]`, the overlay admin identity. Boot fails if it is missing or invalid.
+- `MANDALA_ISSUER_KEYS` (required, JSON array of compressed identity pubkeys, lowercase) is set to `["0215643bc656ca42007faa32e94f70050f64a566ffd9e3a2ebc098389936dea57e"]`, the issuer identity (on this testnet still the same key as the overlay; see "Issuer and overlay keys must differ"). Boot fails if it is missing or invalid.
 - Readiness: `GET /health/ready` is **public** and includes the non-critical `mandala-owner-index` check (degraded before the first run, on error, or when rows are unrepairable). Messages carry counts and error classes only.
 - Maintenance: at boot and every 30 min, the overlay refolds all tokens with `/submit` briefly paused (log: `owner index refold: N token(s) in Xms`, watch it), then reconciles while submits keep flowing. An eviction can answer a retryable 503 if a pass exceeds 60s.
 - v3 admin routes are keyed by tokenId `<txid>_0`: `/admin/authorities/:tokenId`, `/admin/authorities/beef/:txid`, `/admin/asset-state/:tokenId`, `/admin/admin-history[-page]/:tokenId`, `/admin/admin-summary/:tokenId`. An old `txid.vout` id answers 400. `/admin/asset-auth*` is gone.
@@ -74,11 +74,35 @@ Target admit key the user was testing:
 
 `0299e59759c5b1460ec80fa9cde787d4c57ae9f85337f853a7d211b0da6c687c38`
 
-Issuer / overlay identity (MetaNet wallet = `overlay-go/.env` `SERVER_PRIVATE_KEY`, **not** `overlay/.env` originally):
+Issuer identity (the issuer's MetaNet wallet; until the split below it is also the overlay key, `overlay-go/.env` `SERVER_PRIVATE_KEY`):
 
 `0215643bc656ca42007faa32e94f70050f64a566ffd9e3a2ebc098389936dea57e`
 
-App treats `identityKey === VITE_OVERLAY_IDENTITY_KEY` as issuer. Overlay admin lock/verify uses BRC-42; overlay `adminWallet` must share that same root key (`counterparty: 'self'` is not cross-party).
+### Issuer and overlay keys must differ
+
+The overlay key (`SERVER_PRIVATE_KEY`, or a mounted file named by `SERVER_PRIVATE_KEY_FILE`) decrypts every
+linkage and signs every admission. The issuer key holds the token authority (deploy, issue, freeze, reissue) and
+is listed in `MANDALA_ISSUER_KEYS`. If one key is both, a compromised overlay pod can mint, freeze and deploy as the
+issuer. So:
+
+- `NETWORK=main`: overlay-go **refuses to boot** when its own identity key is in `MANDALA_ISSUER_KEYS`.
+- `NETWORK=test`: it logs one loud warning at boot and keeps running (the current testnet still shares `0215643b…`).
+- The console grants the issuer UI to the wallet whose identity equals `VITE_ISSUER_IDENTITY_KEY`, not
+  `VITE_OVERLAY_IDENTITY_KEY`. overlay-go needs no shared root key with the issuer: it verifies the issuer's
+  admin locks from the linkage the issuer reveals to the overlay key.
+
+Testnet migration (split the shared `0215643b…` key):
+
+1. Keep `0215643b…` as the issuer (its wallet holds the authority outputs). Keep it in `MANDALA_ISSUER_KEYS` and set
+   repository variable `VITE_ISSUER_IDENTITY_KEY` to it. The workflow defaults it to `0215643b…` only while
+   `VITE_OVERLAY_IDENTITY_KEY` is unset too; once the overlay variable is set, the console build fails until the
+   issuer variable is set.
+2. Generate a new overlay key (`openssl rand -hex 32`), store it in SSM as `SERVER_PRIVATE_KEY` (or mount it and
+   use `SERVER_PRIVATE_KEY_FILE`), and set repository variable `VITE_OVERLAY_IDENTITY_KEY` to its identity key (the
+   `identity=` field of the boot log). Rebuild the console (new `v*` tag).
+3. Every deploy's `req` names the overlay identity key K, and the overlay refuses a deploy whose `req` names another
+   K. Tokens deployed under `0215643b…` as K are not usable through the new overlay: start it on a fresh
+   `NODE_NAME` and have the issuer **deploy new tokens**. Existing testnet tokens are abandoned, not migrated.
 
 ---
 
@@ -172,7 +196,7 @@ On both stacks (TS `overlay/src/index.ts`, Go `overlay-go/internal/httpapi/admin
 - `GET /admin/admission/:txid` — **now on both stacks** (updated 2026-09-15 ~23:44 build; an earlier note in this file said TS-only, that is stale — Go wires it in `overlay-go/internal/httpapi/admin.go`'s `registerAdmissionRoute`/`admissionHandler`, called from `server.go`). See "Settlement contract" below for the response shapes.
 - `GET /admin/asset-state/:assetId` — each frozen ref now carries `hasFrozenRow` (both stacks): whether the frozen coin still has a live token row, i.e. whether a reissue of it can succeed.
 
-New admission gates (both stacks): an admin action must spend a **recorded** admin output of the asset (chain anchoring by spend history, not key re-derivation — see `overlay/src/adminChainGuard.ts` / Go `topic_manager.go`); registry `register` is genesis-only; `freezeOutput` of an outpoint with no token row is refused (identical error string on both stacks); membership screening exempts asset issuers + the overlay's own identity on both stacks. **Known/accepted mismatch:** TS's membership refusal surfaces the upstream `@bsv/overlay-topics` string `"sanctioned party involved in transfer"`; Go's dedicated gate says `"identity not admitted: <key>"`. Different strings, same effect — not yet reconciled.
+New admission gates (both stacks): an admin action must spend a **recorded** admin output of the asset (chain anchoring by spend history, not key re-derivation — see `overlay/src/adminChainGuard.ts` / Go `topic_manager.go`); registry `register` is genesis-only; `freezeOutput` of an outpoint with no token row is refused (identical error string on both stacks); membership screening exempts asset issuers + the overlay's own identity on both stacks (overlay-go no longer exempts the overlay identity: only the trusted issuers are exempt). **Known/accepted mismatch:** TS's membership refusal surfaces the upstream `@bsv/overlay-topics` string `"sanctioned party involved in transfer"`; Go's dedicated gate says `"identity not admitted: <key>"`. Different strings, same effect — not yet reconciled.
 
 ---
 
@@ -301,7 +325,7 @@ Cluster `bsva-us-1`, namespace `mandala-test`, manifests in
 | Mongo | `mongo:8` in-cluster, gp3-retain PVC | `mongodb:27017` (cluster-internal) |
 
 - `NETWORK=test`; Arcade = `https://arcade-v2-testnet-us-1.bsvblockchain.tech` (broadcast + chaintracks). `/arc-ingest` gated by `ARCADE_CALLBACK_TOKEN`.
-- Secrets: SSM us-east-2 `/apps/mandala-test/{SERVER_PRIVATE_KEY,ARCADE_CALLBACK_TOKEN,MONGO_URL,MONGO_ROOT_PASSWORD}` (profile `bsva`). `SERVER_PRIVATE_KEY` is the same key as `overlay-go/.env`, so issuer identity stays `0215643b…`.
+- Secrets: SSM us-east-2 `/apps/mandala-test/{SERVER_PRIVATE_KEY,ARCADE_CALLBACK_TOKEN,MONGO_URL,MONGO_ROOT_PASSWORD}` (profile `bsva`). `SERVER_PRIVATE_KEY` is still the same key as `overlay-go/.env` and the issuer identity `0215643b…`, so the testnet overlay logs the shared-key warning at boot until it is migrated (see "Issuer and overlay keys must differ").
 - Images are built by `.github/workflows/docker-publish.yml` on every `v*` tag (both images, linux/amd64, GHCR). Console `VITE_*` are baked at build time from repository variables (defaults = testnet values above). Release:
 
 ```bash
