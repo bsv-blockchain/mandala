@@ -37,13 +37,7 @@ func New(app *wiring.App) *fiber.App {
 		WithSubmitGate(app.SubmitGate),
 		WithActivity(app.Store, app.FindRawTxs),
 		WithTokenHosting(app.Tokens.Hosted),
-		WithTokenDiscovery(func(ctx context.Context, tokenID string) bool {
-			ok, err := app.Tokens.Discover(ctx, tokenID)
-			if err != nil {
-				log.Printf("httpapi: token topic re-check of %s failed: %v", tokenID, err)
-			}
-			return ok
-		}),
+		WithTokenDiscovery(app.Tokens.Discover),
 	}
 	if app.Replica != nil {
 		opts = append(opts, WithWriterLease(replicaLease{app.Replica}))
@@ -175,7 +169,7 @@ func newServer(submitter Submitter, lookuper Lookuper, store AdminStore, ping Pi
 	f := fiber.New(fiber.Config{BodyLimit: bodyLimit})
 	f.Use(corsMiddleware(o.adminCORSOrigins))
 	if o.writerLease != nil {
-		f.Use(writerGateMiddleware(o.writerLease, o.arcadeEnabled && o.arcCallbackToken != ""))
+		mountWriterGate(f, o.writerLease, o.arcadeEnabled && o.arcCallbackToken != "")
 	}
 	if o.submitGate != nil {
 		f.Use("/submit", submitGateMiddleware(o.submitGate))

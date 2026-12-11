@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"strings"
 
 	"github.com/gofiber/fiber/v2"
 
@@ -49,27 +48,25 @@ func (l replicaLease) Admit() (WriterTenure, bool) {
 
 func (l replicaLease) Role() string { return l.r.Role() }
 
-// writeRoute reports a request only the writer serves: POST /submit, POST /arc-ingest (when mounted) and any /admin
-// route that is not GET, HEAD or OPTIONS.
-func writeRoute(c *fiber.Ctx, arcIngest bool) bool {
-	path, method := c.Path(), c.Method()
-	switch {
-	case path == "/submit":
-		return method == fiber.MethodPost
-	case path == "/arc-ingest":
-		return arcIngest && method == fiber.MethodPost
-	case strings.HasPrefix(path, "/admin/"):
-		return method != fiber.MethodGet && method != fiber.MethodHead && method != fiber.MethodOptions
+// mountWriterGate puts the gate on the write routes themselves (f.Use with their prefix matches every spelling Fiber
+// routes to them: any case, with or without a trailing slash): /submit, /arc-ingest (when mounted) and /admin.
+func mountWriterGate(f *fiber.App, l WriterLease, arcIngest bool) {
+	gate := writerGateMiddleware(l)
+	f.Use("/submit", gate)
+	f.Use("/admin", gate)
+	if arcIngest {
+		f.Use("/arc-ingest", gate)
 	}
-	return false
 }
 
 type tenureKey struct{}
 
-// writerGateMiddleware refuses a write on a reader, and on the writer ties the request's ctx to the tenure.
-func writerGateMiddleware(l WriterLease, arcIngest bool) fiber.Handler {
+// writerGateMiddleware refuses a write (any method but GET, HEAD and OPTIONS) on a reader, and on the writer ties the
+// request's ctx to the tenure.
+func writerGateMiddleware(l WriterLease) fiber.Handler {
 	return func(c *fiber.Ctx) error {
-		if !writeRoute(c, arcIngest) {
+		switch c.Method() {
+		case fiber.MethodGet, fiber.MethodHead, fiber.MethodOptions:
 			return c.Next()
 		}
 		t, ok := l.Admit()
@@ -94,7 +91,8 @@ func writerGateMiddleware(l WriterLease, arcIngest bool) fiber.Handler {
 }
 
 // writerFenceHolds is the re-check a write makes before its commit: true unless the request was admitted under a
-// tenure that is no longer valid.
+// tenure that is no longer valid. Only a request through the gate carries a tenure; the gate sits on every write
+// route.
 func writerFenceHolds(ctx context.Context) bool {
 	t, ok := ctx.Value(tenureKey{}).(WriterTenure)
 	return !ok || t.Valid()

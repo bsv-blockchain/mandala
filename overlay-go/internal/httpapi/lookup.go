@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
@@ -36,7 +37,8 @@ type lookupRequestBody struct {
 // response Content-Type), and the binary aggregation mode is out of
 // scope for this port. A token's ls_color_<id> service answers a retryable 503 while the token is pending its first
 // refold since boot (finding F2). A token's service this replica does not host yet (deployed through the writer
-// since this replica's last topic poll) is looked up in Mongo once before the engine answers unknown-topic.
+// since this replica's last topic poll) is looked up in Mongo once before the engine answers unknown-topic; a fault in
+// that look-up answers a retryable 503.
 func lookupHandler(l Lookuper, pending TokenPending, discover TokenDiscovery) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		var req lookupRequestBody
@@ -48,7 +50,10 @@ func lookupHandler(l Lookuper, pending TokenPending, discover TokenDiscovery) fi
 		}
 		if id, ok := tokenIDOfLookup(req.Service); ok {
 			if discover != nil {
-				discover(c.UserContext(), id)
+				if _, err := discover(c.UserContext(), id); err != nil {
+					log.Printf("httpapi: token topic re-check of %s failed: %v", id, err)
+					return verdictResponse(c, verdictUnavailable, discoveryFailed(id), "")
+				}
 			}
 			if pending != nil && pending(id) {
 				return verdictResponse(c, verdictUnavailable, pendingMessage(id), "")

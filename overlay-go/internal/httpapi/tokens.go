@@ -8,6 +8,7 @@ package httpapi
 import (
 	"context"
 	"fmt"
+	"log"
 	"math"
 	"math/big"
 	"net/url"
@@ -35,8 +36,13 @@ func WithTokenHosting(h TokenHosting) ServerOption {
 type TokenPending func(tokenID string) bool
 
 // TokenDiscovery registers a token this replica does not host yet if Mongo knows it (wiring.TokenTopics.Discover) and
-// reports whether it is hosted afterwards: the unknown-topic miss of a replica that has not polled since the deploy.
-type TokenDiscovery func(ctx context.Context, tokenID string) bool
+// reports whether it is hosted afterwards: the unknown-topic miss of a replica that has not polled since the deploy. An
+// error is a Mongo fault: the route answers a retryable 503, never unknown-topic or 404.
+type TokenDiscovery func(ctx context.Context, tokenID string) (bool, error)
+
+func discoveryFailed(tokenID string) string {
+	return fmt.Sprintf("token %s could not be looked up; retry", tokenID)
+}
 
 // WithTokenDiscovery re-checks Mongo once before /lookup, /submit or a :tokenId route answers that a token is not
 // hosted. Unset, the in-memory registration is final.
@@ -74,7 +80,8 @@ func tokenRouteFailure(c *fiber.Ctx, err error) error {
 type tokenRoute func(c *fiber.Ctx, store AdminStore, tokenID string) error
 
 // hostedToken runs the checks every :tokenId route shares, in order: malformed → 400 {"error":"invalid tokenId"};
-// not hosted (after one Mongo re-check, when discover is set) → 404 {"error":"token not hosted"}; pending its first
+// not hosted (after one Mongo re-check, when discover is set; a fault in it → 503) → 404 {"error":"token not hosted"};
+// pending its first
 // refold since boot → 503 {"error":"…; retry"}; then the route.
 func hostedToken(store AdminStore, hosting TokenHosting, pending TokenPending, discover TokenDiscovery, route tokenRoute) fiber.Handler {
 	return func(c *fiber.Ctx) error {
@@ -82,8 +89,17 @@ func hostedToken(store AdminStore, hosting TokenHosting, pending TokenPending, d
 		if err != nil || !mandala.IsTokenID(id) {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid tokenId"})
 		}
-		if (hosting == nil || !hosting(id)) && (discover == nil || !discover(c.UserContext(), id)) {
-			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "token not hosted"})
+		if hosting == nil || !hosting(id) {
+			found := false
+			if discover != nil {
+				if found, err = discover(c.UserContext(), id); err != nil {
+					log.Printf("httpapi: token topic re-check of %s failed: %v", id, err)
+					return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": discoveryFailed(id)})
+				}
+			}
+			if !found {
+				return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "token not hosted"})
+			}
 		}
 		if pending != nil && pending(id) {
 			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": pendingMessage(id)})

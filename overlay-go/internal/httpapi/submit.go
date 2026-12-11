@@ -79,8 +79,17 @@ func submitHandler(d submitDeps) fiber.Handler {
 
 		// 3. Every named topic must be hosted before anything is read or written (G6, A1.3). A token topic not hosted
 		// yet is looked up in Mongo once (a deploy the previous writer admitted since this replica's last topic poll).
+		// A fault in that look-up is a retryable 503.
 		for _, topic := range topics {
-			if !d.submitter.HasTopicManager(topic) && !d.discovered(ctx, topic) {
+			if d.submitter.HasTopicManager(topic) {
+				continue
+			}
+			found, err := d.discovered(ctx, topic)
+			if err != nil {
+				log.Printf("submit: token topic re-check of %s failed: %v", topic, err)
+				return verdictResponse(c, verdictUnavailable, "topic "+topic+" could not be looked up; retry", "")
+			}
+			if !found {
 				return verdictResponse(c, verdictShape, unknownTopicDescription+": "+topic, "")
 			}
 		}
@@ -169,10 +178,18 @@ func submitHandler(d submitDeps) fiber.Handler {
 	}
 }
 
-// discovered reports whether topic is a token topic Discover found in Mongo and registered.
-func (d submitDeps) discovered(ctx context.Context, topic string) bool {
+// discovered reports whether topic is a token topic Discover found in Mongo and registered (an error: the look-up
+// failed).
+func (d submitDeps) discovered(ctx context.Context, topic string) (bool, error) {
 	id, ok := mandala.TokenIDOfTopic(topic)
-	return ok && d.discover != nil && d.discover(ctx, id) && d.submitter.HasTopicManager(topic)
+	if !ok || d.discover == nil {
+		return false, nil
+	}
+	found, err := d.discover(ctx, id)
+	if err != nil || !found {
+		return false, err
+	}
+	return d.submitter.HasTopicManager(topic), nil
 }
 
 // parseTopicsHeader reads X-Topics as a JSON array of strings and deduplicates it, keeping first positions.
