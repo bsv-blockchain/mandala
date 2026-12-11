@@ -21,18 +21,19 @@ import (
 
 // Collection names (D §6.6, F/ts-storage §1, F/gaps §2.6), one lookup database per node.
 const (
-	OwnersCollection        = "mandalaOwners"
-	TokensCollection        = "mandalaTokens"
-	AuthoritiesCollection   = "mandalaAuthorities"
-	LinkageCollection       = "mandalaLinkageRecords"
-	BalancesCollection      = "mandalaBalances" // derived from mandalaTokens; RebuildBalances heals a missed credit or debit
-	MetadataCollection      = "mandalaMetadata"
-	AssetStatesCollection   = "mandalaAssetStates"
-	AdminHistoryCollection  = "mandalaAdminHistory"
-	CountersCollection      = "mandalaCounters"
-	TokenRegistryCollection = "mandalaTokenRegistry"
-	KYCRegistryCollection   = "mandalaRegistry"
-	AdmissionsCollection    = "mandalaAdmissions"
+	OwnersCollection           = "mandalaOwners"
+	TokensCollection           = "mandalaTokens"
+	AuthoritiesCollection      = "mandalaAuthorities"
+	LinkageCollection          = "mandalaLinkageRecords"
+	BalancesCollection         = "mandalaBalances" // derived from mandalaTokens; RebuildBalances heals a missed credit or debit
+	MetadataCollection         = "mandalaMetadata"
+	AssetStatesCollection      = "mandalaAssetStates"
+	AdminHistoryCollection     = "mandalaAdminHistory"
+	CountersCollection         = "mandalaCounters"
+	TokenRegistryCollection    = "mandalaTokenRegistry"
+	KYCRegistryCollection      = "mandalaRegistry"
+	AdmissionsCollection       = "mandalaAdmissions"
+	PendingEvictionsCollection = "mandalaPendingEvictions"
 )
 
 // Store is the Go port of TS MandalaStorageManager plus the token registry records and the host's
@@ -52,7 +53,8 @@ type Store struct {
 	kyc           *mongo.Collection // mandalaRegistry
 	admissions    *mongo.Collection // mandalaAdmissions
 
-	fresh *freshJournals // owner batches RecordOwners inserted whole, for the token lookups (lookup_batch.go)
+	fresh   *freshJournals    // owner batches RecordOwners inserted whole, for the token lookups (lookup_batch.go)
+	pending *mongo.Collection // mandalaPendingEvictions
 }
 
 var (
@@ -93,6 +95,7 @@ func NewStore(db *mongo.Database) (*Store, error) {
 		kyc:           db.Collection(KYCRegistryCollection),
 		admissions:    db.Collection(AdmissionsCollection),
 		fresh:         newFreshJournals(freshJournalsSize),
+		pending:       db.Collection(PendingEvictionsCollection),
 	}
 	// A fresh options builder per unique index: IndexView.CreateMany calls SetName on the builder it
 	// is given, so one shared builder would hand its first index name to every later index.
@@ -119,6 +122,10 @@ func NewStore(db *mongo.Database) (*Store, error) {
 		{s.kyc, KYCRegistryCollection, mongo.IndexModel{Keys: storeAsc("identityKey"), Options: uniq()}},
 		{s.kyc, KYCRegistryCollection, mongo.IndexModel{Keys: storeAsc("status")}},
 		{s.admissions, AdmissionsCollection, mongo.IndexModel{Keys: storeAsc("txid"), Options: uniq()}},
+		// SpendersByRestore: an anchored prefix match on the multikey snapshot (eviction's descendant walk)
+		{s.admissions, AdmissionsCollection, mongo.IndexModel{Keys: storeAsc("restore.spentOutpoints")}},
+		{s.pending, PendingEvictionsCollection, mongo.IndexModel{Keys: storeAsc("txid"), Options: uniq()}},
+		{s.pending, PendingEvictionsCollection, mongo.IndexModel{Keys: storeAsc("nextCheckAt")}},
 	}
 	ctx := context.Background()
 	for _, ix := range indexes {

@@ -220,6 +220,13 @@ func loadConfig(getenv envLookup) (wiring.Config, error) {
 	cfg.ArcadeCallbackToken = getenv("ARCADE_CALLBACK_TOKEN")
 	cfg.ChaintracksURL = getenv("CHAINTRACKS_URL")
 	cfg.ChaintracksPrefix = getenv("CHAINTRACKS_API_PREFIX")
+	if raw := getenv("EVICTION_SETTLE_DELAY"); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d <= 0 {
+			return wiring.Config{}, fmt.Errorf("EVICTION_SETTLE_DELAY must be a positive Go duration such as 10m, got %q", raw)
+		}
+		cfg.EvictionSettleDelay = d
+	}
 
 	// A13/S4: ADMIN_API_TOKEN is the optional service bearer on the identity-bearing admin routes (beside issuer-signed
 	// requests); ADMIN_CORS_ORIGINS narrows their CORS (resolution lives in httpapi.ParseAdminCORSOrigins).

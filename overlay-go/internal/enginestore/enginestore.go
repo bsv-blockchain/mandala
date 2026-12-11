@@ -63,6 +63,8 @@ func New(db *mongo.Database) (*Store, error) {
 		{Keys: bson.D{{Key: "txid", Value: 1}}},
 		{Keys: bson.D{{Key: "topic", Value: 1}, {Key: "spent", Value: 1}, {Key: "score", Value: 1}}},
 		{Keys: bson.D{{Key: "topic", Value: 1}, {Key: "merkleState", Value: 1}}},
+		// HasEngineFootprint and UnmarkSpentBySpendTxid filter on spendTxid alone; only spent outputs carry one.
+		{Keys: bson.D{{Key: "spendTxid", Value: 1}}, Options: options.Index().SetSparse(true)},
 	}); err != nil {
 		return nil, fmt.Errorf("engine store: index creation failed on %s: %w", "engineOutputs", err)
 	}
@@ -654,6 +656,102 @@ func (s *Store) FindOutputsByTxid(ctx context.Context, txid string) ([]*transact
 		ops = append(ops, &transaction.Outpoint{Txid: *h, Index: doc.OutputIndex})
 	}
 	return ops, cur.Err()
+}
+
+// SpendersOf lists, sorted and once each, the transactions that spent any of
+// txid's outputs on any topic: the spendTxid MarkUTXOsAsSpent recorded, and
+// the txid of every outpoint in consumedBy (set when the spender admitted
+// outputs that retain the coin). Not part of engine.Storage — terminal-status
+// eviction walks it to find the admitted descendants of the transaction it
+// evicts. consumedBy matters there: evicting a spender clears its spendTxid
+// marks first, so a spender whose eviction failed part-way is still named by
+// consumedBy until the parent's own outputs are deleted. An output marked
+// spent with neither is an error: its spender cannot be named, so the caller
+// cannot know whether something still stands on that output.
+func (s *Store) SpendersOf(ctx context.Context, txid string) ([]string, error) {
+	cur, err := s.outputs.Find(ctx,
+		bson.D{{Key: "txid", Value: txid}},
+		options.Find().SetProjection(bson.D{
+			{Key: "topic", Value: 1},
+			{Key: "outputIndex", Value: 1},
+			{Key: "spent", Value: 1},
+			{Key: "spendTxid", Value: 1},
+			{Key: "consumedBy", Value: 1},
+		}))
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(ctx)
+	var out []string
+	add := func(t string) {
+		if !slices.Contains(out, t) {
+			out = append(out, t)
+		}
+	}
+	for cur.Next(ctx) {
+		var doc outputDoc
+		if err := cur.Decode(&doc); err != nil {
+			return nil, err
+		}
+		if doc.Spent && doc.SpendTxid == "" && len(doc.ConsumedBy) == 0 {
+			return nil, fmt.Errorf("enginestore: %s.%d on %s is spent by an unrecorded transaction", txid, doc.OutputIndex, doc.Topic)
+		}
+		if doc.Spent && doc.SpendTxid != "" {
+			add(doc.SpendTxid)
+		}
+		for _, c := range doc.ConsumedBy {
+			add(c.Txid)
+		}
+	}
+	if err := cur.Err(); err != nil {
+		return nil, err
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+// StoredProof is the block a stored merkle proof places a transaction in.
+type StoredProof struct {
+	MerkleRoot  string
+	BlockHeight uint32
+}
+
+// MerkleProofs lists, once each, the (root, height) of every stored validated or immutable proof of txid on any topic:
+// the engine's own evidence that it is in a block. An invalidated proof (ReconcileMerkleRoot) is not listed. Eviction
+// re-checks each root against the chain tracker before treating it as evidence, since a reorg leaves it stored.
+func (s *Store) MerkleProofs(ctx context.Context, txid string) ([]StoredProof, error) {
+	cur, err := s.outputs.Find(ctx, bson.D{
+		{Key: "txid", Value: txid},
+		{Key: "merkleState", Value: bson.D{{Key: "$in", Value: bson.A{uint8(engine.MerkleStateValidated), uint8(engine.MerkleStateImmutable)}}}},
+	}, options.Find().SetProjection(bson.D{{Key: "merkleRoot", Value: 1}, {Key: "blockHeight", Value: 1}}))
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(ctx)
+	var out []StoredProof
+	for cur.Next(ctx) {
+		var doc outputDoc
+		if err := cur.Decode(&doc); err != nil {
+			return nil, err
+		}
+		p := StoredProof{MerkleRoot: doc.MerkleRoot, BlockHeight: doc.BlockHeight}
+		if !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	return out, cur.Err()
+}
+
+// HasEngineFootprint reports whether the engine took txid in: an applied record on some topic, or a spend mark by
+// txid on some output. A transaction known only from a provisional admission record (a submit that failed before the
+// engine touched anything) has none.
+func (s *Store) HasEngineFootprint(ctx context.Context, txid string) (bool, error) {
+	n, err := s.applied.CountDocuments(ctx, bson.D{{Key: "txid", Value: txid}}, options.Count().SetLimit(1))
+	if err != nil || n > 0 {
+		return n > 0, err
+	}
+	n, err = s.outputs.CountDocuments(ctx, bson.D{{Key: "spendTxid", Value: txid}}, options.Count().SetLimit(1))
+	return n > 0, err
 }
 
 // DeleteOutputsByTxid removes every output document of txid across all

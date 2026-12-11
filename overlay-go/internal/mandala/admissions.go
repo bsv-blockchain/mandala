@@ -255,7 +255,8 @@ type RestoreSnapshot struct {
 	SpentOutpoints []string `bson:"spentOutpoints" json:"spentOutpoints"`
 }
 
-// EvictionOutcome is what one eviction reports to /arc-ingest (wire contract §9.12).
+// EvictionOutcome is what one eviction reports to its caller (the eviction worker logs it; the /arc-ingest body of
+// wire contract §9.12 no longer carries it on Go, which queues and answers before anything is evicted).
 type EvictionOutcome struct {
 	RestoredOutpoints int  `json:"restoredOutpoints"`
 	RestoredTokenRows int  `json:"restoredTokenRows"`
