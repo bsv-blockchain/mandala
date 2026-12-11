@@ -276,7 +276,9 @@ func TestSubmit_KYCOnlySubmitIsNeitherSignedNorRecorded(t *testing.T) {
 	}
 }
 
-func TestSubmit_ProvisionalAndFinalRecordsCarryTheRestoreSnapshot(t *testing.T) {
+// The provisional write makes the snapshot durable; the final write, which always follows one, leaves it alone
+// (re-merging it would cost the store a read per admission).
+func TestSubmit_ProvisionalRecordCarriesTheRestoreSnapshot(t *testing.T) {
 	beef, txid := submitBeef(t, 0x13)
 	restore := &mandala.RestoreSnapshot{SpentOutpoints: []string{strings.Repeat("cd", 32) + ".1"}}
 	comp := &stubCompensation{restore: restore}
@@ -293,8 +295,8 @@ func TestSubmit_ProvisionalAndFinalRecordsCarryTheRestoreSnapshot(t *testing.T) 
 	if len(rec.provisional) != 1 || !rec.provisional[0].Pending || rec.provisional[0].Txid != txid || rec.provisional[0].Restore != restore {
 		t.Fatalf("provisional = %+v, want one pending write carrying the snapshot", rec.provisional)
 	}
-	if len(rec.recorded) != 1 || rec.recorded[0].Restore != restore || rec.recorded[0].Pending {
-		t.Fatalf("finalize = %+v, want the snapshot kept on the final record", rec.recorded)
+	if len(rec.recorded) != 1 || rec.recorded[0].Restore != nil || rec.recorded[0].Pending {
+		t.Fatalf("finalize = %+v, want one final write that leaves the stored snapshot alone", rec.recorded)
 	}
 }
 

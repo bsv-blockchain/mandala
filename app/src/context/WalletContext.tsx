@@ -21,6 +21,8 @@ interface WalletState {
   identityKey: string | null
   /** The configured overlay identity key (S5); null until the wallet initialises or when config failed. */
   overlayIdentityKey: string | null
+  /** The configured issuer identity key (VITE_ISSUER_IDENTITY_KEY); null until the wallet initialises or when config failed. */
+  issuerIdentityKey: string | null
   isIssuer: boolean
   isInitialized: boolean
   error: string | null
@@ -39,15 +41,24 @@ type WalletFields = Omit<WalletState, 'drainNow'>
 const notReady = async (): Promise<undefined> => undefined
 
 const WalletContext = createContext<WalletState>({
-  wallet: null, messageBoxClient: null, identityKey: null, overlayIdentityKey: null,
+  wallet: null, messageBoxClient: null, identityKey: null, overlayIdentityKey: null, issuerIdentityKey: null,
   isIssuer: false, isInitialized: false, error: null, drainNow: notReady
 })
 
 export const useWallet = (): WalletState => useContext(WalletContext)
 
-export function WalletProvider({ children, configError = null }: { children: ReactNode; configError?: string | null }) {
+/**
+ * `issuerIdentityKey` is the validated VITE_ISSUER_IDENTITY_KEY: the issuer
+ * console shows only for that wallet, never for the overlay's key. null (config failed) is never
+ * an issuer.
+ */
+export function WalletProvider({ children, configError = null, issuerIdentityKey = null }: {
+  children: ReactNode
+  configError?: string | null
+  issuerIdentityKey?: string | null
+}) {
   const [state, setState] = useState<WalletFields>({
-    wallet: null, messageBoxClient: null, identityKey: null, overlayIdentityKey: null,
+    wallet: null, messageBoxClient: null, identityKey: null, overlayIdentityKey: null, issuerIdentityKey: null,
     isIssuer: false, isInitialized: false, error: null
   })
 
@@ -99,7 +110,7 @@ export function WalletProvider({ children, configError = null }: { children: Rea
       : null)
     if (failClosed != null) {
       setState({
-        wallet: null, messageBoxClient: null, identityKey: null, overlayIdentityKey: null,
+        wallet: null, messageBoxClient: null, identityKey: null, overlayIdentityKey: null, issuerIdentityKey: null,
         isIssuer: false, isInitialized: true, error: failClosed
       })
       return
@@ -119,8 +130,8 @@ export function WalletProvider({ children, configError = null }: { children: Rea
         })
         if (cancelled) return
         setState({
-          wallet, messageBoxClient, identityKey, overlayIdentityKey,
-          isIssuer: identityKey === overlayIdentityKey,
+          wallet, messageBoxClient, identityKey, overlayIdentityKey, issuerIdentityKey,
+          isIssuer: issuerIdentityKey != null && identityKey === issuerIdentityKey,
           isInitialized: true, error: null
         })
       } catch (e) {
@@ -131,7 +142,7 @@ export function WalletProvider({ children, configError = null }: { children: Rea
     }
     void init()
     return () => { cancelled = true }
-  }, [configError])
+  }, [configError, issuerIdentityKey])
 
   // Recovery triggers, once the wallet is ready. Recover half-finished work
   // from earlier sessions (redeliver 'signed' hand-overs, settle 'delivered'
