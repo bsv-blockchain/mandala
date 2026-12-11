@@ -103,7 +103,8 @@ retryable 503 (its stored state may be one a crash left stale).
 
 Any number of replicas can share one database: one is the writer, the others read (`internal/lease`,
 `wiring.Replica`). The writer holds a lease document in `mandalaWriterLease` (holder, epoch, expiry), renewed every
-`OVERLAY_LEASE_RENEW_INTERVAL` by one conditional update; expiry is judged on Mongo's clock only. Alone on a database a
+`OVERLAY_LEASE_RENEW_INTERVAL` by one conditional update; expiry is judged on Mongo's clock only. The write routes are
+gated on the routes themselves, so every spelling Fiber routes to them (any case, a trailing slash) is gated. Alone on a database a
 replica takes the lease at boot and behaves as before. Only the writer admits `POST /submit`, accepts `POST /arc-ingest`
 and mutating `/admin` routes, and runs the owner-index maintenance (refold, sweep, balance rebuild, reconcile), the
 eviction worker and the registry repair. A reader answers those writes 503 `ERR_UNAVAILABLE` `not the writer; retry`
@@ -112,9 +113,21 @@ eviction worker and the registry repair. A reader answers those writes 503 `ERR_
 Fencing. The writer stops admitting, cancels what it admitted and halts its maintenance at its local deadline, TTL
 minus one renewal interval after it sent the last renewal Mongo granted (measured on its monotonic clock), or at once
 when a renewal is refused. Another replica can take the lease only after it expired on Mongo's clock, and then waits
-one more TTL before it writes, unless the lease was released: a graceful shutdown drains the listener, stops the
-maintenance and releases the lease, so the next replica takes over within a renewal interval. A submit re-checks the
-tenure just before its engine call. Clock assumptions: Mongo's clock does not step forward by more than a renewal
+one more TTL before it writes, unless the lease was released cleanly: a graceful shutdown drains the listener, stops
+the maintenance and releases the lease, so the next replica takes over within a renewal interval. The release is clean
+only when the drain finished within its 10 s and the replica owed no takeover delay itself; otherwise the lease is
+freed marked not released and the next writer waits the delay. A writer's start (topic sync, repairs) runs while it
+keeps renewing, and it admits nothing until that has finished. A submit and an `/arc-ingest` proof re-check the tenure
+just before their engine call; a lost tenure answers a retryable 503. A broadcast-failure compensation that finds the
+tenure ended leaves the inputs marked and hands itself to the next writer (`mandalaOwedCompensations`), which runs it
+before it admits anything.
+
+Instance ids. `OVERLAY_INSTANCE_ID` defaults to the hostname, which is stable across a restart of the same container
+or pod. Each process also draws a random nonce, and only the process that took the lease renews it. A restarted
+replica whose id holds the lease takes it back once the lease has gone unrenewed for TTL minus one renewal interval,
+the point by which its predecessor has stopped on its own clock, and owes no takeover delay. Give every replica its own
+id: two live processes with one id cannot renew each other's lease, but one takes over from the other without the
+delay once the other stops renewing, so the stopped one's cut-off writes are not covered. Clock assumptions: Mongo's clock does not step forward by more than a renewal
 interval within a TTL; each replica's monotonic clock runs within a third of Mongo's rate and keeps counting while the
 process is paused. The window the lease cannot close: a writer paused for more than a TTL between that re-check and
 one of its writes lands that write after the new writer started.
@@ -122,8 +135,12 @@ one of its writes lands that write after the new writer started.
 Token topics. Every replica re-reads the registry and journal every 5 s and registers new tokens; a lookup, submit or
 `:tokenId` read of a token it does not host yet looks for its registry record once before it answers `unknown-topic`
 or 404, so a deploy admitted through the writer is served everywhere at once. Each new tenure marks every token with
-admin history pending, as a restart does; the writer publishes its pending set with each renewal and readers hold
-those tokens' reads back on it (a reader's view lags by up to a renewal interval).
+admin history pending, as a restart does; the writer publishes its pending set, stamped with its epoch, when it takes
+the lease and with each renewal, and readers hold those tokens' reads back on it. While the lease is not live, or its
+epoch has not published yet, a reader holds back every token's reads. A reader rereads the lease each renewal
+interval, so its view is up to a renewal interval old. A reader cannot tell a crashed writer from a live one until the
+lease expires: after a writer crash it goes on serving with the crashed writer's last pending set for up to a TTL
+plus a renewal interval (default 20 s), then holds every token back until the next writer has published its own set.
 
 Correctness never depends on the ingress; it is only cheaper to send writes (`/submit`, `/arc-ingest`, mutating
 `/admin`) to the replica whose `/health/writer` answers 200, e.g. a separate writer Service using it as readiness.
@@ -137,7 +154,7 @@ fuelkeeper stays a single replica (runbook).
 | `MANDALA_ISSUER_KEYS` | yes | JSON array of trusted issuer identity keys. |
 | `MANDALA_TOKEN_ALLOWLIST` | no | JSON array of deploy txids to host; unset follows every token, `[]` hosts none. |
 | `PORT` | no | Listen port, default `8080`. |
-| `OVERLAY_INSTANCE_ID` | no | This replica's name in the writer lease; unique per replica. Default: hostname plus 8 random hex digits. |
+| `OVERLAY_INSTANCE_ID` | no | This replica's name in the writer lease: unique per replica, stable across its restarts; 1-128 letters, digits, `.`, `_`, `:` or `-`, starting with a letter or digit. Default: the hostname. |
 | `OVERLAY_LEASE_TTL`, `OVERLAY_LEASE_RENEW_INTERVAL` | no | Writer lease timing, Go durations, default `15s` and `5s`. The TTL must be at least three renewal intervals. |
 | `ARCADE_*`, `CHAINTRACKS_*`, `ADMIN_API_TOKEN`, `ADMIN_CORS_ORIGINS` | no | See `.env.example`. |
 
