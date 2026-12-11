@@ -184,6 +184,15 @@ func rEnvelope(detail string) *RejectError {
 	return newReject(CodeShape, "Mandala payload %s", detail)
 }
 
+// rSubjectMerklePath refuses a subject transaction that carries a merkle path (audit finding 1).
+// The engine's SPV check skips a tx's input script verification when its merkle path verifies, and
+// in scripts-only mode every root verifies — so a submitted merkle path would let anyone spend any
+// coin with an invalid signature. This endpoint admits unmined transactions; a mined one reaches the
+// node through merkle-proof ingestion.
+func rSubjectMerklePath() *RejectError {
+	return newReject(CodeShape, "transaction carries a merkle path; only unmined transactions are admitted")
+}
+
 func rHolderConservation(tokenID string, vin, vout *big.Int) *RejectError {
 	return newReject(CodeConservation, "token %s: value in %s != value out %s without an authority", tokenID, vin.String(), vout.String())
 }
