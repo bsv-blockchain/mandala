@@ -1,6 +1,6 @@
 {
   "name": "@bsv/mandala",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Token client for Mandala overlay assets — send, receive, and administer any asset with overlay-first commit and journaled recovery.",
   "license": "Apache-2.0",
   "type": "module",
@@ -34,10 +34,10 @@
     "typecheck": "tsc --noEmit"
   },
   "peerDependencies": {
-    "@bsv/sdk": "^4.0.0",
-    "@bsv/templates": "^2.2.0",
+    "@bsv/color-permission-module": "^0.2.2",
     "@bsv/message-box-client": "^2.5.4",
-    "@bsv/color-permission-module": "^0.2.0"
+    "@bsv/sdk": "^4.0.1",
+    "@bsv/templates": "^2.3.0"
   },
   "peerDependenciesMeta": {
     "@bsv/color-permission-module": {
@@ -45,11 +45,11 @@
     }
   },
   "devDependencies": {
-    "@bsv/color-permission-module": "^0.2.0",
+    "@bsv/color-permission-module": "^0.2.2",
     "@bsv/message-box-client": "^2.5.4",
-    "@bsv/sdk": "^4.0.0",
-    "@bsv/templates": "^2.2.0",
-    "@bsv/wallet-toolbox-client": "^2.15.0",
+    "@bsv/sdk": "^4.2.2",
+    "@bsv/templates": "^2.3.0",
+    "@bsv/wallet-toolbox-client": "^2.18.2",
     "typescript": "~5.9.3",
     "vitest": "^4.1.9"
   },

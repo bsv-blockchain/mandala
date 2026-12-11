@@ -145,19 +145,21 @@ map, for example `@bsv/mandala/history` (`loadHistory(wallet, { scope })`),
 `contactsStore`, `registry`, `reconcile`, `notifyJournal`, `feeRate`,
 `assetRecover` and `assets`.
 
-## Vendored dependencies
+## Dependencies
 
-Until the upstream packages are published, `@bsv/sdk` 4.0.0 and
-`@bsv/templates` 2.2.0 (plus `@bsv/color-permission-module` 0.2.0 and
-`@bsv/wallet-toolbox-client` for the profile entry and its tests) come from
-tarballs in `../vendor-ts-stack/`. They are `devDependencies` with
-`file:` specs, and `overrides` (`"<name>": "$<name>"`) pin every transitive
-user to the same tarball. Consumers list the same tarballs as direct
-dependencies with matching overrides. Once the packages are published, the
-`file:` specs become registry ranges and the overrides go away. The
-`peerDependencies` (`@bsv/sdk ^4.0.0`, `@bsv/templates ^2.2.0`,
-`@bsv/message-box-client ^2.5.4`, optional
-`@bsv/color-permission-module ^0.2.0`) already carry the published ranges.
+The 1Color stack comes from npm. The `peerDependencies` are `@bsv/sdk ^4.0.1`,
+`@bsv/templates ^2.3.0`, `@bsv/message-box-client ^2.5.4` and the optional
+`@bsv/color-permission-module ^0.2.2`. The `devDependencies` test against the
+latest releases (`@bsv/sdk` 4.2, `@bsv/wallet-toolbox-client` 2.18), and
+`overrides` (`"<name>": "$<name>"`) keep one copy of `@bsv/sdk`,
+`@bsv/templates` and the color module in the tree.
+
+## Changes in 0.5.1
+
+- Peers raised to `@bsv/templates ^2.3.0` and
+  `@bsv/color-permission-module ^0.2.2`. From 0.2.1 the color module files
+  each output with its own random `p color <64 hex>` tag, not a tag derived
+  from the derivation suffix. No API change.
 
 ## Breaking changes in 0.5.0
 

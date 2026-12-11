@@ -46,11 +46,6 @@ export function messageBus (): (identityKey: string) => Box {
   })
 }
 
-/** The #1338 suffix tag the module files every managed output with: `p color <sha256hex(utf8(suffix))>`. */
-export function suffixTag (derivationSuffix: string): string {
-  return `p color ${Utils.toHex(Hash.sha256(Utils.toArray(derivationSuffix, 'utf8')))}`
-}
-
 export interface ProfileHolder {
   fake: FakeWallet
   identityKey: string
