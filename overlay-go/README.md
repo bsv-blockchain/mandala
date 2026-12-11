@@ -67,8 +67,9 @@ silent 0 or a truncated value.
 ### Maintenance and boot
 
 Locks are per topic (`internal/maintenance.Locks`), not one gate for the whole overlay. A submit holds a shared slot
-on every topic it names. An eviction holds exclusively the topics its cascade can write, computed before locking and
-checked again under the lock. The owner-index maintenance (at boot, then every 30 minutes) never stops the whole
+on every topic it names. An eviction (the eviction worker's included) holds exclusively the topics its closure can
+write, computed before locking and checked again under the lock; a closure member with no restore snapshot whose
+transaction is no longer stored runs inside the overlay-wide quiesce instead. The owner-index maintenance (at boot, then every 30 minutes) never stops the whole
 overlay:
 
 - the refold folds each token's history outside any lock and holds that token's topic only to check that the history
