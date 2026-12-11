@@ -1,0 +1,38 @@
+name: Console security headers
+
+# Builds the console image and checks that every response carries the
+# security headers from app/security-headers.conf (see
+# .github/scripts/check-app-headers.sh).
+
+on:
+  pull_request:
+    paths:
+      - app/nginx.conf
+      - app/security-headers.conf
+      - app/Dockerfile
+      - .github/scripts/check-app-headers.sh
+      - .github/workflows/app-headers.yml
+
+permissions:
+  contents: read
+
+jobs:
+  headers:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Build the console image
+        run: |
+          docker build -f app/Dockerfile -t mandala-app:ci \
+            --build-arg VITE_OVERLAY_URL=https://overlay.invalid \
+            --build-arg VITE_OVERLAY_IDENTITY_KEY=0215643bc656ca42007faa32e94f70050f64a566ffd9e3a2ebc098389936dea57e \
+            --build-arg VITE_MESSAGEBOX_URL=https://messagebox.invalid \
+            .
+
+      - name: Check the headers
+        run: |
+          docker run -d --name app -p 127.0.0.1:8080:8080 mandala-app:ci
+          for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:8080/healthz >/dev/null && break; sleep 1; done
+          .github/scripts/check-app-headers.sh http://127.0.0.1:8080

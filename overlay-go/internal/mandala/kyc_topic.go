@@ -3,6 +3,8 @@ package mandala
 import (
 	"context"
 	"fmt"
+	"strings"
+	"time"
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -13,7 +15,7 @@ import (
 )
 
 // KYCTopicDeps is what tm_mandala_kyc reads. Store is the shared state store (the same journal
-// collections as the token topics); Claims names the claimed registry token.
+// collections as the token topics); Claims is the registry claim, taken at admission.
 type KYCTopicDeps struct {
 	Verifier       LinkageVerifier
 	TrustedIssuers []string
@@ -71,6 +73,9 @@ func (m *KYCTopicManager) identify(ctx context.Context, beef *transaction.Beef, 
 			return none, err
 		}
 	}
+	if err := RequireDistinctInputs(tx); err != nil {
+		return none, err
+	}
 	env, err := DecodeEnvelope(OffChainValuesFrom(ctx))
 	if err != nil {
 		return none, err
@@ -120,19 +125,46 @@ func (m *KYCTopicManager) identify(ctx context.Context, beef *transaction.Beef, 
 	}, nil
 }
 
-// requireFirstRegistry: a deploy is refused once another token is the claimed registry; the
-// claimed registry's own deploy (a replay) is not another token.
+// kycClaimGrace is how long a registry claim whose deploy the engine does not hold counts as a
+// submit still in flight. Past it, the claim is stale (the claimant's submit failed after the
+// manager claimed and nothing released it) and a new deploy may take it over.
+const kycClaimGrace = 10 * time.Minute
+
+// requireFirstRegistry claims the registry for the deploy, atomically and at admission (S18: a
+// claim left to ls_mandala_kyc let two concurrent deploys both pass). The claimant's own deploy (a
+// resubmit) passes and refreshes the claim. Another token's claim whose deploy the engine holds is
+// the registry: final ERR_SHAPE. One the engine does not hold yet is a submit in flight (or one
+// whose broadcast failed before the compensation released it): a Live, retryable ERR_UNAVAILABLE
+// inside kycClaimGrace, and past it one caller takes the claim over.
 func (m *KYCTopicManager) requireFirstRegistry(ctx context.Context, outputs []brc162.Output) error {
 	for _, o := range outputs {
 		if o.Role != brc162.RoleDeploy {
 			continue
 		}
-		claimed, ok, err := m.deps.Claims.KYCRegistryTokenID(ctx)
+		claimant, at, err := m.deps.Claims.ClaimKYCRegistry(ctx, o.TokenID)
 		if err != nil {
 			return rStoreUnavailable("the registry", err)
 		}
-		if ok && claimed != o.TokenID {
+		if claimant == o.TokenID {
+			return nil
+		}
+		_, _, _, admitted, err := m.deps.Engine.AdmittedOutputState(ctx, strings.TrimSuffix(claimant, "_0"), 0, KYCTopic)
+		if err != nil {
+			return rStoreUnavailable("the engine output store", err)
+		}
+		if admitted {
 			return rRegistryExists()
+		}
+		cutoff := time.Now().Add(-kycClaimGrace)
+		if !at.Before(cutoff) {
+			return rRegistryClaimPending(claimant)
+		}
+		took, err := m.deps.Claims.TakeOverKYCRegistryClaim(ctx, claimant, o.TokenID, cutoff)
+		if err != nil {
+			return rStoreUnavailable("the registry", err)
+		}
+		if !took {
+			return rRegistryClaimPending(claimant) // refreshed or taken meanwhile: the retry reads it
 		}
 		return nil
 	}

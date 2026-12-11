@@ -113,8 +113,9 @@ func TestSubmit_PersistenceFollowsA13(t *testing.T) {
 		code      string
 		persisted *mandala.RejectError
 	}{
-		{"conservation on a token topic", []string{testTopicA}, reject(mandala.CodeConservation, "token x_0: value in 1 != value out 2 without an authority", testTopicA), 400, CodeConservation,
-			reject(mandala.CodeConservation, "token x_0: value in 1 != value out 2 without an authority", testTopicA)},
+		{"linkage on a token topic", []string{testTopicA}, reject(mandala.CodeLinkage, "output 0: token output with no verified linkage", testTopicA), 400, CodeLinkage,
+			reject(mandala.CodeLinkage, "output 0: token output with no verified linkage", testTopicA)},
+		{"live conservation on a token topic (S11)", []string{testTopicA}, &mandala.RejectError{Code: mandala.CodeConservation, Reason: "token x_0: value in 1 != value out 2 without an authority", Topic: testTopicA, Live: true}, 400, CodeConservation, nil},
 		{"malformed envelope on a token topic", []string{testTopicA}, reject(mandala.CodeShape, "Mandala payload must be an object", testTopicA), 400, CodeShape,
 			reject(mandala.CodeShape, "Mandala payload must be an object", testTopicA)},
 		{"authority on the registry", []string{mandala.MandalaTopic, own}, reject(mandala.CodeAuthority, "output 0: deploy requires a valid deploySig over this txid", mandala.MandalaTopic), 400, CodeAuthority,

@@ -111,6 +111,9 @@ func TestSubmitVerdictPersistableFollowsA13(t *testing.T) {
 		{"untyped", sv("", testTopicA), false},
 		{"engine unknown topic", VerdictForSubmitError(engine.ErrUnknownTopic), false},
 		{"not a topic name", sv(mandala.CodeShape, "tm_color_"+strings.Repeat("A", 64)+"_0"), false},
+		// S11: a refusal that reads live state (admitted inputs, asset state, supply) is answered, never recorded
+		{"live conservation on a token topic", VerdictForSubmitError(&mandala.RejectError{Code: mandala.CodeConservation, Reason: "r", Topic: testTopicA, Live: true}), false},
+		{"live shape on the registry", VerdictForSubmitError(&mandala.RejectError{Code: mandala.CodeShape, Reason: "r", Topic: mandala.MandalaTopic, Live: true}), false},
 	}
 	for _, c := range cases {
 		if got := c.v.Persistable(); got != c.want {

@@ -85,3 +85,82 @@ describe('legacy holder/FT modules are gone', () => {
     expect(existsSync(new URL(`../${f}`, import.meta.url))).toBe(false)
   })
 })
+
+// P9: selection is O(n log n). The reference below is the former O(n²)
+// implementation, kept verbatim in shape; the new one must choose exactly the
+// same coins, in the same order, on every fixture.
+function referenceSelect (candidates: TreasuryCandidate[], target: bigint): { selected: TreasuryCandidate[], total: bigint } {
+  type R = { c: TreasuryCandidate, rank: number }
+  const selected: TreasuryCandidate[] = []
+  let total = 0n
+  if (target <= 0n) return { selected, total }
+  const exact = (p: R[], rem: bigint): number => { let b = -1; for (let i = 0; i < p.length; i++) { if (p[i].c.amount !== rem) continue; if (b < 0 || p[i].rank < p[b].rank) b = i } return b }
+  const over = (p: R[], rem: bigint): number => {
+    let b = -1
+    for (let i = 0; i < p.length; i++) {
+      const r = p[i]; if (r.c.amount < rem) continue
+      if (b < 0 || r.c.amount < p[b].c.amount || (r.c.amount === p[b].c.amount && r.rank < p[b].rank)) b = i
+    }
+    return b
+  }
+  const below = (p: R[], rem: bigint): number => {
+    let b = -1
+    for (let i = 0; i < p.length; i++) {
+      const r = p[i]; if (r.c.amount >= rem) continue
+      if (b < 0 || r.c.amount > p[b].c.amount || (r.c.amount === p[b].c.amount && r.rank > p[b].rank)) b = i
+    }
+    return b
+  }
+  const ranked: R[] = candidates.map((c, i) => ({ c, rank: c.order ?? i }))
+  const from = (pool: R[]): void => {
+    const avail = [...pool]
+    while (total < target && avail.length > 0) {
+      const rem = target - total
+      let i = exact(avail, rem)
+      if (i < 0) i = over(avail, rem)
+      if (i < 0) i = below(avail, rem)
+      if (i < 0) break
+      const [x] = avail.splice(i, 1)
+      selected.push(x.c)
+      total += x.c.amount
+    }
+  }
+  from(ranked.filter(r => r.c.confirmed === true))
+  if (total < target) from(ranked.filter(r => r.c.confirmed !== true))
+  if (total < target) throw new Error('insufficient')
+  return { selected, total }
+}
+
+describe('selectTreasuryInputs matches the former O(n²) selection (P9)', () => {
+  // Deterministic PRNG so a failure reproduces.
+  let s = 12345
+  const rnd = (n: number): number => { s = (s * 1103515245 + 12345) % 2147483648; return s % n }
+
+  it('chooses the same coins on 3000 random fixtures (duplicate amounts, shared and missing ranks)', () => {
+    for (let round = 0; round < 3000; round++) {
+      const n = 1 + rnd(25)
+      const cands: TreasuryCandidate[] = Array.from({ length: n }, (_, i) => ({
+        outpoint: `o${i}.0`,
+        amount: BigInt(1 + rnd(12)),
+        keyID: 'k',
+        counterparty: '',
+        confirmed: rnd(3) !== 0,
+        // Shared ranks (several outputs of one tx) and absent ones (txid unknown to listActions).
+        ...(rnd(4) === 0 ? {} : { order: rnd(6) })
+      }))
+      const sum = cands.reduce((a, x) => a + x.amount, 0n)
+      const target = BigInt(rnd(Number(sum) + 3)) - 1n
+      let want: unknown, got: unknown
+      try { want = referenceSelect(cands, target).selected.map(x => x.outpoint) } catch (e) { want = 'insufficient' }
+      try { got = selectTreasuryInputs(cands, target).selected.map(x => x.outpoint) } catch (e) { got = /insufficient/.test(String(e)) ? 'insufficient' : e }
+      expect(got, `round ${round}: target ${target} over ${JSON.stringify(cands, (_k, v) => typeof v === 'bigint' ? `${v}n` : v)}`).toEqual(want)
+    }
+  })
+
+  it('stays fast on 50000 dust coins that all have to be taken', () => {
+    const cands = Array.from({ length: 50000 }, (_, i) => c(1n, true, i))
+    const r = selectTreasuryInputs(cands, 50000n)
+    expect(r.selected).toHaveLength(50000)
+    expect(r.total).toBe(50000n)
+  })
+})

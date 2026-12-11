@@ -3,12 +3,17 @@
 // b-open-io/overlay storage does not implement the v1.3.7 interface at any
 // published tag, so the spec fallback governs and we own the storage layer).
 //
-// Design (brief-pinned): outputs live in `engineOutputs` (unique index
-// topic+txid+outputIndex) with the BEEF bytes inline on the document as a
-// binary field; applied transactions live in `engineAppliedTransactions`
-// (unique topic+txid). GASP last-interaction bookkeeping needs one more tiny
-// keyed record, `engineInteractions` (unique host+topic). No caching, no
-// extra features.
+// Design: outputs live in `engineOutputs` (unique index topic+txid+outputIndex);
+// applied transactions live in `engineAppliedTransactions` (unique topic+txid).
+// GASP last-interaction bookkeeping needs one more tiny keyed record,
+// `engineInteractions` (unique host+topic).
+//
+// BEEF (P5): every output of a transaction, on every topic, was submitted with
+// the same BEEF, so it is stored once per txid in `engineBeefs` (beef.go), not
+// inline on each output document. An output document written that way says so
+// (beefShared); one written before the split still carries its BEEF inline and
+// is read, updated and deleted exactly as before, so an existing database needs
+// no migration and no fresh NODE_NAME.
 package enginestore
 
 import (
@@ -37,6 +42,8 @@ type Store struct {
 	outputs      *mongo.Collection
 	applied      *mongo.Collection
 	interactions *mongo.Collection
+	beefs        *mongo.Collection // engineBeefs: one BEEF per txid (beef.go)
+	rawTxs       *mongo.Collection // engineRawTxs: raw txs of pruned transactions (retention.go)
 }
 
 var _ engine.Storage = (*Store)(nil)
@@ -55,6 +62,8 @@ func New(db *mongo.Database) (*Store, error) {
 		outputs:      db.Collection("engineOutputs"),
 		applied:      db.Collection("engineAppliedTransactions"),
 		interactions: db.Collection("engineInteractions"),
+		beefs:        db.Collection("engineBeefs"),
+		rawTxs:       db.Collection("engineRawTxs"),
 	}
 	ctx := context.Background()
 	uniq := options.Index().SetUnique(true)
@@ -63,6 +72,8 @@ func New(db *mongo.Database) (*Store, error) {
 		{Keys: bson.D{{Key: "txid", Value: 1}}},
 		{Keys: bson.D{{Key: "topic", Value: 1}, {Key: "spent", Value: 1}, {Key: "score", Value: 1}}},
 		{Keys: bson.D{{Key: "topic", Value: 1}, {Key: "merkleState", Value: 1}}},
+		// HasEngineFootprint and UnmarkSpentBySpendTxid filter on spendTxid alone; only spent outputs carry one.
+		{Keys: bson.D{{Key: "spendTxid", Value: 1}}, Options: options.Index().SetSparse(true)},
 	}); err != nil {
 		return nil, fmt.Errorf("engine store: index creation failed on %s: %w", "engineOutputs", err)
 	}
@@ -79,6 +90,12 @@ func New(db *mongo.Database) (*Store, error) {
 	}); err != nil {
 		return nil, fmt.Errorf("engine store: index creation failed on %s: %w", "engineInteractions", err)
 	}
+	if _, err := s.beefs.Indexes().CreateMany(ctx, []mongo.IndexModel{
+		// compaction finds the stored BEEFs that carry a newly proven ancestor (compactDescendants)
+		{Keys: bson.D{{Key: "txids", Value: 1}}},
+	}); err != nil {
+		return nil, fmt.Errorf("engine store: index creation failed on %s: %w", "engineBeefs", err)
+	}
 	return s, nil
 }
 
@@ -88,8 +105,9 @@ type outpointDoc struct {
 	Index uint32 `bson:"index"`
 }
 
-// outputDoc is the engineOutputs document. BEEF bytes are stored inline as a
-// binary field per the amended Task 12 brief.
+// outputDoc is the engineOutputs document. Its BEEF lives in engineBeefs under
+// its txid when BeefShared is set; a document written before the split has
+// BeefShared unset and its BEEF (if any) inline in Beef.
 type outputDoc struct {
 	Topic       string `bson:"topic"`
 	Txid        string `bson:"txid"`
@@ -106,7 +124,8 @@ type outputDoc struct {
 	BlockHeight     uint32        `bson:"blockHeight,omitempty"`
 	BlockIdx        uint64        `bson:"blockIdx,omitempty"`
 	Score           float64       `bson:"score"`
-	Beef            []byte        `bson:"beef,omitempty"`
+	Beef            []byte        `bson:"beef,omitempty"` // pre-split documents only
+	BeefShared      bool          `bson:"beefShared,omitempty"`
 	AncillaryTxids  []string      `bson:"ancillaryTxids,omitempty"`
 	MerkleRoot      string        `bson:"merkleRoot,omitempty"`
 	MerkleState     uint8         `bson:"merkleState"`
@@ -138,10 +157,20 @@ func fromOutpointDocs(docs []outpointDoc) ([]*transaction.Outpoint, error) {
 	return ops, nil
 }
 
+// storedBeef is the document's BEEF bytes: inline on a pre-split document, else
+// its txid's entry in shared (nil when the txid has none).
+func (d *outputDoc) storedBeef(shared map[string][]byte) []byte {
+	if d.BeefShared {
+		return shared[d.Txid]
+	}
+	return d.Beef
+}
+
 // toOutput maps a document back to the engine.Output shape. Beef is only
 // parsed when includeBEEF is set (FindOutput's includeBEEF=false callers,
-// e.g. deleteUTXODeep, must get Beef == nil).
-func (d *outputDoc) toOutput(includeBEEF bool) (*engine.Output, error) {
+// e.g. deleteUTXODeep, must get Beef == nil); shared holds the engineBeefs
+// bytes of the document's txid (loadSharedBeefs).
+func (d *outputDoc) toOutput(includeBEEF bool, shared map[string][]byte) (*engine.Output, error) {
 	txid, err := chainhash.NewHashFromHex(d.Txid)
 	if err != nil {
 		return nil, fmt.Errorf("enginestore: bad stored txid %q: %w", d.Txid, err)
@@ -175,8 +204,8 @@ func (d *outputDoc) toOutput(includeBEEF bool) (*engine.Output, error) {
 		}
 		out.MerkleRoot = root
 	}
-	if includeBEEF && len(d.Beef) > 0 {
-		beef, err := transaction.NewBeefFromBytes(d.Beef)
+	if raw := d.storedBeef(shared); includeBEEF && len(raw) > 0 {
+		beef, err := transaction.NewBeefFromBytes(raw)
 		if err != nil {
 			return nil, fmt.Errorf("enginestore: stored BEEF for %s.%d unparseable: %w", d.Txid, d.OutputIndex, err)
 		}
@@ -193,13 +222,12 @@ func outpointFilter(topic string, o *transaction.Outpoint) bson.D {
 	}
 }
 
-// proofInfo extracts merkle facts for txid from the BEEF's bump, if any.
+// proofInfo extracts merkle facts for txid from the BUMP its own BEEF entry
+// names, if any (subjectProof). A loose BUMP that merely lists txid as a leaf
+// is ignored: SPV never checked it, and retention deletes on these facts.
 func proofInfo(beef *transaction.Beef, txid *chainhash.Hash) (root string, state engine.MerkleState, height uint32, idx uint64) {
 	state = engine.MerkleStateUnmined
-	if beef == nil {
-		return
-	}
-	bump := beef.FindBumpByHash(txid)
+	bump := subjectProof(beef, txid)
 	if bump == nil {
 		return
 	}
@@ -221,9 +249,9 @@ func proofInfo(beef *transaction.Beef, txid *chainhash.Hash) (root string, state
 }
 
 // InsertOutputs stores one document per admitted vout, all sharing the
-// submitted BEEF bytes, the consumed outpoints and the ancillary txids
-// (engine.commitTopicOutputs). An empty admit list is a no-op — the engine
-// calls this even for topics that admitted nothing.
+// submitted BEEF (stored once, in engineBeefs), the consumed outpoints and the
+// ancillary txids (engine.commitTopicOutputs). An empty admit list is a no-op —
+// the engine calls this even for topics that admitted nothing.
 //
 // V-15: the write is insert-only. Each vout is an upsert whose whole document
 // rides in $setOnInsert, so a document that already exists is left exactly as
@@ -236,16 +264,18 @@ func proofInfo(beef *transaction.Beef, txid *chainhash.Hash) (root string, state
 // beef and the merkle fields to /arc-ingest's anchoring (UpdateTransactionBEEF,
 // UpdateOutputBlockHeight, ReconcileMerkleRoot); score, outputsConsumed and
 // ancillaryTxids are insertion facts. A replace here once made a coin a later
-// transaction had spent read unspent again (final review C6).
+// transaction had spent read unspent again (final review C6). The txid's BEEF
+// is insert-only too: a second topic admitting the txid later keeps the BEEF
+// already stored (possibly re-proved since), never the one it was submitted with.
 func (s *Store) InsertOutputs(ctx context.Context, topic string, txid *chainhash.Hash, outputs []uint32, outpointsConsumed []*transaction.Outpoint, beef *transaction.Beef, ancillaryTxids []*chainhash.Hash) error {
 	if len(outputs) == 0 {
 		return nil
 	}
-	var beefBytes []byte
+	var entry *beefEntry
 	if beef != nil {
 		var err error
-		if beefBytes, err = beef.Bytes(); err != nil {
-			return fmt.Errorf("enginestore: serialize BEEF: %w", err)
+		if entry, err = entryFor(txid, beef); err != nil {
+			return err
 		}
 	}
 	root, state, height, idx := proofInfo(beef, txid)
@@ -256,6 +286,13 @@ func (s *Store) InsertOutputs(ctx context.Context, topic string, txid *chainhash
 	consumed := toOutpointDocs(outpointsConsumed)
 	score := float64(time.Now().UnixMicro())
 
+	// The BEEF document is claimed for every vout BEFORE any output document
+	// exists, so a concurrent release of the txid's last older output can never
+	// see a zero count while these documents are being written (beef.go).
+	n := int64(len(outputs))
+	if err := s.acquireBeef(ctx, txid.String(), entry, n); err != nil {
+		return err
+	}
 	models := make([]mongo.WriteModel, 0, len(outputs))
 	for _, vout := range outputs {
 		doc := outputDoc{
@@ -266,7 +303,7 @@ func (s *Store) InsertOutputs(ctx context.Context, topic string, txid *chainhash
 			BlockHeight:     height,
 			BlockIdx:        idx,
 			Score:           score,
-			Beef:            beefBytes,
+			BeefShared:      true,
 			AncillaryTxids:  ancillary,
 			MerkleRoot:      root,
 			MerkleState:     uint8(state),
@@ -276,8 +313,15 @@ func (s *Store) InsertOutputs(ctx context.Context, topic string, txid *chainhash
 			SetUpdate(bson.D{{Key: "$setOnInsert", Value: doc}}).
 			SetUpsert(true))
 	}
-	_, err := s.outputs.BulkWrite(ctx, models)
-	return err
+	res, err := s.outputs.BulkWrite(ctx, models)
+	if err != nil {
+		// The claim stays: an over-count only keeps the BEEF longer than its outputs, never shorter.
+		return err
+	}
+	if extra := n - res.UpsertedCount; extra > 0 {
+		return s.releaseBeef(ctx, txid.String(), extra) // vouts that already existed were counted when they were written
+	}
+	return nil
 }
 
 // FindOutput returns the stored output or (nil, nil) when absent — the
@@ -301,7 +345,47 @@ func (s *Store) FindOutput(ctx context.Context, outpoint *transaction.Outpoint, 
 		}
 		return nil, err
 	}
-	return doc.toOutput(includeBEEF)
+	outs, err := s.toOutputs(ctx, []outputDoc{doc}, includeBEEF)
+	if err != nil {
+		return nil, err
+	}
+	return outs[0], nil
+}
+
+// decodeOutputDocs drains a cursor of whole output documents.
+func decodeOutputDocs(ctx context.Context, cur *mongo.Cursor) ([]outputDoc, error) {
+	defer cur.Close(ctx)
+	var docs []outputDoc
+	for cur.Next(ctx) {
+		var doc outputDoc
+		if err := cur.Decode(&doc); err != nil {
+			return nil, err
+		}
+		docs = append(docs, doc)
+	}
+	return docs, cur.Err()
+}
+
+// toOutputs maps documents to engine.Outputs in order, fetching the shared
+// BEEF of their txids in one read when includeBEEF is set. Every output gets
+// its own parsed *transaction.Beef: the engine merges into it in place.
+func (s *Store) toOutputs(ctx context.Context, docs []outputDoc, includeBEEF bool) ([]*engine.Output, error) {
+	var shared map[string][]byte
+	if includeBEEF {
+		var err error
+		if shared, err = s.loadSharedBeefs(ctx, docs); err != nil {
+			return nil, err
+		}
+	}
+	outs := make([]*engine.Output, 0, len(docs))
+	for i := range docs {
+		out, err := docs[i].toOutput(includeBEEF, shared)
+		if err != nil {
+			return nil, err
+		}
+		outs = append(outs, out)
+	}
+	return outs, nil
 }
 
 // FindOutputs is positional: result[i] pairs with outpoints[i] and is nil
@@ -327,21 +411,17 @@ func (s *Store) FindOutputs(ctx context.Context, outpoints []*transaction.Outpoi
 	if err != nil {
 		return nil, err
 	}
-	defer cur.Close(ctx)
-	byKey := make(map[string]*engine.Output, len(outpoints))
-	for cur.Next(ctx) {
-		var doc outputDoc
-		if err := cur.Decode(&doc); err != nil {
-			return nil, err
-		}
-		out, err := doc.toOutput(includeBEEF)
-		if err != nil {
-			return nil, err
-		}
-		byKey[out.Outpoint.String()] = out
-	}
-	if err := cur.Err(); err != nil {
+	docs, err := decodeOutputDocs(ctx, cur)
+	if err != nil {
 		return nil, err
+	}
+	found, err := s.toOutputs(ctx, docs, includeBEEF)
+	if err != nil {
+		return nil, err
+	}
+	byKey := make(map[string]*engine.Output, len(outpoints))
+	for _, out := range found {
+		byKey[out.Outpoint.String()] = out
 	}
 	for i, o := range outpoints {
 		results[i] = byKey[o.String()]
@@ -356,20 +436,14 @@ func (s *Store) FindOutputsForTransaction(ctx context.Context, txid *chainhash.H
 	if err != nil {
 		return nil, err
 	}
-	defer cur.Close(ctx)
-	var outs []*engine.Output
-	for cur.Next(ctx) {
-		var doc outputDoc
-		if err := cur.Decode(&doc); err != nil {
-			return nil, err
-		}
-		out, err := doc.toOutput(includeBEEF)
-		if err != nil {
-			return nil, err
-		}
-		outs = append(outs, out)
+	docs, err := decodeOutputDocs(ctx, cur)
+	if err != nil {
+		return nil, err
 	}
-	return outs, cur.Err()
+	if len(docs) == 0 {
+		return nil, nil
+	}
+	return s.toOutputs(ctx, docs, includeBEEF)
 }
 
 // FindUTXOsForTopic pages unspent outputs by insertion score: score > since,
@@ -389,27 +463,32 @@ func (s *Store) FindUTXOsForTopic(ctx context.Context, topic string, since float
 	if err != nil {
 		return nil, err
 	}
-	defer cur.Close(ctx)
-	outs := make([]*engine.Output, 0)
-	for cur.Next(ctx) {
-		var doc outputDoc
-		if err := cur.Decode(&doc); err != nil {
-			return nil, err
-		}
-		out, err := doc.toOutput(includeBEEF)
-		if err != nil {
-			return nil, err
-		}
-		outs = append(outs, out)
+	docs, err := decodeOutputDocs(ctx, cur)
+	if err != nil {
+		return nil, err
 	}
-	return outs, cur.Err()
+	return s.toOutputs(ctx, docs, includeBEEF)
 }
 
 // DeleteOutput removes one (topic, outpoint) document; deleting an
-// already-gone output is not an error (deleteUTXODeep re-walks graphs).
+// already-gone output is not an error (deleteUTXODeep re-walks graphs). The
+// txid's shared BEEF goes with its last output document.
 func (s *Store) DeleteOutput(ctx context.Context, outpoint *transaction.Outpoint, topic string) error {
-	_, err := s.outputs.DeleteOne(ctx, outpointFilter(topic, outpoint))
-	return err
+	var doc struct {
+		BeefShared bool `bson:"beefShared"`
+	}
+	err := s.outputs.FindOneAndDelete(ctx, outpointFilter(topic, outpoint),
+		options.FindOneAndDelete().SetProjection(bson.D{{Key: "beefShared", Value: 1}})).Decode(&doc)
+	if err == mongo.ErrNoDocuments {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if doc.BeefShared {
+		return s.releaseBeef(ctx, outpoint.Txid.String(), 1)
+	}
+	return nil
 }
 
 // MarkUTXOsAsSpent flags the topic's inputs of a newly submitted tx
@@ -570,8 +649,8 @@ func (s *Store) IsUnspent(ctx context.Context, topic, txid string, vout uint32) 
 }
 
 // AdmittedOutputIndexes lists, ascending, the output indexes this topic
-// admitted for txid — spent ones included, because admission is history, not
-// current liquidity. It is FIX C's fallback source of outputsToAdmit when the
+// admitted for txid — spent ones included, and ones retention pruned, because
+// admission is history, not current liquidity. It is FIX C's fallback source of outputsToAdmit when the
 // mandalaAdmissions row is missing but the engine's applied-transaction store
 // still proves the transaction went through the topic. Not part of
 // engine.Storage.
@@ -593,6 +672,16 @@ func (s *Store) AdmittedOutputIndexes(ctx context.Context, topic, txid string) (
 	}
 	if err := cur.Err(); err != nil {
 		return nil, err
+	}
+	// Retention-pruned vouts were admitted too: without them a fallback record would be a subset (retention.go).
+	pruned, err := s.prunedVouts(ctx, topic, txid)
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range pruned {
+		if !slices.Contains(out, v) {
+			out = append(out, v)
+		}
 	}
 	slices.Sort(out)
 	return out, nil
@@ -656,19 +745,123 @@ func (s *Store) FindOutputsByTxid(ctx context.Context, txid string) ([]*transact
 	return ops, cur.Err()
 }
 
-// DeleteOutputsByTxid removes every output document of txid across all
-// topics (terminal-status eviction). Deleting an unknown txid is a no-op.
-func (s *Store) DeleteOutputsByTxid(ctx context.Context, txid string) error {
-	_, err := s.outputs.DeleteMany(ctx, bson.D{{Key: "txid", Value: txid}})
-	return err
+// SpendersOf lists, sorted and once each, the transactions that spent any of
+// txid's outputs on any topic: the spendTxid MarkUTXOsAsSpent recorded, and
+// the txid of every outpoint in consumedBy (set when the spender admitted
+// outputs that retain the coin). Not part of engine.Storage — terminal-status
+// eviction walks it to find the admitted descendants of the transaction it
+// evicts. consumedBy matters there: evicting a spender clears its spendTxid
+// marks first, so a spender whose eviction failed part-way is still named by
+// consumedBy until the parent's own outputs are deleted. An output marked
+// spent with neither is an error: its spender cannot be named, so the caller
+// cannot know whether something still stands on that output.
+func (s *Store) SpendersOf(ctx context.Context, txid string) ([]string, error) {
+	cur, err := s.outputs.Find(ctx,
+		bson.D{{Key: "txid", Value: txid}},
+		options.Find().SetProjection(bson.D{
+			{Key: "topic", Value: 1},
+			{Key: "outputIndex", Value: 1},
+			{Key: "spent", Value: 1},
+			{Key: "spendTxid", Value: 1},
+			{Key: "consumedBy", Value: 1},
+		}))
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(ctx)
+	var out []string
+	add := func(t string) {
+		if !slices.Contains(out, t) {
+			out = append(out, t)
+		}
+	}
+	for cur.Next(ctx) {
+		var doc outputDoc
+		if err := cur.Decode(&doc); err != nil {
+			return nil, err
+		}
+		if doc.Spent && doc.SpendTxid == "" && len(doc.ConsumedBy) == 0 {
+			return nil, fmt.Errorf("enginestore: %s.%d on %s is spent by an unrecorded transaction", txid, doc.OutputIndex, doc.Topic)
+		}
+		if doc.Spent && doc.SpendTxid != "" {
+			add(doc.SpendTxid)
+		}
+		for _, c := range doc.ConsumedBy {
+			add(c.Txid)
+		}
+	}
+	if err := cur.Err(); err != nil {
+		return nil, err
+	}
+	slices.Sort(out)
+	return out, nil
 }
 
-// RawTxHexByTxid reconstructs the raw transaction hex for txid from any
-// stored output document that carries a BEEF containing it — the concrete
-// method the /admin/activity route (Task 17) is built over. enginestore has
-// no dedicated raw-tx collection (BEEF bytes live inline per output
-// document, per the package doc comment); every admitted output shares the
-// same submitted BEEF, so the first document found (any topic) is enough.
+// StoredProof is the block a stored merkle proof places a transaction in.
+type StoredProof struct {
+	MerkleRoot  string
+	BlockHeight uint32
+}
+
+// MerkleProofs lists, once each, the (root, height) of every stored validated or immutable proof of txid on any topic:
+// the engine's own evidence that it is in a block. An invalidated proof (ReconcileMerkleRoot) is not listed. Eviction
+// re-checks each root against the chain tracker before treating it as evidence, since a reorg leaves it stored.
+func (s *Store) MerkleProofs(ctx context.Context, txid string) ([]StoredProof, error) {
+	cur, err := s.outputs.Find(ctx, bson.D{
+		{Key: "txid", Value: txid},
+		{Key: "merkleState", Value: bson.D{{Key: "$in", Value: bson.A{uint8(engine.MerkleStateValidated), uint8(engine.MerkleStateImmutable)}}}},
+	}, options.Find().SetProjection(bson.D{{Key: "merkleRoot", Value: 1}, {Key: "blockHeight", Value: 1}}))
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(ctx)
+	var out []StoredProof
+	for cur.Next(ctx) {
+		var doc outputDoc
+		if err := cur.Decode(&doc); err != nil {
+			return nil, err
+		}
+		p := StoredProof{MerkleRoot: doc.MerkleRoot, BlockHeight: doc.BlockHeight}
+		if !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	return out, cur.Err()
+}
+
+// HasEngineFootprint reports whether the engine took txid in: an applied record on some topic, or a spend mark by
+// txid on some output. A transaction known only from a provisional admission record (a submit that failed before the
+// engine touched anything) has none.
+func (s *Store) HasEngineFootprint(ctx context.Context, txid string) (bool, error) {
+	n, err := s.applied.CountDocuments(ctx, bson.D{{Key: "txid", Value: txid}}, options.Count().SetLimit(1))
+	if err != nil || n > 0 {
+		return n > 0, err
+	}
+	n, err = s.outputs.CountDocuments(ctx, bson.D{{Key: "spendTxid", Value: txid}}, options.Count().SetLimit(1))
+	return n > 0, err
+}
+
+// DeleteOutputsByTxid removes every output document of txid across all
+// topics (terminal-status eviction), and with them the txid's shared BEEF.
+// Deleting an unknown txid is a no-op.
+func (s *Store) DeleteOutputsByTxid(ctx context.Context, txid string) error {
+	shared, err := s.outputs.DeleteMany(ctx, bson.D{{Key: "txid", Value: txid}, {Key: "beefShared", Value: true}})
+	if err != nil {
+		return err
+	}
+	if _, err := s.outputs.DeleteMany(ctx, bson.D{{Key: "txid", Value: txid}}); err != nil {
+		return err
+	}
+	if shared.DeletedCount > 0 {
+		return s.releaseBeef(ctx, txid, shared.DeletedCount)
+	}
+	return nil
+}
+
+// RawTxHexByTxid reconstructs the raw transaction hex for txid from the BEEF
+// stored for it (txBeefBytes), or, once retention pruned every output of txid,
+// from the raw tx it kept — the concrete method the /admin/activity route
+// (Task 17) is built over.
 // Returns (_, false, nil) when no stored output carries this txid at all —
 // not an error, mirroring FindOutput's nil-on-missing contract.
 func (s *Store) RawTxHexByTxid(ctx context.Context, txid string) (string, bool, error) {
@@ -676,23 +869,14 @@ func (s *Store) RawTxHexByTxid(ctx context.Context, txid string) (string, bool, 
 	if err != nil {
 		return "", false, fmt.Errorf("enginestore: bad txid %q: %w", txid, err)
 	}
-	var doc struct {
-		Beef []byte `bson:"beef"`
-	}
-	err = s.outputs.FindOne(ctx,
-		bson.D{
-			{Key: "txid", Value: txid},
-			{Key: "beef", Value: bson.D{{Key: "$exists", Value: true}}},
-		},
-		options.FindOne().SetProjection(bson.D{{Key: "beef", Value: 1}}),
-	).Decode(&doc)
-	if err == mongo.ErrNoDocuments {
-		return "", false, nil
-	}
+	raw, found, err := s.txBeefBytes(ctx, txid)
 	if err != nil {
 		return "", false, err
 	}
-	beef, err := transaction.NewBeefFromBytes(doc.Beef)
+	if !found {
+		return s.prunedRawTxHex(ctx, txid)
+	}
+	beef, err := transaction.NewBeefFromBytes(raw)
 	if err != nil {
 		return "", false, fmt.Errorf("enginestore: stored BEEF for %s unparseable: %w", txid, err)
 	}
@@ -709,16 +893,14 @@ func (s *Store) RawTxHexByTxid(ctx context.Context, txid string) (string, bool, 
 // /admin/registry/beef and /admin/asset-auth/beef recovery routes (A10/A17),
 // which hand a wallet the graph it needs to re-spend a chain head.
 func (s *Store) OutputBeefBytes(ctx context.Context, topic, txid string, vout uint32) ([]byte, bool, error) {
-	var doc struct {
-		Beef []byte `bson:"beef"`
-	}
+	var doc outputDoc
 	err := s.outputs.FindOne(ctx,
 		bson.D{
 			{Key: "topic", Value: topic},
 			{Key: "txid", Value: txid},
 			{Key: "outputIndex", Value: vout},
 		},
-		options.FindOne().SetProjection(bson.D{{Key: "beef", Value: 1}}),
+		options.FindOne().SetProjection(beefProjection()),
 	).Decode(&doc)
 	if err == mongo.ErrNoDocuments {
 		return nil, false, nil
@@ -726,10 +908,14 @@ func (s *Store) OutputBeefBytes(ctx context.Context, topic, txid string, vout ui
 	if err != nil {
 		return nil, false, err
 	}
-	if len(doc.Beef) == 0 {
+	raw, err := s.beefOf(ctx, &doc)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(raw) == 0 {
 		return nil, false, nil
 	}
-	return doc.Beef, true, nil
+	return raw, true, nil
 }
 
 // DeleteAppliedTransactionsByTxid removes the applied-transaction records of
@@ -756,17 +942,28 @@ func (s *Store) UpdateConsumedBy(ctx context.Context, outpoint *transaction.Outp
 // UpdateTransactionBEEF swaps in the re-proved BEEF for every output of the
 // txid across topics (engine.updateMerkleProof), refreshing the stored
 // merkle facts; block height/idx stay put because the engine follows up
-// with UpdateOutputBlockHeight for the outputs it re-anchored.
+// with UpdateOutputBlockHeight for the outputs it re-anchored. The BEEF goes
+// to the txid's engineBeefs document and to the inline field of any pre-split
+// output document. When it proves the txid with a proof its descendants were
+// not compacted with yet, every other stored BEEF carrying the txid is
+// compacted to it (compactDescendants) — once per proof, although the engine
+// calls this once per output of the txid.
 func (s *Store) UpdateTransactionBEEF(ctx context.Context, txid *chainhash.Hash, beef *transaction.Beef) error {
-	beefBytes, err := beef.Bytes()
+	entry, err := entryFor(txid, beef)
 	if err != nil {
-		return fmt.Errorf("enginestore: serialize BEEF: %w", err)
+		return err
 	}
-	root, state, _, _ := proofInfo(beef, txid)
-	set := bson.D{
-		{Key: "beef", Value: beefBytes},
-		{Key: "merkleState", Value: uint8(state)},
+	root, state, height, _ := proofInfo(beef, txid)
+	var prior struct {
+		MerkleRoot string `bson:"merkleRoot"`
 	}
+	if root != "" { // a txid with only pre-split outputs has no compactedProof: compare the stored root instead
+		if err := s.outputs.FindOne(ctx, bson.D{{Key: "txid", Value: txid.String()}},
+			options.FindOne().SetProjection(bson.D{{Key: "merkleRoot", Value: 1}})).Decode(&prior); err != nil && err != mongo.ErrNoDocuments {
+			return err
+		}
+	}
+	set := bson.D{{Key: "merkleState", Value: uint8(state)}}
 	if root != "" {
 		set = append(set, bson.E{Key: "merkleRoot", Value: root})
 	}
@@ -774,8 +971,29 @@ func (s *Store) UpdateTransactionBEEF(ctx context.Context, txid *chainhash.Hash,
 	if root == "" {
 		update = append(update, bson.E{Key: "$unset", Value: bson.D{{Key: "merkleRoot", Value: ""}}})
 	}
-	_, err = s.outputs.UpdateMany(ctx, bson.D{{Key: "txid", Value: txid.String()}}, update)
-	return err
+	if _, err := s.outputs.UpdateMany(ctx, bson.D{{Key: "txid", Value: txid.String()}}, update); err != nil {
+		return err
+	}
+	if _, err := s.outputs.UpdateMany(ctx,
+		bson.D{{Key: "txid", Value: txid.String()}, {Key: "beefShared", Value: bson.D{{Key: "$ne", Value: true}}}},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "beef", Value: entry.beef}}}}); err != nil {
+		return err
+	}
+	if err := s.replaceBeef(ctx, txid.String(), entry); err != nil {
+		return err
+	}
+	if root == "" {
+		return nil
+	}
+	key := fmt.Sprintf("%d:%s", height, root)
+	compact, err := s.claimCompaction(ctx, txid.String(), key, prior.MerkleRoot != root)
+	if err != nil {
+		return err
+	}
+	if compact {
+		s.compactDescendants(ctx, txid, subjectProof(beef, txid).Bytes())
+	}
+	return nil
 }
 
 // UpdateOutputBlockHeight anchors one output after HandleNewMerkleProof.
@@ -900,8 +1118,7 @@ func (s *Store) ReconcileMerkleRoot(ctx context.Context, topic string, blockHeig
 
 // LoadAncillaryBeef merges the output's AncillaryTxids into output.Beef.
 // Ancillary transactions that already ride inside the stored BEEF are
-// no-ops; otherwise the tx is pulled from any engineOutputs document that
-// carries it. A txid known nowhere is an error — the caller asked for the
+// no-ops; otherwise the tx's own stored BEEF is merged (txBeefBytes). A txid known nowhere is an error — the caller asked for the
 // full BEEF and it cannot be assembled.
 func (s *Store) LoadAncillaryBeef(ctx context.Context, output *engine.Output) error {
 	if len(output.AncillaryTxids) == 0 {
@@ -914,23 +1131,14 @@ func (s *Store) LoadAncillaryBeef(ctx context.Context, output *engine.Output) er
 		if output.Beef.FindTransactionByHash(txid) != nil {
 			continue
 		}
-		var doc struct {
-			Beef []byte `bson:"beef"`
-		}
-		err := s.outputs.FindOne(ctx,
-			bson.D{
-				{Key: "txid", Value: txid.String()},
-				{Key: "beef", Value: bson.D{{Key: "$exists", Value: true}}},
-			},
-			options.FindOne().SetProjection(bson.D{{Key: "beef", Value: 1}}),
-		).Decode(&doc)
-		if err == mongo.ErrNoDocuments {
-			return fmt.Errorf("enginestore: ancillary beef for %s: %w", txid.String(), engine.ErrNotFound)
-		}
+		raw, found, err := s.txBeefBytes(ctx, txid.String())
 		if err != nil {
 			return err
 		}
-		if err := output.Beef.MergeBeefBytes(doc.Beef); err != nil {
+		if !found {
+			return fmt.Errorf("enginestore: ancillary beef for %s: %w", txid.String(), engine.ErrNotFound)
+		}
+		if err := output.Beef.MergeBeefBytes(raw); err != nil {
 			return fmt.Errorf("enginestore: merge ancillary beef %s: %w", txid.String(), err)
 		}
 	}
@@ -948,17 +1156,14 @@ func (s *Store) LoadAncillaryBeef(ctx context.Context, output *engine.Output) er
 // unparseable, lacks the transaction or the output is an error: the owner-index repair fails
 // closed on it rather than treating a corrupt store as "not admitted".
 func (s *Store) FindAdmittedOutput(ctx context.Context, txid string, vout uint32, topic string) ([]byte, uint64, bool, error) {
-	var doc struct {
-		Spent bool   `bson:"spent"`
-		Beef  []byte `bson:"beef"`
-	}
+	var doc outputDoc
 	err := s.outputs.FindOne(ctx,
 		bson.D{
 			{Key: "topic", Value: topic},
 			{Key: "txid", Value: txid},
 			{Key: "outputIndex", Value: vout},
 		},
-		options.FindOne().SetProjection(bson.D{{Key: "spent", Value: 1}, {Key: "beef", Value: 1}}),
+		options.FindOne().SetProjection(append(beefProjection(), bson.E{Key: "spent", Value: 1})),
 	).Decode(&doc)
 	if err == mongo.ErrNoDocuments {
 		return nil, 0, false, nil
@@ -969,7 +1174,11 @@ func (s *Store) FindAdmittedOutput(ctx context.Context, txid string, vout uint32
 	if doc.Spent {
 		return nil, 0, false, nil
 	}
-	script, satoshis, err := storedOutputScript(doc.Beef, txid, vout, topic)
+	raw, err := s.beefOf(ctx, &doc)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	script, satoshis, err := storedOutputScript(raw, txid, vout, topic)
 	if err != nil {
 		return nil, 0, false, err
 	}
@@ -982,18 +1191,14 @@ func (s *Store) FindAdmittedOutput(ctx context.Context, txid string, vout uint32
 // BEEF faults are errors. It backs the §4.2a repair's self-spend rule (V-16): a coin marked spent by the very
 // transaction being validated is still that transaction's to spend. Not part of engine.Storage.
 func (s *Store) AdmittedOutputState(ctx context.Context, txid string, vout uint32, topic string) ([]byte, bool, string, bool, error) {
-	var doc struct {
-		Spent     bool   `bson:"spent"`
-		SpendTxid string `bson:"spendTxid"`
-		Beef      []byte `bson:"beef"`
-	}
+	var doc outputDoc
 	err := s.outputs.FindOne(ctx,
 		bson.D{
 			{Key: "topic", Value: topic},
 			{Key: "txid", Value: txid},
 			{Key: "outputIndex", Value: vout},
 		},
-		options.FindOne().SetProjection(bson.D{{Key: "spent", Value: 1}, {Key: "spendTxid", Value: 1}, {Key: "beef", Value: 1}}),
+		options.FindOne().SetProjection(append(beefProjection(), bson.E{Key: "spent", Value: 1}, bson.E{Key: "spendTxid", Value: 1})),
 	).Decode(&doc)
 	if err == mongo.ErrNoDocuments {
 		return nil, false, "", false, nil
@@ -1001,7 +1206,11 @@ func (s *Store) AdmittedOutputState(ctx context.Context, txid string, vout uint3
 	if err != nil {
 		return nil, false, "", false, err
 	}
-	script, _, err := storedOutputScript(doc.Beef, txid, vout, topic)
+	raw, err := s.beefOf(ctx, &doc)
+	if err != nil {
+		return nil, false, "", false, err
+	}
+	script, _, err := storedOutputScript(raw, txid, vout, topic)
 	if err != nil {
 		return nil, false, "", false, err
 	}
@@ -1113,21 +1322,25 @@ func (s *Store) OutputBeefWhere(ctx context.Context, txid string, vout uint32, a
 		bson.D{{Key: "txid", Value: txid}, {Key: "outputIndex", Value: vout}},
 		options.Find().
 			SetSort(bson.D{{Key: "topic", Value: 1}}).
-			SetProjection(bson.D{{Key: "topic", Value: 1}, {Key: "beef", Value: 1}}))
+			SetProjection(append(beefProjection(), bson.E{Key: "topic", Value: 1})))
 	if err != nil {
 		return nil, "", false, err
 	}
 	defer cur.Close(ctx)
 	for cur.Next(ctx) {
-		var doc struct {
-			Topic string `bson:"topic"`
-			Beef  []byte `bson:"beef"`
-		}
+		var doc outputDoc
 		if err := cur.Decode(&doc); err != nil {
 			return nil, "", false, err
 		}
-		if len(doc.Beef) > 0 && (accept == nil || accept(doc.Topic)) {
-			return doc.Beef, doc.Topic, true, nil
+		if accept != nil && !accept(doc.Topic) {
+			continue
+		}
+		raw, err := s.beefOf(ctx, &doc)
+		if err != nil {
+			return nil, "", false, err
+		}
+		if len(raw) > 0 {
+			return raw, doc.Topic, true, nil
 		}
 	}
 	return nil, "", false, cur.Err()

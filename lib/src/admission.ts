@@ -35,7 +35,8 @@
  * storage, no Node built-ins.
  */
 import { BigNumber, ECDSA, Hash, PublicKey, Signature, Utils } from '@bsv/sdk'
-import { adminAuthHeaders, TOPIC } from './constants.js'
+import { TOPIC } from './constants.js'
+import { AdminSigner, signAdminRequest } from './adminRequest.js'
 import { verifyAttestation } from './attestation.js'
 import { isColorTopic } from './naming.js'
 
@@ -161,12 +162,19 @@ export interface FetchedAdmissionEvicted { kind: 'evicted' }
 export interface FetchedAdmissionRefused { kind: 'refused', code: string, spendTxid?: string }
 /** Not a manager verdict at all — network fault, malformed body, or any other HTTP status. */
 export interface FetchedAdmissionUnavailable { kind: 'unavailable', code: 'ERR_UNAVAILABLE', retryable: true }
+/**
+ * The overlay refused the request itself (401/403): the signer is not one of
+ * its issuer keys, or (`code: 'ERR_ADMIN_CLOCK_SKEW'`) this device's clock is
+ * off. Retrying the same request cannot succeed; it says nothing about the tx.
+ */
+export interface FetchedAdmissionUnauthorized { kind: 'unauthorized', status: 401 | 403, code?: string, retryable: false }
 
 export type FetchedAdmission =
   | FetchedAdmissionAdmitted
   | FetchedAdmissionEvicted
   | FetchedAdmissionRefused
   | FetchedAdmissionUnavailable
+  | FetchedAdmissionUnauthorized
 
 export interface FetchAdmissionOptions {
   /**
@@ -185,18 +193,27 @@ export interface FetchAdmissionOptions {
    * be read as a verdict on ours.
    */
   payloadHash?: string
+  /**
+   * The issuer wallet that signs the request (S4: the route is issuer-gated).
+   * The signature's counterparty is the configured overlay identity key and
+   * its origin is `overlayUrl`'s, so `overlayUrl` must be that overlay.
+   */
+  wallet: AdminSigner
 }
 
 /**
  * GET `${overlayUrl}/admin/admission/${txid}` (wire contract v2 §3, amendment
- * §9.3) — the out-of-band way to learn an admission a payer never received on
- * the wire (e.g. after being offline, or when the sender's own submit
- * round-trip dropped the response). Identity-bearing (A13): sends
- * adminAuthHeaders().
+ * §9.3) — the issuer's out-of-band way to learn an admission it never received
+ * on the wire (e.g. after being offline, or when its own submit round-trip
+ * dropped the response). Issuer-gated (S4): signed with `opts.wallet`
+ * (adminRequest.ts), and the overlay answers only its MANDALA_ISSUER_KEYS; a
+ * holder or payer wallet gets `{kind:'unauthorized'}`, not a verdict, and must
+ * rely on the admission it received with its submit.
  *
- * NEVER throws — a network fault, timeout, or any response the contract does
- * not define collapses to `{kind:'unavailable', retryable:true}` rather than
- * rejecting, so callers can always branch on the returned discriminant. That
+ * NEVER throws — a 401/403 is `{kind:'unauthorized', retryable:false}`; a
+ * network fault, timeout, signing failure or any other response the contract
+ * does not define collapses to `{kind:'unavailable', retryable:true}` rather
+ * than rejecting, so callers can always branch on the returned discriminant. That
  * explicitly includes a 200 whose body is missing `admissionSignature` or
  * `admissionIdentityKey` (or carries a non-string in either): an admission
  * without σ_I proves nothing, and reporting it as `admitted` would hand
@@ -208,13 +225,15 @@ const DEFAULT_TOPIC_RE = /^tm_color_[0-9a-f]{64}_0$|^tm_mandala$/
 export async function fetchAdmission (
   overlayUrl: string,
   txid: string,
-  opts: FetchAdmissionOptions = {}
+  opts: FetchAdmissionOptions
 ): Promise<FetchedAdmission | undefined> {
   try {
     const query = typeof opts?.payloadHash === 'string' && opts.payloadHash !== ''
       ? `?payloadHash=${encodeURIComponent(opts.payloadHash)}`
       : ''
-    const res = await fetch(`${overlayUrl}/admin/admission/${txid}${query}`, { headers: adminAuthHeaders() })
+    // Signed over the URL exactly as passed to fetch (no URL global: React Native safe).
+    const url = `${overlayUrl}/admin/admission/${txid}${query}`
+    const res = await fetch(url, { headers: await signAdminRequest(opts.wallet, 'GET', url) })
     if (res.status === 404) return undefined
     if (res.status === 410) return { kind: 'evicted' }
 
@@ -223,6 +242,15 @@ export async function fetchAdmission (
       body = await res.json()
     } catch {
       body = undefined
+    }
+
+    if (res.status === 401 || res.status === 403) {
+      return {
+        kind: 'unauthorized',
+        status: res.status,
+        ...(typeof body?.code === 'string' && body.code !== '' ? { code: body.code } : {}),
+        retryable: false
+      }
     }
 
     if (res.status === 400 && body?.status === 'error' && typeof body.code === 'string' && body.code !== '') {

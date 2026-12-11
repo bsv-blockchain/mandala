@@ -153,8 +153,12 @@ func submitHandler(d submitDeps) fiber.Handler {
 		}
 		entries, admissions, ident := admittedEntries(steak, known, d.signer, txid, txidErr == nil)
 		if d.recorder != nil && txidErr == nil && len(admissions) > 0 {
+			finalRestore := restore
+			if sigmaSubmit {
+				finalRestore = nil // step 7's provisional write made it durable; re-merging costs the store a read
+			}
 			if err := d.recorder.RecordAdmission(ctx, mandala.AdmissionRecord{
-				Txid: txid, Topics: topics, Admissions: admissions, AdmissionIdentityKey: ident, Restore: restore,
+				Txid: txid, Topics: topics, Admissions: admissions, AdmissionIdentityKey: ident, Restore: finalRestore,
 			}); err != nil {
 				log.Printf("submit: admission record write for %s failed: %v", txid, err)
 				return verdictResponse(c, verdictUnavailable, "admission record write failed: "+err.Error(), "")
@@ -262,7 +266,7 @@ func serveKnownVerdict(c *fiber.Ctx, ctx context.Context, d submitDeps, txid, pa
 			if record.EvictedAt != "" {
 				return true, k, verdictResponse(c, verdictEvicted, evictedDescription(txid), "")
 			}
-			if record.RefusedCode != "" && record.RefusedPayloadHash == payloadHash {
+			if record.ReplayableRefusal(payloadHash) {
 				return true, k, verdictResponse(c,
 					Verdict{Code: record.RefusedCode, HTTP: fiber.StatusBadRequest, Retryable: false, Final: true},
 					record.RefusedDescription, record.RefusedSpendTxid)

@@ -128,8 +128,9 @@ const feeRateOf = (d: Record<string, unknown>): number | undefined => {
 export function describeAction (d: MandalaActionDetails, delta?: bigint): string {
   const amt = delta != null ? `${(delta < 0n ? -delta : delta).toString()} units` : 'units'
   switch (d.kind) {
-    // bankRef is the sha256 of the off-chain deposit record (R12) — shown in
-    // full so an auditor can match it against the bank's own record hash.
+    // bankRef is the issuer-keyed digest of the off-chain deposit record (R12,
+    // bankRefDigest) — shown in full so an auditor can match it against the
+    // digest the issuer recomputes from the bank's record.
     case 'issue': return `Issued ${amt}${d.bankRef != null ? ` (bankRef ${d.bankRef})` : ''}`
     case 'redeem': return `Redeemed (burned) ${amt}`
     case 'pause': return 'Paused transfers'

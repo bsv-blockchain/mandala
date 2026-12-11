@@ -6,7 +6,7 @@ vi.stubGlobal('fetch', mockFetch)
 
 // Mock import.meta.env so constants resolve cleanly in tests
 vi.mock('./constants', () => ({
-  OVERLAY_URL: 'http://test-overlay'
+  OVERLAY_URL: 'https://test-overlay'
 }))
 
 import { describeAction, exportAdminHistoryCsv, resolveAdminHistory, resolveAdminSummary } from './adminHistory.js'
@@ -187,7 +187,7 @@ describe('resolveAdminHistory', () => {
     mockFetch.mockResolvedValueOnce({ ok: true, json: async () => [] })
     await resolveAdminHistory('asset/with spaces')
     expect(mockFetch).toHaveBeenCalledWith(
-      'http://test-overlay/admin/admin-history/asset%2Fwith%20spaces'
+      'https://test-overlay/admin/admin-history/asset%2Fwith%20spaces'
     )
   })
 })

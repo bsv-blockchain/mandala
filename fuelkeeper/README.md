@@ -159,7 +159,7 @@ builds a fuel pair. The keeper is not wired into a live flow today.
 | `FUEL_GLOBAL_DAILY_PAIRS` | `2000` (pairs per 24 h across all requesters; reached → `ERR_FUEL_UNAVAILABLE`) |
 | `FUEL_REQUESTER_ALLOWLIST` | `""` (comma-separated compressed public keys; empty lets any signed requester draft; an unlisted requester gets `403 ERR_FUEL_DENIED`, not retryable) |
 | `FK_OVERLAY_URL` | `""` (unset disables sweeper rule 4 and makes `/settle` refuse every settle) |
-| `FK_OVERLAY_ADMIN_TOKEN` | `""` |
+| `FK_OVERLAY_ADMIN_TOKEN` | `""`; required when `FK_OVERLAY_URL` is set (boot fails otherwise). Must equal the overlay's `ADMIN_API_TOKEN`: overlay-go refuses `/admin/admission` without it |
 | `FK_POOL_BASKET` | `fuel` |
 | `FK_RESERVE_BASKET` | `reserve` |
 | `FK_POOL_TARGET` | `100` |

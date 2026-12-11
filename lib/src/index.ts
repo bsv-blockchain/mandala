@@ -1,5 +1,5 @@
 /**
- * @bsv/mandala 0.5.0: issuer console and holder client for Mandala assets on
+ * @bsv/mandala 0.6.0: issuer console and holder client for Mandala assets on
  * BRC-162 1Color, with holder value moving only through BRC-207 receipts.
  *
  * - Issuer / admin / registry flows (Mandala keys, `mandala treasury`
@@ -110,7 +110,7 @@ export interface MandalaClient {
   admin: (args: AdminArgs) => Promise<SubmitAdminActionResult>
   /** Issuer treasury ops. */
   register: (args: { label: string, ticker: string, decimals: number }) => Promise<RegisterResult>
-  /** `depositHash`: sha256 hex of the deposit record, committed on-chain as bankRef. */
+  /** `depositHash`: `bankRefDigest` of the deposit reference, committed on-chain as bankRef. */
   issue: (args: { asset: AdminAsset, amount: bigint, depositHash?: string }) => Promise<IssuerOpResult>
   redeem: (args: { asset: AdminAsset, amount: bigint, balance?: bigint }) => Promise<IssuerOpResult>
   assets: () => Promise<AdminAsset[]>
@@ -231,6 +231,7 @@ export function createMandalaClient (opts: MandalaClientOptions = {}): MandalaCl
 
 // The core surface (C§8.1). Never `./profile*`: that entry imports the color module.
 export * from './constants.js'
+export * from './adminRequest.js'
 export * from './storage.js'
 export * from './metadata.js'
 export * from './brc162.js'

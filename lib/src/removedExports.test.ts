@@ -21,7 +21,9 @@ describe('removed exports', () => {
     'canonicalBundleId', 'journalEvidenceSource', 'ATTESTED_PROFILE_ID', 'issuerAttestedLeaf', 'checkOfflineHops', 'encodeLinkagePayload', 'selectFtInputs',
     'loadFtCandidates', 'walletMandalaUnlock', 'formatAmountPlain', 'createMandalaProfile',
     // gone with the v2 hand-over evidence
-    'derHex'
+    'derHex',
+    // S4: admin routes are wallet-signed; no bearer token in the client
+    'ADMIN_API_TOKEN', 'adminAuthHeaders'
   ])('%s absent', n => {
     expect(n in mod).toBe(false)
   })
@@ -56,7 +58,9 @@ describe('present exports (C§8.1)', () => {
     'reconcileNotifications',
     // B7 host-side evidence and settlement
     'cover', 'checkHop', 'collectHandoverEvidence', 'createHostLedger', 'buildHandoverEnvelope', 'settleReceipts',
-    'acceptHandover', 'dismissHandover', 'handoverBody', 'receiptOfBody'
+    'acceptHandover', 'dismissHandover', 'handoverBody', 'receiptOfBody',
+    // S4 signed admin requests
+    'ADMIN_REQUEST_PROTOCOL', 'signAdminRequest', 'adminFetch', 'fetchRegistry'
   ])('%s present', n => {
     expect(mod[n]).toBeDefined()
   })
