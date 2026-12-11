@@ -3,6 +3,7 @@ package mandala
 import (
 	"context"
 	"math/big"
+	"time"
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
 )
@@ -67,9 +68,14 @@ type MembershipProvider interface {
 	IsAdmitted(ctx context.Context, identityKey string) (bool, error)
 }
 
-// KYCClaims reads the claimed KYC registry chain (requireFirstRegistry).
+// KYCClaims is the KYC registry claim tm_mandala_kyc takes at admission (requireFirstRegistry).
 type KYCClaims interface {
-	KYCRegistryTokenID(ctx context.Context) (tokenID string, claimed bool, err error)
+	// ClaimKYCRegistry claims the registry for tokenID unless a token holds it, and returns the
+	// claim as it stands (its token, when it was claimed).
+	ClaimKYCRegistry(ctx context.Context, tokenID string) (claimant string, at time.Time, err error)
+	// TakeOverKYCRegistryClaim moves the claim from `from` to `to` only while `from` holds it and
+	// claimed it before cutoff.
+	TakeOverKYCRegistryClaim(ctx context.Context, from, to string, cutoff time.Time) (bool, error)
 }
 
 // SpendChecker is the conflicting-spend guard's view (plan D-6): "" = the coin is live on topic or

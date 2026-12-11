@@ -25,7 +25,13 @@ policy allows, and publishes no SHIP/SLAP record (design §3; BRC-207 lines 775-
 
 A deploy is one submit naming exactly `["tm_mandala", "tm_color_<own txid>_0"]`; any other submit naming `tm_mandala`
 is refused (400 `ERR_SHAPE`). A token transaction names one `tm_color_<assetId>` per token it touches; a KYC action
-names `["tm_mandala_kyc"]`.
+names `["tm_mandala_kyc"]`. The first trusted registry deploy claims the registry atomically at admission (an action
+never claims). Another deploy is refused `ERR_SHAPE` once the claimant's deploy is admitted; while it is not (a submit
+in flight) the answer is a retryable `503 ERR_UNAVAILABLE`, and a claim whose deploy the engine still does not hold
+after 10 minutes is taken over. A registry deploy whose broadcast fails releases its claim. Evicting a registry action
+reverts the identity rows it wrote (an evicted `admitIdentity` no longer admits; a row folded before this revert stack
+existed is left as is with a logged warning for manual repair), and evicting the registry deploy retires the registry:
+every identity row goes and the claim is released, so the membership gate is off until a new registry admits someone.
 
 Admission signatures. Each `tm_color_<assetId>` STEAK entry with admitted outputs carries the BRC-207 attested
 admission signature: the statement `1color-admit:v1:tm_color_<assetId>:<txid>:<sorted outputs>`, hashed once with
@@ -38,10 +44,19 @@ the bare overlay key. `tm_mandala_kyc` entries are unsigned. A replayed submit r
 Mandala policy (unchanged issuer policy, read through the final codec). Token outputs carry 1 satoshi; a holder
 transfer's token inputs equal its outputs; token ids are 32-byte (`<txid>_0`) only, and a 36-byte OneColor id is
 refused (`ERR_SHAPE`); deploys need a trusted issuer and a valid deploySig, plus membership, sanctions,
-freeze/pause/access and the admin chain as before. A deploy's `req` must be exactly the one-member map
+freeze/pause/access and the admin chain as before. A token's authority stays with the identity that holds it, so with
+its deployer: every authority input and output of a token is owned by one identity (another trusted issuer key cannot
+take it over), and a transaction creates at most one authority output per token, so there is one live authority. A deploy's `req` must be exactly the one-member map
 {Mandala issuer-v1 profile with `identityKey` K} (design §9 B7: no attested companion), where K is this overlay's
 identity key; another key, an extra member (the attested profile included), or any `ext` is a final `ERR_SHAPE`
-refusal, persisted and replayed by payload hash. A non-deploy output carrying `req`
+refusal, persisted and replayed by payload hash. A refusal that reads live state (conservation and the delta
+rules, an authority output without an admitted authority input, the aggregate storage range, a reissue whose target is
+not frozen or whose amount does not match, a freeze of a reissued outpoint) is answered but never persisted: a child
+submitted before its parent is admitted is refused, and the same bytes are admitted once the parent is. The wire
+answer keeps its code and `retryable: false` (lib treats these codes as final), so the submitter must resubmit the
+child after the parent is admitted. A refusal persisted before this rule with a code a Live refusal can carry
+(`ERR_CONSERVATION`, `ERR_AUTHORITY`, `ERR_SHAPE`) is re-evaluated instead of replayed; refusals persisted since carry
+`refusedStateFree`. A non-deploy output carrying `req`
 or `ext` is refused. A deploy payload is at most 65536 bytes and an admin details or authority payload at most 4096
 bytes, each nested at most 64 deep (the codec itself is strict DAG-CBOR with templates-parity depth 1024).
 

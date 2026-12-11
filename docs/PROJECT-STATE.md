@@ -94,8 +94,9 @@ OP_DUP OP_HASH160 <pubKeyHash> OP_EQUALVERIFY OP_CHECKSIG   ← standard P2PKH
   encoding of the action details. So a given auth UTXO is cryptographically
   tied to one specific action (`register` / `issue` / `redeem` / etc.).
 - `counterparty` defaults to `'self'` (issuer locks to itself). Passing another
-  party's identity key would **transfer admin rights** to them (not surfaced in
-  the UI yet — a natural feature hook).
+  party's identity key would **transfer admin rights** to them. overlay-go
+  refuses that: a token's authority stays with its holder (its deployer), and a
+  transaction creates at most one authority output per token.
 - `MandalaAdmin.decode(script)` → `{ pubKeyHash, publicData? }`.
 - `MandalaAdmin.unlock({ wallet, data, counterparty })` reproduces the sig via
   `wallet.createSignature` and pushes the `forSelf:true` derived pubkey (BRC-42
@@ -726,9 +727,9 @@ the demo's threat model accepts this for both.
   `app/`.
 - `encoding.ts` now re-exports (not re-declares) the `MandalaActionKind` /
   `MandalaActionDetails` union from `@bsv/templates`.
-- Natural next-feature hooks: **admin-rights transfer** (the `counterparty`
-  parameter on `MandalaAdmin.lock` already supports handing the auth chain to
-  another party — no UI yet); `submitGlobalAdminAction` for cross-asset
+- Natural next-feature hooks: **admin-rights transfer** (would need an
+  explicit overlay rule: overlay-go keeps every authority with its holder);
+  `submitGlobalAdminAction` for cross-asset
   block/allow is in `assets.ts` but not yet wired to a UI control; richer
   metadata (ticker is surfaced via `publicData` and used for $/€ display).
 - **`overlay-go` (Go port) wire-parity matrix run** (Task 19, §10): read-path

@@ -333,7 +333,7 @@ func TestMarkRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := admGet(t, s)
-	if rec.RefusedSpendTxid != competitor || rec.RefusedTopic != admTopicA || rec.RefusedAt == "" || rec.At == "" {
+	if rec.RefusedSpendTxid != competitor || rec.RefusedTopic != admTopicA || rec.RefusedAt == "" || rec.At == "" || !rec.RefusedStateFree {
 		t.Fatalf("refusal: %+v", rec)
 	}
 	if err := s.MarkRefused(ctx, Refusal{Txid: admTxid, Code: "ERR_LINKAGE", Description: "output 0: token output with no verified linkage", PayloadHash: hashB}); err != nil {

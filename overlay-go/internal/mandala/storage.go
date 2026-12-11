@@ -121,6 +121,8 @@ func NewStore(db *mongo.Database) (*Store, error) {
 		{s.tokenRegistry, TokenRegistryCollection, mongo.IndexModel{Keys: storeAsc("createdAt")}},
 		{s.kyc, KYCRegistryCollection, mongo.IndexModel{Keys: storeAsc("identityKey"), Options: uniq()}},
 		{s.kyc, KYCRegistryCollection, mongo.IndexModel{Keys: storeAsc("status")}},
+		{s.kyc, KYCRegistryCollection, mongo.IndexModel{Keys: storeAsc("txid")}},       // RevertKYCByTxid, per eviction
+		{s.kyc, KYCRegistryCollection, mongo.IndexModel{Keys: storeAsc("prior.txid")}}, // RevertKYCByTxid, per eviction
 		{s.admissions, AdmissionsCollection, mongo.IndexModel{Keys: storeAsc("txid"), Options: uniq()}},
 		// SpendersByRestore: an anchored prefix match on the multikey snapshot (eviction's descendant walk)
 		{s.admissions, AdmissionsCollection, mongo.IndexModel{Keys: storeAsc("restore.spentOutpoints")}},

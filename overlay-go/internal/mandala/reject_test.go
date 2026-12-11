@@ -39,6 +39,8 @@ func TestRejectCatalogue(t *testing.T) {
 		{"deployNotAtZero", rDeployNotAtZero(1), CodeShape, "output 1: a deploy must be output 0"},
 		{"authorityWithoutInput", rAuthorityWithoutInput(0, id), CodeAuthority, "output 0: authority output without an admitted authority input of token " + id},
 		{"continuity", rContinuity(id), CodeAuthority, "token " + id + ": spends an authority but creates none"},
+		{"authorityHolder", rAuthorityHolder("output", 0, id, k, k2), CodeAuthority, "output 0: authority of token " + id + " must stay with its holder " + k + ", not " + k2},
+		{"twoAuthorities", rTwoAuthorities(id), CodeAuthority, "token " + id + ": more than one authority output"},
 		{"twoCommitments", rTwoCommitments(id), CodeAuthority, "token " + id + ": more than one authority output carries an action commitment"},
 		{"commitmentMismatch", rCommitmentMismatch(0), CodeAuthority, "output 0: admin details do not match the payload commitment"},
 		{"missingDetails", rMissingDetails(0), CodeShape, "output 0: committed authority output has no admin details"},
@@ -50,6 +52,7 @@ func TestRejectCatalogue(t *testing.T) {
 		{"deltaRule", rDeltaRule(id, "redeem", "< 0", big.NewInt(40)), CodeConservation, "token " + id + ": redeem requires delta < 0 but delta is 40"},
 		{"deltaRule negative", rDeltaRule(id, "plain authority", "= 0", big.NewInt(-40)), CodeConservation, "token " + id + ": plain authority requires delta = 0 but delta is -40"},
 		{"reissue", rReissue(id, "target is not frozen"), CodeShape, "token " + id + ": reissue target is not frozen"},
+		{"freezeReissued", rFreezeReissued(id, op), CodeShape, "token " + id + ": freezeOutput target " + op + " was already reissued"},
 		{"frozenInput", rFrozenInput(0, op), CodeFrozen, "input 0: coin " + op + " is frozen"},
 		{"evictedInput", rEvictedInput(0, op), CodeFrozen, "input 0: coin " + op + " was evicted by a reissue"},
 		{"paused", rPaused(id), CodePaused, "token " + id + " is paused"},
@@ -57,12 +60,14 @@ func TestRejectCatalogue(t *testing.T) {
 		{"notAllowed", rNotAllowed(id, k), CodeAccess, "token " + id + ": " + k + " is not allowlisted (allowlist)"},
 		{"sanctioned", rSanctioned(k), CodeSanctioned, "identity " + k + " is sanctioned"},
 		{"notMember", rNotMember(k), CodeMembership, "identity " + k + " is not an admitted registry member"},
+		{"registryClaimPending", rRegistryClaimPending(id), CodeUnavailable, "the registry claim of " + id + " is pending; retry"},
 		{"registryExists", rRegistryExists(), CodeShape, "tm_mandala_registry: registration chain already exists; register is genesis-only"},
 		{"registryValue", rRegistryValue(1), CodeShape, "output 1: tm_mandala_registry does not admit value outputs"},
+		{"duplicateInput", rDuplicateInput(1, op), CodeShape, "input 1: outpoint " + op + " is spent twice"},
 		{"inputSpent", rInputSpent(op, strings.Repeat("ef", 32)), CodeInputSpent, "input " + op + ": already spent by " + strings.Repeat("ef", 32)},
 	}
-	if len(cases) != 39 {
-		t.Fatalf("catalogue table has %d rows, want 39 (38 constructors, deltaRule twice)", len(cases))
+	if len(cases) != 44 {
+		t.Fatalf("catalogue table has %d rows, want 44 (43 constructors, deltaRule twice)", len(cases))
 	}
 	for _, c := range cases {
 		if c.err.Code != c.code || c.err.Reason != c.reason || c.err.Error() != c.reason || c.err.Topic != "" {
@@ -77,6 +82,41 @@ func TestRejectCatalogue(t *testing.T) {
 	}
 	if kycRegistryLabel != "tm_mandala_registry" {
 		t.Errorf("kycRegistryLabel = %q", kycRegistryLabel)
+	}
+}
+
+// S11: the refusals that read live state (which inputs are admitted, the asset state, the supply) are marked Live at
+// the point they are raised, so the host answers them without recording them as the payload's verdict.
+func TestLiveRefusalsAreMarked(t *testing.T) {
+	id := strings.Repeat("ab", 32) + "_0"
+	live := map[string]*RejectError{
+		"holderConservation":    rHolderConservation(id, big.NewInt(0), big.NewInt(1)),
+		"deltaRule":             rDeltaRule(id, "issue", "> 0", big.NewInt(0)),
+		"authorityWithoutInput": rAuthorityWithoutInput(0, id),
+		"aggregateRange":        rAggregateRange(id),
+		"freezeReissued":        rFreezeReissued(id, id),
+	}
+	for name, e := range live {
+		if !e.Live {
+			t.Errorf("%s is not marked Live", name)
+		}
+	}
+	final := map[string]*RejectError{
+		"continuity":     rContinuity(id),
+		"deploySig":      rDeploySig(),
+		"twoCommitments": rTwoCommitments(id),
+		"envelope":       rEnvelope("must be an object"),
+		"noLinkage":      rNoLinkage(0),
+		"reissue":        rReissue(id, "must not spend value inputs"),
+	}
+	for name, e := range final {
+		if e.Live {
+			t.Errorf("%s is marked Live", name)
+		}
+	}
+	var re *RejectError
+	if !errors.As(WithTopic(rAggregateRange(id), "tm_a"), &re) || !re.Live {
+		t.Fatal("WithTopic dropped Live")
 	}
 }
 
