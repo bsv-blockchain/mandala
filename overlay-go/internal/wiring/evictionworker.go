@@ -148,7 +148,8 @@ func (w *EvictionWorker) Evicted(ctx context.Context, txid string) (bool, error)
 	return rec != nil && rec.EvictedAt != "", nil
 }
 
-// RunOnce handles the due entries (at most Batch) and returns how many it looked at. Passes never overlap.
+// RunOnce handles the due entries (at most Batch) and returns how many it looked at. Passes never overlap; a cancelled
+// ctx (Halt) ends the pass before its next entry.
 func (w *EvictionWorker) RunOnce(ctx context.Context) int {
 	w.runMu.Lock()
 	defer w.runMu.Unlock()
@@ -158,6 +159,9 @@ func (w *EvictionWorker) RunOnce(ctx context.Context) int {
 		return 0
 	}
 	for i := range due {
+		if ctx.Err() != nil { // halted: the rest waits for the next writer's pass
+			return i
+		}
 		w.process(ctx, &due[i])
 	}
 	return len(due)
@@ -200,11 +204,11 @@ func (w *EvictionWorker) Halt() {
 	defer w.runMu.Unlock()
 }
 
-// Stop ends the chain; a pass in flight finishes and does not re-arm. Idempotent.
-func (w *EvictionWorker) Stop() {
+// armed reports whether a pass is scheduled (tests; a halted worker has none).
+func (w *EvictionWorker) armed() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.stopLocked()
+	return w.timer != nil
 }
 
 func (w *EvictionWorker) stopLocked() {

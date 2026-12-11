@@ -343,3 +343,47 @@ func TestReplicaNextWriterRunsAHandedOffCompensation(t *testing.T) {
 		t.Fatalf("the next writer did not run the compensation: live=%v %v", live, err)
 	}
 }
+
+// W7: with Arcade, the eviction worker runs on the writer only: armed when a tenure begins, halted when it ends.
+func TestReplicaEvictionWorkerFollowsTheTenure(t *testing.T) {
+	const node = "mandala3_test_wiring_replica_evictions"
+	cfgA, cfgB := replicaConfig(node, "a"), replicaConfig(node, "b")
+	cfgA.ArcadeURL, cfgB.ArcadeURL = "http://127.0.0.1:1", "http://127.0.0.1:1"
+	a := buildV3App(t, cfgA, WithChainTracker(mandalatest.ScriptsOnlyTracker()))
+	b := rebuildV3App(t, cfgB, WithChainTracker(mandalatest.ScriptsOnlyTracker()))
+	startApp(t, a)
+	startApp(t, b)
+	if a.Evictions == nil || !a.Evictions.armed() || b.Evictions.armed() {
+		t.Fatalf("eviction worker armed: writer %v, reader %v; want only the writer's", a.Evictions != nil && a.Evictions.armed(), b.Evictions.armed())
+	}
+	a.Close()
+	if a.Evictions.armed() {
+		t.Fatal("the old writer's eviction worker is still armed")
+	}
+	eventually(t, 3*testLeaseTTL, "b becomes the writer", func() bool { return b.Replica.Role() == RoleWriter })
+	if !b.Evictions.armed() {
+		t.Fatal("the new writer's eviction worker is not armed")
+	}
+}
+
+// W15: a reader whose topic poll has not run since a deploy syncs the token topics when it becomes the writer, before
+// it admits anything.
+func TestReplicaNewWriterSyncsTheTokenTopics(t *testing.T) {
+	const node = "mandala3_test_wiring_replica_sync"
+	cfgB := replicaConfig(node, "b")
+	cfgB.TopicPollInterval = time.Hour
+	a := buildV3App(t, replicaConfig(node, "a"))
+	b := rebuildV3App(t, cfgB)
+	startApp(t, a)
+	startApp(t, b)
+	dep, _ := hostDeploy(t, a, "SYN")
+	id := dep.Txid + "_0"
+	if b.Tokens.Hosted(id) {
+		t.Fatal("b hosts the token already; the test needs it not to")
+	}
+	a.Close()
+	eventually(t, 3*testLeaseTTL, "b becomes the writer", func() bool { return b.Replica.Role() == RoleWriter })
+	if !b.Tokens.Hosted(id) {
+		t.Fatal("the new writer does not host a token deployed before it took over")
+	}
+}

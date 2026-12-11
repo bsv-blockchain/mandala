@@ -974,3 +974,48 @@ func TestBuildStepsWriteInsideTheirSections(t *testing.T) {
 		t.Fatal("Build's refold wrote without entering its section")
 	}
 }
+
+// W19: Halt cancels the run in flight and returns only once it has ended (a writer whose tenure ended must not refold
+// on); Start arms it again with a fresh ctx.
+func TestOwnerIndexHaltCancelsAndWaitsForTheRunInFlight(t *testing.T) {
+	f := newOwnerIndexFake()
+	d := f.deps(testLocks())
+	entered, released := make(chan struct{}, 1), make(chan struct{})
+	var returned atomic.Bool
+	var blocking atomic.Bool
+	blocking.Store(true)
+	d.TokenIDsWithHistory = func(ctx context.Context) ([]string, error) {
+		if !blocking.Load() {
+			return nil, nil
+		}
+		entered <- struct{}{}
+		<-ctx.Done()
+		<-released
+		returned.Store(true)
+		return nil, ctx.Err()
+	}
+	m := NewOwnerIndexMaintenance(d)
+	m.Start(time.Hour)
+	<-entered
+	halted := make(chan struct{})
+	go func() {
+		m.Halt()
+		close(halted)
+	}()
+	select {
+	case <-halted:
+		t.Fatal("Halt returned while the run was still in flight")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(released)
+	<-halted
+	if !returned.Load() || m.armed() {
+		t.Fatalf("after Halt: run returned %v, armed %v; want returned and disarmed", returned.Load(), m.armed())
+	}
+	blocking.Store(false)
+	m.Start(time.Hour)
+	defer m.Close()
+	if !m.armed() {
+		t.Fatal("Start after Halt did not arm again")
+	}
+}
