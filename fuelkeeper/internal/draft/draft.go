@@ -5,7 +5,7 @@
 // to output i, the 1-sat fee output paying F tokens to a key the keeper's own
 // fuel wallet derives (counterparty: the requester). The keeper never holds
 // the issuer's private key, so the fee is credited to the fuel wallet, not
-// to the issuer; moving it to the issuer is left for the 1Color port.
+// to the issuer; moving it to the issuer is a separate step.
 //
 // Reservation safety. Every row this request claims ends in exactly one of:
 //   - a verified survivor: claimed, detached from the pool basket, and still
@@ -90,10 +90,11 @@ type Pair struct {
 	Vout         int    `json:"vout"`
 	FuelOutpoint string `json:"fuelOutpoint"`
 	FuelSatoshis uint64 `json:"fuelSatoshis"`
-	// The fee output locks to the issuer's BRC-207 `p color` key:
+	// The fee output locks to the keeper's fuel wallet's BRC-207 `p color`
+	// key (not the issuer's: the keeper holds no issuer key):
 	// protocol [2, "p color <assetTag> <hex(prefix)> <hex(suffix)>"], keyID
-	// "color", counterparty = the issuer (from the payer's side). The payer
-	// reveals its linkage under the same tuple.
+	// "color", counterparty = the fuel identity (from the payer's side). The
+	// payer reveals its linkage under the same tuple.
 	ProtocolID       [2]any `json:"protocolID"`
 	KeyID            string `json:"keyID"`
 	DerivationPrefix string `json:"derivationPrefix"`

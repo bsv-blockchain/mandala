@@ -6,8 +6,8 @@
 // is locked to a BRC-42 key derived from the deriving wallet's PRIVATE key
 // and the requester's public key, and internalizing it needs that same
 // wallet, so a keeper that holds only the issuer's public key cannot credit
-// the issuer directly. Moving the collected fees to the issuer is left for
-// the 1Color port.
+// the issuer directly. Moving the collected fees to the issuer is a
+// separate step.
 //
 // Nothing is credited for a transaction the overlay has not admitted: before
 // internalizing, the settler asks the overlay's admission record (the same
@@ -166,8 +166,8 @@ func (s *Settler) Settle(ctx context.Context, txid string, beefBytes []byte) (in
 	for _, p := range plans {
 		r := p.row
 		// The fee output is a BRC-207 `p color` output the requester derived
-		// for the issuer, so the issuer wallet keeps it the way a BRC-207
-		// wallet keeps any received value output: in the per-asset basket,
+		// for the keeper's fuel wallet, so that wallet keeps it the way a
+		// BRC-207 wallet keeps any received value output: in the per-asset basket,
 		// with the plain custody receipt as customInstructions.
 		basket, err := token.ColorBasket(r.AssetID)
 		if err != nil {
