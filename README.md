@@ -25,7 +25,7 @@ as the wire-parity reference for the Go port; it is not deployed.
   only datastore: engine transactions/outputs/BEEF plus tokens, key-linkage
   records, asset admin state and history (no SQLite, MySQL or Postgres).
   Exposes custom admin read endpoints (asset state, admin history, aggregated
-  supply summary, and an overlay-wide activity feed with linkage-proven
+  supply summary, and an overlay-wide activity feed with sender-declared
   counterparties). See `overlay-go/README.md`.
 - **App Frontend** (`app/`): React/Vite SPA, role-gated by wallet identity.
   - **Issuer console** (`/issuer/:section`) — sidebar sections: **Overview**
@@ -38,7 +38,7 @@ as the wire-parity reference for the Go port; it is not deployed.
 - **Token client** (`lib/`): `@bsv/mandala` — send, receive, and administer
   assets with overlay-first commit and journaled recovery.
 - **Token Flows**: Register asset (genesis outpoint = assetId) → Issue →
-  Transfer (per-output `revealSpecificKeyLinkage` proves counterparties to the
+  Transfer (per-output `revealSpecificKeyLinkage` declares counterparties to the
   overlay) → Receive (MessageBox internalize) → Redeem (burn) →
   Freeze/Reissue (regulatory recovery, supply-conserving).
 
@@ -147,10 +147,10 @@ Send / Receive tabs (the same flows a holder uses, locked to the asset).
 ### Activity
 
 The **overlay-wide transaction feed** — every transaction admitted by the
-overlay for the asset, with sender and recipient identities proven by the key
-linkage revealed at submission. Each row is a semantic summary (issued /
-transfer A→B / self / redeemed, with net units moved) plus a linkage-proof
-badge. This is the operator’s oversight surface: not just the issuer’s own
+overlay for the asset, with the sender and recipient identities each output
+declares in the key linkage revealed at submission (declared, not proven: see
+Transfer Linkage below). Each row is a semantic summary (issued / transfer A→B /
+self / redeemed, with net units moved) plus a declared-linkage badge. This is the operator’s oversight surface: not just the issuer’s own
 transfers, but every party to every movement of the asset. Cursor-paginated
 and virtualized — it stays snappy at thousands of transactions.
 
@@ -200,7 +200,7 @@ identity-bearing ones are gated by `ADMIN_API_TOKEN` when set):
 | `GET /admin/admin-history/:assetId` | Full ordered admin-action history (used for CSV export). |
 | `GET /admin/admin-history-page/:assetId?limit=&offset=` | Paged, newest-first admin history (drives the audit log UI). |
 | `GET /admin/admin-summary/:assetId` | Aggregated `totalIssued` / `totalRedeemed` / `actionCount` (drives KPI + reconciliation math without shipping the full history). |
-| `GET /admin/activity?assetId=&limit=&before=` | Cursor-paginated overlay-wide transaction feed with linkage-proven counterparties (see `overlay-go/internal/activity`). |
+| `GET /admin/activity?assetId=&limit=&before=` | Cursor-paginated overlay-wide transaction feed with sender-declared counterparties (see `overlay-go/internal/activity`). |
 
 Mongo indexes backing the hot paths (`linkage.createdAt`,
 `adminHistory.(assetId, admitSeq)`) are created at overlay boot.
@@ -272,6 +272,8 @@ HOSTING_URL=http://localhost:8081
 MONGO_URL=mongodb://mongodb:27017/mandala
 NETWORK=test                # or main
 MANDALA_ISSUER_KEYS='["<issuer wallet identity key>"]'   # must not contain the overlay's own key on main
+# Required on main (or SANCTIONS_DISABLED=true): JSON array of sanctioned identity keys
+# SANCTIONS_LIST_FILE=/etc/mandala/sanctions/sanctions.json   # mount the directory; see overlay-go/README.md
 # Optional — makes the overlay a full network participant (broadcast + SPV):
 # ARCADE_URL=<arcade host>
 # ARCADE_API_KEY=<key>
@@ -351,11 +353,26 @@ the token authority can mint, redeem, pause, freeze or reissue.
 ### Transfer Linkage & Operator Oversight
 
 Every FT output submitted to the overlay carries a `revealSpecificKeyLinkage`
-proof binding it to a controlling identity key. The overlay verifies the proof
-before admission and retains the linkage record permanently — this is what
-powers sanctions screening, access-mode enforcement, and the issuer's
-**Activity** page (sender/recipient per transaction, derived by walking each
-input back to its linkage-proven source output).
+reveal naming a counterparty identity key C and the linkage L. The overlay
+checks that the output key is C + L·G and retains the linkage record
+permanently — this is what feeds sanctions screening, access-mode enforcement,
+and the issuer's **Activity** page (sender/recipient per transaction, derived by
+walking each input back to its source output's declared counterparty).
+
+The check proves only that the sender knows L for that output key. The SDK
+reveals specific linkage with ProofType 0 (no proof), so C is **declared by the
+sender, not proven**: a sender can pick any L and declare C′ = K − L·G for a
+key K someone else controls, and the overlay records C′ as the owner.
+Consequences for operators:
+
+- A **denylist** (blocked identities, and the sanctions list) is advisory on
+  its own: a listed holder can still receive, and later spend, under a
+  different declared identity.
+- **Allowlist mode** and **KYC membership** (an active `tm_mandala_kyc`
+  registry) are enforceable: every declared identity must be one the issuer
+  admitted, and a coin declared to an admitted identity C is spendable only
+  with C's private key. For regulated tokens run allowlist mode, or keep the
+  KYC registry active so membership applies on top of the denylist.
 
 ### Supply Conservation
 

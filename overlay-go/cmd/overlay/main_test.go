@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/sirdeggen/mandala/overlay-go/internal/wiring"
 )
 
 const (
@@ -177,6 +179,60 @@ func TestLoadConfigCheckOrder(t *testing.T) {
 	vars["MANDALA_TOKEN_ALLOWLIST"] = "{}"
 	if _, err := loadConfig(envMap(vars)); err == nil || err.Error() != "MANDALA_ISSUER_KEYS must name at least one issuer key" {
 		t.Fatalf("issuer keys before the allowlist: %v", err)
+	}
+}
+
+// SANCTIONS_LIST_FILE is required on main unless SANCTIONS_DISABLED=true says so explicitly; on test it is optional.
+// loadConfig takes the path as given: Build reads and validates the file.
+func TestLoadConfigSanctions(t *testing.T) {
+	const required = `SANCTIONS_LIST_FILE is required on NETWORK=main (set SANCTIONS_DISABLED=true to run without sanctions screening)`
+	cases := []struct {
+		name     string
+		network  string
+		file     string
+		disabled string
+		wantFile string
+		err      string
+	}{
+		{"main without a list", "main", "", "", "", required},
+		{"main with disabled=false", "main", "", "false", "", required},
+		{"main with a list", "main", "/etc/mandala/sanctions.json", "", "/etc/mandala/sanctions.json", ""},
+		{"main disabled explicitly", "main", "", "true", "", ""},
+		{"test without a list", "test", "", "", "", ""},
+		{"test with a list", "test", "/s.json", "", "/s.json", ""},
+		{"disabled is not a boolean", "test", "", "yes", "", `SANCTIONS_DISABLED must be "true", "false" or unset, got "yes"`},
+		{"disabled and a list", "main", "/s.json", "true", "", "SANCTIONS_DISABLED=true and SANCTIONS_LIST_FILE are both set; pick one"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vars := requiredEnv()
+			vars["NETWORK"] = tc.network
+			vars["SANCTIONS_LIST_FILE"] = tc.file
+			vars["SANCTIONS_DISABLED"] = tc.disabled
+			cfg, err := loadConfig(envMap(vars))
+			if tc.err != "" {
+				if err == nil || err.Error() != tc.err {
+					t.Fatalf("err = %v, want %q", err, tc.err)
+				}
+				return
+			}
+			if err != nil || cfg.SanctionsListFile != tc.wantFile {
+				t.Fatalf("SanctionsListFile = %q, err %v; want %q", cfg.SanctionsListFile, err, tc.wantFile)
+			}
+		})
+	}
+}
+
+// Running without a list is a startup warning on either network; with one there is none.
+func TestSanctionsWarning(t *testing.T) {
+	if w := sanctionsWarning(wiring.Config{Network: "main"}); !strings.Contains(w, "SANCTIONS_DISABLED=true") {
+		t.Fatalf("main, disabled: %q", w)
+	}
+	if w := sanctionsWarning(wiring.Config{Network: "test"}); !strings.Contains(w, "SANCTIONS_LIST_FILE is not set") {
+		t.Fatalf("test, no list: %q", w)
+	}
+	if w := sanctionsWarning(wiring.Config{Network: "main", SanctionsListFile: "/s.json"}); w != "" {
+		t.Fatalf("with a list: %q", w)
 	}
 }
 

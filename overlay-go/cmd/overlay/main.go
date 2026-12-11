@@ -75,6 +75,10 @@ func run() error {
 		defer func() { _ = pprofSrv.Close() }()
 	}
 
+	if w := sanctionsWarning(cfg); w != "" {
+		log.Print(w)
+	}
+
 	app, err := wiring.Build(context.Background(), cfg)
 	if err != nil {
 		return fmt.Errorf("wiring.Build: %w", err)
@@ -162,7 +166,8 @@ func requireEnv(getenv envLookup, name string) (string, error) {
 // loadConfig builds a wiring.Config from the environment. Order: the required NODE_NAME, SERVER_PRIVATE_KEY (or
 // SERVER_PRIVATE_KEY_FILE, see serverPrivateKey), HOSTING_URL, MONGO_URL, NETWORK (first missing wins), the NETWORK value, MANDALA_ISSUER_KEYS (required; TS
 // parseIssuerKeys errors byte for byte), MANDALA_TOKEN_ALLOWLIST (optional; unset or blank follows every token,
-// [] hosts none), then the optional Arcade, Chaintracks and admin variables (wiring.Build applies their defaults).
+// [] hosts none), then the optional Arcade, Chaintracks and admin variables (wiring.Build applies their defaults),
+// then SANCTIONS_DISABLED and SANCTIONS_LIST_FILE (loadSanctions).
 func loadConfig(getenv envLookup) (wiring.Config, error) {
 	var cfg wiring.Config
 
@@ -214,6 +219,10 @@ func loadConfig(getenv envLookup) (wiring.Config, error) {
 	// (resolution lives in httpapi.ParseAdminCORSOrigins).
 	cfg.AdminAPIToken = getenv("ADMIN_API_TOKEN")
 	cfg.AdminCORSOrigins = httpapi.ParseAdminCORSOrigins(getenv("ADMIN_CORS_ORIGINS"), cfg.HostingURL)
+
+	if err := loadSanctions(getenv, &cfg); err != nil {
+		return wiring.Config{}, err
+	}
 
 	return cfg, nil
 }
@@ -274,6 +283,35 @@ func checkKeySplit(network, source, serverPrivHex string, issuerKeys []string) (
 	return fmt.Sprintf("mandala overlay-go: WARNING the overlay identity key %s (%s) is in "+
 		"MANDALA_ISSUER_KEYS — a compromised overlay holds the issuer's authority. Refused on NETWORK=main; "+
 		"give the overlay its own key (see runbook.md).", k, source), nil
+}
+
+// loadSanctions reads SANCTIONS_LIST_FILE and SANCTIONS_DISABLED. On main the list is required unless
+// SANCTIONS_DISABLED=true opts out explicitly; on test it is optional. Setting both is refused rather than guessed.
+func loadSanctions(getenv envLookup, cfg *wiring.Config) error {
+	disabled := getenv("SANCTIONS_DISABLED")
+	if disabled != "" && disabled != "true" && disabled != "false" {
+		return fmt.Errorf(`SANCTIONS_DISABLED must be "true", "false" or unset, got %q`, disabled)
+	}
+	cfg.SanctionsListFile = getenv("SANCTIONS_LIST_FILE")
+	if disabled == "true" && cfg.SanctionsListFile != "" {
+		return errors.New("SANCTIONS_DISABLED=true and SANCTIONS_LIST_FILE are both set; pick one")
+	}
+	if cfg.Network == "main" && cfg.SanctionsListFile == "" && disabled != "true" {
+		return errors.New("SANCTIONS_LIST_FILE is required on NETWORK=main (set SANCTIONS_DISABLED=true to run without sanctions screening)")
+	}
+	return nil
+}
+
+// sanctionsWarning is the startup warning for a node that screens nobody ("" when a list is configured). loadConfig
+// lets that through on main only with SANCTIONS_DISABLED=true.
+func sanctionsWarning(cfg wiring.Config) string {
+	if cfg.SanctionsListFile != "" {
+		return ""
+	}
+	if cfg.Network == "main" {
+		return "mandala overlay-go: WARNING: SANCTIONS_DISABLED=true on NETWORK=main — sanctions screening is OFF and no identity is ever refused as sanctioned. Set SANCTIONS_LIST_FILE."
+	}
+	return "mandala overlay-go: SANCTIONS_LIST_FILE is not set — sanctions screening is off on this test node."
 }
 
 // portPattern admits a decimal port with no sign, spaces or leading zeros, so the accepted string is canonical.

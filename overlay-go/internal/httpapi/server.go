@@ -48,6 +48,9 @@ func New(app *wiring.App) *fiber.App {
 	if app.OwnerIndex != nil {
 		opts = append(opts, WithReadiness(app.OwnerIndex.Readiness))
 	}
+	if app.Sanctions != nil {
+		opts = append(opts, WithSanctionsReadiness(app.Sanctions.Readiness))
+	}
 	if app.ArcadeEnabled {
 		var evict EvictTx
 		if app.EvictTx != nil {
@@ -74,6 +77,7 @@ type serverOptions struct {
 	adminAPIToken       string
 	adminCORSOrigins    []string
 	readiness           Readiness
+	sanctionsReadiness  Readiness       // WithSanctionsReadiness
 	submitGate          SubmitGate      // WithSubmitGate (Task 23)
 	tokenRegistrar      TokenRegistrar  // WithDeployHook (Task 23)
 	deployPrecheck      DeployPrecheck  // WithDeployHook (Task 23)
@@ -179,7 +183,10 @@ func newServer(submitter Submitter, lookuper Lookuper, store AdminStore, ping Pi
 	if o.activityLinkage != nil {
 		registerActivityRoute(f, o.activityLinkage, o.activityFindRawTxs, o.adminAPIToken)
 	}
-	registerHealthRoutes(f, ping, o.readiness)
+	registerHealthRoutes(f, ping, []namedReadiness{
+		{ownerIndexCheckName, o.readiness},
+		{sanctionsListCheckName, o.sanctionsReadiness},
+	})
 	if o.arcadeEnabled {
 		// An unauthenticated /arc-ingest would let anyone trigger an eviction: refuse to mount it without a token.
 		if o.arcCallbackToken == "" {
