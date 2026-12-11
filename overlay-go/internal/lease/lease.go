@@ -178,4 +178,3 @@ func (s *Store) Read(ctx context.Context) (State, bool, error) {
 	}
 	return State{Holder: doc.Holder, Epoch: doc.Epoch, Live: doc.Live, Released: doc.Released, Pending: doc.Pending}, true, nil
 }
-

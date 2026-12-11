@@ -105,6 +105,7 @@ type EvictionWorker struct {
 	unsettled  map[string]bool // txids whose settle-clock reset did not land; guarded by runMu
 	timer      *time.Timer
 	generation int
+	cancel     context.CancelFunc // cancels the passes of the current chain (Halt)
 }
 
 func newEvictionWorker(store *mandala.Store, es *enginestore.Store, d evictDeps, status func(ctx context.Context, txid string) (arcade.TxStatus, error),
@@ -167,19 +168,36 @@ func (w *EvictionWorker) Start(interval time.Duration) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.stopLocked()
-	w.armLocked(w.generation, interval)
+	ctx, cancel := context.WithCancel(context.Background())
+	w.cancel = cancel
+	w.armLocked(ctx, w.generation, interval)
 }
 
-func (w *EvictionWorker) armLocked(generation int, interval time.Duration) {
+func (w *EvictionWorker) armLocked(ctx context.Context, generation int, interval time.Duration) {
 	if generation != w.generation {
 		return
 	}
 	w.timer = time.AfterFunc(interval, func() {
-		w.RunOnce(context.Background())
+		w.RunOnce(ctx)
 		w.mu.Lock()
 		defer w.mu.Unlock()
-		w.armLocked(generation, interval)
+		w.armLocked(ctx, generation, interval)
 	})
+}
+
+// Halt stops the chain, cancels a pass in flight and waits for it to return (a writer that lost its tenure must not
+// evict). Start arms it again. Idempotent.
+func (w *EvictionWorker) Halt() {
+	w.mu.Lock()
+	w.stopLocked()
+	cancel := w.cancel
+	w.cancel = nil
+	w.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	w.runMu.Lock()
+	defer w.runMu.Unlock()
 }
 
 // Stop ends the chain; a pass in flight finishes and does not re-arm. Idempotent.

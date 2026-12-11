@@ -107,6 +107,23 @@ func (m *OwnerIndexMaintenance) MarkPending(tokenIDs []string) {
 	}
 }
 
+// Begin readies a new writer tenure (Replica): the stamps and the last status are forgotten, so every token with
+// history refolds as after a restart, and the topics of tokenIDs are pending again. The maintenance must not be running
+// (a new tenure starts after Halt, or before the first Start).
+func (m *OwnerIndexMaintenance) Begin(tokenIDs []string) {
+	m.mu.Lock()
+	m.stamps, m.pending, m.status, m.failures = map[string]string{}, map[string]bool{}, OwnerIndexStatus{}, 0
+	m.mu.Unlock()
+	m.MarkPending(tokenIDs)
+}
+
+// PendingTopics lists the pending topics, sorted (never nil): what the writer publishes for the readers.
+func (m *OwnerIndexMaintenance) PendingTopics() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return sortedKeys(m.pending)
+}
+
 // Pending reports whether topic's token still waits for its first refold since boot.
 func (m *OwnerIndexMaintenance) Pending(topic string) bool {
 	m.mu.Lock()
@@ -378,9 +395,10 @@ func (m *OwnerIndexMaintenance) armLocked(generation int, delay time.Duration) {
 		return
 	}
 	m.inflight.Add(1)
+	runCtx := m.runCtx
 	m.timer = time.AfterFunc(delay, func() {
 		defer m.inflight.Done()
-		m.RunOnce(m.runCtx)
+		m.RunOnce(runCtx)
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		m.armLocked(generation, m.nextDelay())
@@ -407,9 +425,21 @@ func (m *OwnerIndexMaintenance) stopLocked() {
 // Close stops the chain, cancels a scheduled run in flight (its lock waits and store calls end with ctx) and waits for
 // it to return. Idempotent.
 func (m *OwnerIndexMaintenance) Close() {
-	m.Stop()
-	m.cancel()
+	m.mu.Lock()
+	m.stopLocked()
+	cancel := m.cancel
+	m.mu.Unlock()
+	cancel()
 	m.inflight.Wait()
+}
+
+// Halt is Close for a writer that lost its tenure (Replica): the chain stops, a run in flight is cancelled and waited
+// for, and a later Start (the next tenure) arms it again with a fresh ctx.
+func (m *OwnerIndexMaintenance) Halt() {
+	m.Close()
+	m.mu.Lock()
+	m.runCtx, m.cancel = context.WithCancel(context.Background())
+	m.mu.Unlock()
 }
 
 func (m *OwnerIndexMaintenance) armed() bool {
