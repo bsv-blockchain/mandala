@@ -109,7 +109,7 @@ func TestHealthReady_FollowsTheOwnerIndex(t *testing.T) {
 	held()
 	<-f.app.OwnerIndex.FirstRun()
 	resp = doRequest(t, f.srv, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
-	if got := strings.TrimSpace(string(readRawBody(t, resp))); resp.StatusCode != 200 || got != `{"status":"ok"}` {
+	if got := strings.TrimSpace(string(readRawBody(t, resp))); resp.StatusCode != 200 || got != `{"status":"ok","role":"writer"}` {
 		t.Fatalf("after Start: %d %s", resp.StatusCode, got)
 	}
 }

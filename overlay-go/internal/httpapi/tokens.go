@@ -6,6 +6,7 @@ package httpapi
 // (404 token not hosted). All of them are public with wildcard CORS (none is an adminGatedPath).
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"math/big"
@@ -33,6 +34,16 @@ func WithTokenHosting(h TokenHosting) ServerOption {
 // its stored state may be one a crash left stale, so its reads answer a retryable 503 meanwhile.
 type TokenPending func(tokenID string) bool
 
+// TokenDiscovery registers a token this replica does not host yet if Mongo knows it (wiring.TokenTopics.Discover) and
+// reports whether it is hosted afterwards: the unknown-topic miss of a replica that has not polled since the deploy.
+type TokenDiscovery func(ctx context.Context, tokenID string) bool
+
+// WithTokenDiscovery re-checks Mongo once before /lookup, /submit or a :tokenId route answers that a token is not
+// hosted. Unset, the in-memory registration is final.
+func WithTokenDiscovery(d TokenDiscovery) ServerOption {
+	return func(o *serverOptions) { o.tokenDiscovery = d }
+}
+
 // WithTokenPending holds the reads of a pending token (its lookups and :tokenId routes). Unset, nothing is held.
 func WithTokenPending(p TokenPending) ServerOption {
 	return func(o *serverOptions) { o.tokenPending = p }
@@ -44,15 +55,15 @@ func pendingMessage(tokenID string) string {
 
 const authorityTxNotFound = "admin tx not in overlay storage"
 
-func registerTokenRoutes(f *fiber.App, store AdminStore, hosting TokenHosting, pending TokenPending, beefWhere OutputBeefWhereFunc) {
+func registerTokenRoutes(f *fiber.App, store AdminStore, hosting TokenHosting, pending TokenPending, discover TokenDiscovery, beefWhere OutputBeefWhereFunc) {
 	f.Get("/admin/tokens", tokenListHandler(store, hosting))
 	// Before /:tokenId, so the literal "beef" segment is never read as a token id.
 	f.Get("/admin/authorities/beef/:txid", authoritiesBeefHandler(beefWhere))
-	f.Get("/admin/authorities/:tokenId", hostedToken(store, hosting, pending, authoritiesHandler))
-	f.Get("/admin/asset-state/:tokenId", hostedToken(store, hosting, pending, tokenAssetStateHandler))
-	f.Get("/admin/admin-history/:tokenId", hostedToken(store, hosting, pending, tokenAdminHistoryHandler))
-	f.Get("/admin/admin-history-page/:tokenId", hostedToken(store, hosting, pending, tokenAdminHistoryPageHandler))
-	f.Get("/admin/admin-summary/:tokenId", hostedToken(store, hosting, pending, tokenAdminSummaryHandler))
+	f.Get("/admin/authorities/:tokenId", hostedToken(store, hosting, pending, discover, authoritiesHandler))
+	f.Get("/admin/asset-state/:tokenId", hostedToken(store, hosting, pending, discover, tokenAssetStateHandler))
+	f.Get("/admin/admin-history/:tokenId", hostedToken(store, hosting, pending, discover, tokenAdminHistoryHandler))
+	f.Get("/admin/admin-history-page/:tokenId", hostedToken(store, hosting, pending, discover, tokenAdminHistoryPageHandler))
+	f.Get("/admin/admin-summary/:tokenId", hostedToken(store, hosting, pending, discover, tokenAdminSummaryHandler))
 }
 
 func tokenRouteFailure(c *fiber.Ctx, err error) error {
@@ -63,15 +74,15 @@ func tokenRouteFailure(c *fiber.Ctx, err error) error {
 type tokenRoute func(c *fiber.Ctx, store AdminStore, tokenID string) error
 
 // hostedToken runs the checks every :tokenId route shares, in order: malformed → 400 {"error":"invalid tokenId"};
-// not hosted → 404 {"error":"token not hosted"}; pending its first refold since boot → 503 {"error":"…; retry"};
-// then the route.
-func hostedToken(store AdminStore, hosting TokenHosting, pending TokenPending, route tokenRoute) fiber.Handler {
+// not hosted (after one Mongo re-check, when discover is set) → 404 {"error":"token not hosted"}; pending its first
+// refold since boot → 503 {"error":"…; retry"}; then the route.
+func hostedToken(store AdminStore, hosting TokenHosting, pending TokenPending, discover TokenDiscovery, route tokenRoute) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		id, err := url.PathUnescape(c.Params("tokenId"))
 		if err != nil || !mandala.IsTokenID(id) {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid tokenId"})
 		}
-		if hosting == nil || !hosting(id) {
+		if (hosting == nil || !hosting(id)) && (discover == nil || !discover(c.UserContext(), id)) {
 			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "token not hosted"})
 		}
 		if pending != nil && pending(id) {

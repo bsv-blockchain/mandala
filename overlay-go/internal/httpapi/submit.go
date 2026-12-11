@@ -53,6 +53,7 @@ type submitDeps struct {
 	signer    mandala.AdmissionSigner
 	recorder  AdmissionRecorder
 	proof     AppliedAdmissionProof
+	discover  TokenDiscovery // nil: an unhosted topic is final
 }
 
 func registerSubmitRoutes(f *fiber.App, d submitDeps) {
@@ -76,9 +77,10 @@ func submitHandler(d submitDeps) fiber.Handler {
 		ctx := mandala.WithOffChainValues(c.UserContext(), offChain)
 		txid, txidErr := txidFromBeef(beef)
 
-		// 3. Every named topic must be hosted before anything is read or written (G6, A1.3).
+		// 3. Every named topic must be hosted before anything is read or written (G6, A1.3). A token topic not hosted
+		// yet is looked up in Mongo once (a deploy the previous writer admitted since this replica's last topic poll).
 		for _, topic := range topics {
-			if !d.submitter.HasTopicManager(topic) {
+			if !d.submitter.HasTopicManager(topic) && !d.discovered(ctx, topic) {
 				return verdictResponse(c, verdictShape, unknownTopicDescription+": "+topic, "")
 			}
 		}
@@ -117,7 +119,11 @@ func submitHandler(d submitDeps) fiber.Handler {
 			}
 		}
 
-		// 8. The engine.
+		// 8. The engine, only while the writer tenure that admitted the request still holds (the fence re-check; the
+		// end of the tenure also cancels ctx).
+		if !writerFenceHolds(ctx) {
+			return notWriter(c)
+		}
 		steak, err := d.submitter.Submit(ctx, overlay.TaggedBEEF{Beef: beef, Topics: topics, OffChainValues: offChain}, engine.SubmitModeCurrent, nil)
 
 		// 9. A refusal or a fault.
@@ -161,6 +167,12 @@ func submitHandler(d submitDeps) fiber.Handler {
 		}
 		return c.Status(fiber.StatusOK).JSON(entries)
 	}
+}
+
+// discovered reports whether topic is a token topic Discover found in Mongo and registered.
+func (d submitDeps) discovered(ctx context.Context, topic string) bool {
+	id, ok := mandala.TokenIDOfTopic(topic)
+	return ok && d.discover != nil && d.discover(ctx, id) && d.submitter.HasTopicManager(topic)
 }
 
 // parseTopicsHeader reads X-Topics as a JSON array of strings and deduplicates it, keeping first positions.
