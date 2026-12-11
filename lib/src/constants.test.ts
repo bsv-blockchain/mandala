@@ -2,15 +2,14 @@
 import { describe, it, expect, beforeEach } from 'vitest'
 import * as constants from './constants.js'
 import {
-  ADMIN_API_TOKEN, MESSAGEBOX_URL, OVERLAY_IDENTITY_KEY, OVERLAY_URL,
-  adminAuthHeaders, configureMandala
+  MESSAGEBOX_URL, OVERLAY_IDENTITY_KEY, OVERLAY_URL, configureMandala
 } from './constants.js'
 
 // Captured at import time, before any test configures anything.
-const seeded = [OVERLAY_URL, OVERLAY_IDENTITY_KEY, MESSAGEBOX_URL, ADMIN_API_TOKEN]
+const seeded = [OVERLAY_URL, OVERLAY_IDENTITY_KEY, MESSAGEBOX_URL]
 
 const reset = (): void =>
-  configureMandala({ overlayUrl: '', overlayIdentityKey: '', messageBoxUrl: '', adminApiToken: '' })
+  configureMandala({ overlayUrl: '', overlayIdentityKey: '', messageBoxUrl: '' })
 
 describe('D3a — the library reads no environment', () => {
   beforeEach(reset)
@@ -27,34 +26,28 @@ describe('D3a — the library reads no environment', () => {
   })
 
   it('seeds every endpoint empty', () => {
-    expect(seeded).toEqual(['', '', '', ''])
+    expect(seeded).toEqual(['', '', ''])
   })
 
   it('configureMandala fills the live bindings', () => {
-    configureMandala({ overlayUrl: 'https://o', overlayIdentityKey: '02aa', messageBoxUrl: 'https://m', adminApiToken: 'tok' })
-    expect([OVERLAY_URL, OVERLAY_IDENTITY_KEY, MESSAGEBOX_URL, ADMIN_API_TOKEN])
-      .toEqual(['https://o', '02aa', 'https://m', 'tok'])
+    configureMandala({ overlayUrl: 'https://o', overlayIdentityKey: '02aa', messageBoxUrl: 'https://m' })
+    expect([OVERLAY_URL, OVERLAY_IDENTITY_KEY, MESSAGEBOX_URL])
+      .toEqual(['https://o', '02aa', 'https://m'])
   })
 
   it('leaves omitted fields untouched', () => {
-    configureMandala({ overlayUrl: 'https://o', adminApiToken: 'tok' })
+    configureMandala({ overlayUrl: 'https://o', overlayIdentityKey: '02aa' })
     configureMandala({ messageBoxUrl: 'https://m' })
     expect(OVERLAY_URL).toBe('https://o')
-    expect(ADMIN_API_TOKEN).toBe('tok')
+    expect(OVERLAY_IDENTITY_KEY).toBe('02aa')
     expect(MESSAGEBOX_URL).toBe('https://m')
   })
 })
 
-describe('A13 — adminAuthHeaders', () => {
-  beforeEach(reset)
-
-  it('is empty without a token, so requests stay anonymous', () => {
-    expect(adminAuthHeaders()).toEqual({})
-  })
-
-  it('carries the configured token as a bearer credential', () => {
-    configureMandala({ adminApiToken: 'tok' })
-    expect(adminAuthHeaders()).toEqual({ Authorization: 'Bearer tok' })
+describe('S4 — no admin bearer token in the library', () => {
+  it('exports no ADMIN_API_TOKEN or adminAuthHeaders: admin routes are wallet-signed (adminRequest.ts)', () => {
+    expect('ADMIN_API_TOKEN' in constants).toBe(false)
+    expect('adminAuthHeaders' in constants).toBe(false)
   })
 })
 

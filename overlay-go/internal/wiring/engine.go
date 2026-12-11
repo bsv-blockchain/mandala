@@ -48,6 +48,9 @@ type Config struct {
 	IssuerKeys          []string // parsed MANDALA_ISSUER_KEYS; Build fails on an empty set (manager constructor error)
 	TokenAllowlist      []string // deploy txids; meaningful only when TokenAllowlistSet
 	TokenAllowlistSet   bool
+	// SanctionsListFile is the SANCTIONS_LIST_FILE path the screen reads (SanctionsList); empty screens nobody
+	// (cmd/overlay's loadConfig allows that on main only with SANCTIONS_DISABLED=true).
+	SanctionsListFile string
 }
 
 // App is the wired application: the engine, the Mandala stores, the registrar, the gates and the host seams httpapi
@@ -64,6 +67,8 @@ type App struct {
 	ReconcileLock *maintenance.Gate
 	// OwnerIndex runs the boot and interval refold + reconcile and answers the readiness check.
 	OwnerIndex *OwnerIndexMaintenance
+	// Sanctions is the SANCTIONS_LIST_FILE screen (nil when none is configured); it answers a readiness check.
+	Sanctions *SanctionsList
 
 	ArcadeEnabled       bool
 	ArcadeCallbackToken string
@@ -84,6 +89,11 @@ type App struct {
 	ServerPrivKeyHex string
 	AdminAPIToken    string
 	AdminCORSOrigins []string
+	// HostingURL (the origin signatures are bound to), IssuerKeys (MANDALA_ISSUER_KEYS) and AdminNonces back the
+	// console's wallet-signed admin requests (S4).
+	HostingURL  string
+	IssuerKeys  []string
+	AdminNonces *AdminNonceStore
 }
 
 // buildOptions carries the injection seams.
@@ -152,6 +162,17 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		}
 	}
 
+	// The sanctions list is read before Mongo, so a bad file stops the boot naming the variable.
+	var screening mandala.ScreeningProvider = mandala.NoSanctions{}
+	var sanctions *SanctionsList
+	if cfg.SanctionsListFile != "" {
+		list, err := NewSanctionsList(cfg.SanctionsListFile)
+		if err != nil {
+			return nil, fmt.Errorf("wiring: %w", err)
+		}
+		screening, sanctions = list, list
+	}
+
 	client, err := mongo.Connect(options.Client().ApplyURI(cfg.MongoURL))
 	if err != nil {
 		return nil, fmt.Errorf("wiring: mongo connect: %w", err)
@@ -183,17 +204,24 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	if err != nil {
 		return fail(err)
 	}
+	adminNonces, err := NewAdminNonceStore(ctx, db)
+	if err != nil {
+		return fail(err)
+	}
 
 	spends := spendChecker(es, store)
 	deps := mandala.TokenTopicDeps{
-		Verifier:         verifier,
-		TrustedIssuers:   cfg.IssuerKeys,
-		MembershipExempt: []string{overlayPriv.PubKey().ToDERHex()},
-		Store:            store,
-		Engine:           es,
-		Screening:        mandala.NoSanctions{},
-		Membership:       mandala.KYCMembership{Store: store},
-		Spends:           spends,
+		Verifier:       verifier,
+		TrustedIssuers: cfg.IssuerKeys,
+		// No MembershipExempt: the trusted issuers are already exempt from access mode and membership, and no flow
+		// makes the overlay identity a token owner or input (it only verifies linkage and signs admissions). Exempting
+		// it would let whoever holds the overlay key receive and move tokens past an active KYC registry, an
+		// issuer-grade privilege the overlay key must not have.
+		Store:      store,
+		Engine:     es,
+		Screening:  screening,
+		Membership: mandala.KYCMembership{Store: store},
+		Spends:     spends,
 		// the K every deploy's req must name (contract §4): this overlay's SERVER_PRIVATE_KEY pub
 		OverlayIdentityKey: overlayPriv.PubKey().ToDERHex(),
 	}
@@ -263,6 +291,7 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		Gate:                      gate,
 		ReconcileLock:             reconcileLock,
 		OwnerIndex:                ownerIndex,
+		Sanctions:                 sanctions,
 		ArcadeEnabled:             cfg.ArcadeURL != "",
 		ArcadeCallbackToken:       cfg.ArcadeCallbackToken,
 		PrepareSubmitCompensation: prepareSubmitCompensation(es, store),
@@ -273,6 +302,9 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		ServerPrivKeyHex:          cfg.ServerPrivKeyHex,
 		AdminAPIToken:             cfg.AdminAPIToken,
 		AdminCORSOrigins:          cfg.AdminCORSOrigins,
+		HostingURL:                cfg.HostingURL,
+		IssuerKeys:                cfg.IssuerKeys,
+		AdminNonces:               adminNonces,
 	}
 	return app, nil
 }

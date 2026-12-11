@@ -231,6 +231,7 @@ export function createMandalaClient (opts: MandalaClientOptions = {}): MandalaCl
 
 // The core surface (C§8.1). Never `./profile*`: that entry imports the color module.
 export * from './constants.js'
+export * from './adminRequest.js'
 export * from './storage.js'
 export * from './metadata.js'
 export * from './brc162.js'

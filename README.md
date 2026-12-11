@@ -25,7 +25,7 @@ as the wire-parity reference for the Go port; it is not deployed.
   only datastore: engine transactions/outputs/BEEF plus tokens, key-linkage
   records, asset admin state and history (no SQLite, MySQL or Postgres).
   Exposes custom admin read endpoints (asset state, admin history, aggregated
-  supply summary, and an overlay-wide activity feed with linkage-proven
+  supply summary, and an overlay-wide activity feed with sender-declared
   counterparties). See `overlay-go/README.md`.
 - **App Frontend** (`app/`): React/Vite SPA, role-gated by wallet identity.
   - **Issuer console** (`/issuer/:section`) — sidebar sections: **Overview**
@@ -38,7 +38,7 @@ as the wire-parity reference for the Go port; it is not deployed.
 - **Token client** (`lib/`): `@bsv/mandala` — send, receive, and administer
   assets with overlay-first commit and journaled recovery.
 - **Token Flows**: Register asset (genesis outpoint = assetId) → Issue →
-  Transfer (per-output `revealSpecificKeyLinkage` proves counterparties to the
+  Transfer (per-output `revealSpecificKeyLinkage` declares counterparties to the
   overlay) → Receive (MessageBox internalize) → Redeem (burn) →
   Freeze/Reissue (regulatory recovery, supply-conserving).
 
@@ -56,8 +56,16 @@ cp .env.example .env
 openssl rand -hex 32
 ```
 
-Paste the output into `.env` as `SERVER_PRIVATE_KEY`. Then start the overlay
-and MongoDB:
+Paste the output into `.env` as `SERVER_PRIVATE_KEY`. (Deployments that mount
+the key as a secret file can instead set `SERVER_PRIVATE_KEY_FILE` to the path
+inside the container and remove the `SERVER_PRIVATE_KEY` line; the compose
+quick start mounts no such file.) Set `MANDALA_ISSUER_KEYS` to a JSON
+array holding the identity key of the issuer's MetaNet wallet. The overlay key
+and the issuer key must be different keys: the overlay key decrypts linkage
+and signs admissions, the issuer key holds the token authority. With
+`NETWORK=main` the overlay refuses to boot when its own identity key is in
+`MANDALA_ISSUER_KEYS`; with `NETWORK=test` it logs a warning. Then start the
+overlay and MongoDB:
 
 ```bash
 docker compose up --build
@@ -86,6 +94,7 @@ cp .env.example .env
 
 Edit `app/.env` and set:
 - `VITE_OVERLAY_IDENTITY_KEY`: the `identity=` public key from step 1
+- `VITE_ISSUER_IDENTITY_KEY`: the issuer wallet's identity key (the one in `MANDALA_ISSUER_KEYS`)
 - `VITE_OVERLAY_URL`: `http://localhost:8081`
 - `VITE_MESSAGEBOX_URL`: `https://messagebox.babbage.systems` (or your own MessageBox instance)
 
@@ -100,9 +109,10 @@ Open http://localhost:5173 in your browser.
 ### 3. Connect Your Wallet
 
 The app requires a **BRC-100 (MetaNet) wallet** running locally. When the
-wallet's identity key matches `VITE_OVERLAY_IDENTITY_KEY`, the app renders the
+wallet's identity key matches `VITE_ISSUER_IDENTITY_KEY`, the app renders the
 **issuer console**; any other wallet sees a notice that the console is for
-the issuer only.
+the issuer only. The app refuses to start when `VITE_ISSUER_IDENTITY_KEY` or
+`VITE_OVERLAY_IDENTITY_KEY` is missing or malformed.
 
 ---
 
@@ -140,10 +150,10 @@ identity key with a BRC-207 receipt delivered over MessageBox.
 ### Activity
 
 The **overlay-wide transaction feed** — every transaction admitted by the
-overlay for the asset, with sender and recipient identities proven by the key
-linkage revealed at submission. Each row is a semantic summary (issued /
-transfer A→B / self / redeemed, with net units moved) plus a linkage-proof
-badge. This is the operator’s oversight surface: not just the issuer’s own
+overlay for the asset, with the sender and recipient identities each output
+declares in the key linkage revealed at submission (declared, not proven: see
+Transfer Linkage below). Each row is a semantic summary (issued / transfer A→B /
+self / redeemed, with net units moved) plus a declared-linkage badge. This is the operator’s oversight surface: not just the issuer’s own
 transfers, but every party to every movement of the asset. Cursor-paginated
 and virtualized — it stays snappy at thousands of transactions.
 
@@ -170,8 +180,15 @@ admitting it, and notifies the recipient over MessageBox.
 
 ## Overlay Admin Endpoints
 
-Custom read endpoints registered by `overlay-go/internal/httpapi` (the
-identity-bearing ones are gated by `ADMIN_API_TOKEN` when set):
+Custom read endpoints registered by `overlay-go/internal/httpapi`. The
+identity-bearing ones (`GET /admin/registry`, `GET /admin/activity`,
+`GET /admin/admission/:txid`) fail closed: they answer only a request signed by
+the console's wallet for a `MANDALA_ISSUER_KEYS` identity (headers
+`X-Mandala-Identity`, `-Timestamp`, `-Nonce`, `-Signature`; ±120 s window,
+single-use nonce, bound to the overlay's origin; see `overlay-go/README.md`), or,
+for server-side callers, the `ADMIN_API_TOKEN` bearer when the overlay sets one.
+A console whose clock is more than 120 s off gets 401 with code
+`ERR_ADMIN_CLOCK_SKEW`. The rest are public.
 
 | Endpoint | Purpose |
 |---|---|
@@ -179,7 +196,9 @@ identity-bearing ones are gated by `ADMIN_API_TOKEN` when set):
 | `GET /admin/admin-history/:assetId` | Full ordered admin-action history (used for CSV export). |
 | `GET /admin/admin-history-page/:assetId?limit=&offset=` | Paged, newest-first admin history (drives the audit log UI). |
 | `GET /admin/admin-summary/:assetId` | Aggregated `totalIssued` / `totalRedeemed` / `actionCount` (drives KPI + reconciliation math without shipping the full history). |
-| `GET /admin/activity?assetId=&limit=&before=` | Cursor-paginated overlay-wide transaction feed with linkage-proven counterparties (see `overlay-go/internal/activity`). |
+| `GET /admin/activity?tokenId=&limit=&before=` | Issuer-signed (or the `ADMIN_API_TOKEN` bearer). Cursor-paginated overlay-wide transaction feed with sender-declared counterparties (see `overlay-go/internal/activity`). |
+| `GET /admin/registry` | Issuer-signed (or the `ADMIN_API_TOKEN` bearer). The KYC identity registry rows. |
+| `GET /admin/admission/:txid?payloadHash=` | Issuer-signed (or the `ADMIN_API_TOKEN` bearer). The admission signatures the overlay recorded for a txid. |
 
 Mongo indexes backing the hot paths (`linkage.createdAt`,
 `adminHistory.(assetId, admitSeq)`) are created at overlay boot.
@@ -191,12 +210,12 @@ Mongo indexes backing the hot paths (`linkage.createdAt`,
 ### Setup
 
 - [ ] Overlay running on localhost:8081; `curl http://localhost:8081/health/ready` returns 200.
-- [ ] App running on localhost:5173 with `VITE_OVERLAY_IDENTITY_KEY` set to overlay's identity pubkey.
-- [ ] Issuer wallet connected (identity key matches the overlay's).
+- [ ] App running on localhost:5173 with `VITE_OVERLAY_IDENTITY_KEY` set to overlay's identity pubkey and `VITE_ISSUER_IDENTITY_KEY` set to the issuer wallet's identity key.
+- [ ] Issuer wallet connected (identity key matches `VITE_ISSUER_IDENTITY_KEY`, listed in `MANDALA_ISSUER_KEYS`).
 
 ### Registration & Issuance
 
-- [ ] Issuer console renders (only when wallet identity === overlay identity).
+- [ ] Issuer console renders (only when wallet identity === `VITE_ISSUER_IDENTITY_KEY`).
 - [ ] Overview → Register "Gold" (ticker GLD) → asset appears in the top-bar switcher; assetId is `<genesis_txid>.0`.
 - [ ] Operations → Issue 100 → Overview "In circulation" shows 100; Treasury balance shows 100.
 - [ ] Activity page shows the issuance (`Issued +100`, minted → issuer identity).
@@ -246,10 +265,13 @@ See `overlay-go/.env.example` for every option. Required:
 
 ```env
 NODE_NAME=mandala
-SERVER_PRIVATE_KEY=<openssl rand -hex 32>
+SERVER_PRIVATE_KEY=<openssl rand -hex 32>   # or, with a mounted secret, SERVER_PRIVATE_KEY_FILE=<path in the container> instead
 HOSTING_URL=http://localhost:8081
 MONGO_URL=mongodb://mongodb:27017/mandala
 NETWORK=test                # or main
+MANDALA_ISSUER_KEYS='["<issuer wallet identity key>"]'   # must not contain the overlay's own key on main
+# Required on main (or SANCTIONS_DISABLED=true): JSON array of sanctioned identity keys
+# SANCTIONS_LIST_FILE=/etc/mandala/sanctions/sanctions.json   # mount the directory; see overlay-go/README.md
 # Optional — makes the overlay a full network participant (broadcast + SPV):
 # ARCADE_URL=<arcade host>
 # ARCADE_API_KEY=<key>
@@ -265,6 +287,7 @@ sole broadcaster (local development mode).
 ```env
 VITE_OVERLAY_URL=http://localhost:8081
 VITE_OVERLAY_IDENTITY_KEY=<identity= key from the overlay-go boot log>
+VITE_ISSUER_IDENTITY_KEY=<issuer wallet identity key; gates the issuer console>
 VITE_MESSAGEBOX_URL=https://messagebox.babbage.systems
 ```
 
@@ -304,8 +327,8 @@ refuses to start otherwise, and `configureMandala` throws on the same rule.
 
 ### Issuer console not appearing
 
-- Ensure wallet identity key matches the overlay's `identity=` key (overlay-go boot log).
-- Check `app/.env` has correct `VITE_OVERLAY_IDENTITY_KEY`.
+- Ensure the wallet's identity key matches `VITE_ISSUER_IDENTITY_KEY` in `app/.env`.
+- That key must also be in the overlay's `MANDALA_ISSUER_KEYS`, or the overlay refuses the issuer's deploys.
 
 ### `overlay rejected the transaction` after a dependency bump
 
@@ -332,11 +355,26 @@ Only the token authority can mint, redeem, pause, freeze or reissue.
 ### Transfer Linkage & Operator Oversight
 
 Every FT output submitted to the overlay carries a `revealSpecificKeyLinkage`
-proof binding it to a controlling identity key. The overlay verifies the proof
-before admission and retains the linkage record permanently — this is what
-powers sanctions screening, access-mode enforcement, and the issuer's
-**Activity** page (sender/recipient per transaction, derived by walking each
-input back to its linkage-proven source output).
+reveal naming a counterparty identity key C and the linkage L. The overlay
+checks that the output key is C + L·G and retains the linkage record
+permanently — this is what feeds sanctions screening, access-mode enforcement,
+and the issuer's **Activity** page (sender/recipient per transaction, derived by
+walking each input back to its source output's declared counterparty).
+
+The check proves only that the sender knows L for that output key. The SDK
+reveals specific linkage with ProofType 0 (no proof), so C is **declared by the
+sender, not proven**: a sender can pick any L and declare C′ = K − L·G for a
+key K someone else controls, and the overlay records C′ as the owner.
+Consequences for operators:
+
+- A **denylist** (blocked identities, and the sanctions list) is advisory on
+  its own: a listed holder can still receive, and later spend, under a
+  different declared identity.
+- **Allowlist mode** and **KYC membership** (an active `tm_mandala_kyc`
+  registry) are enforceable: every declared identity must be one the issuer
+  admitted, and a coin declared to an admitted identity C is spendable only
+  with C's private key. For regulated tokens run allowlist mode, or keep the
+  KYC registry active so membership applies on top of the denylist.
 
 ### Supply Conservation
 

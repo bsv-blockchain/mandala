@@ -34,11 +34,17 @@ describe('S13: wallet reads page past 1000', () => {
   })
 
   it('listRegistryAuth finds the registry authority at position 1100', async () => {
-    configureMandala({ overlayUrl: 'https://o' })
+    configureMandala({ overlayUrl: 'https://o', overlayIdentityKey: '02' + 'cd'.repeat(32) })
     vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('offline') }))
     const outs = filler(1500)
     outs[1100] = { ...outs[1100], customInstructions: registryCustomInstructions(`${'cd'.repeat(32)}_0`, 'reg-k') }
-    const auth = await listRegistryAuth(pagedWallet(outs) as any)
+    // The registry read is wallet-signed, so the wallet must sign before the offline fetch sends it to the basket.
+    const wallet = {
+      ...pagedWallet(outs),
+      getPublicKey: vi.fn().mockResolvedValue({ publicKey: '02' + 'ab'.repeat(32) }),
+      createSignature: vi.fn().mockResolvedValue({ signature: [0xbe, 0xef] })
+    }
+    const auth = await listRegistryAuth(wallet as any)
     expect(auth?.authOutpoint).toBe(op(1100))
   })
 
