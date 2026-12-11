@@ -113,6 +113,7 @@ type Replica struct {
 	tenure         *Tenure   // non-nil while the writer
 	candidateSince time.Time // when the held epoch was granted or the last tenure ended
 	mustWait       bool      // the takeover delay applies before the next tenure
+	unprepared     bool      // a tenure of the held epoch ended: acquired must run again before the next one
 	readerPending  map[string]bool
 	stopLoop       context.CancelFunc
 	loops          sync.WaitGroup
@@ -245,8 +246,11 @@ func (r *Replica) step(ctx context.Context) error {
 		r.readPending(ctx)
 		return nil
 	}
-	if g.Epoch != epoch {
-		if epoch != 0 {
+	r.mu.Lock()
+	reprepare := r.unprepared
+	r.mu.Unlock()
+	if g.Epoch != epoch || reprepare {
+		if g.Epoch != epoch && epoch != 0 {
 			r.endTenure(nil)
 		}
 		if err := r.h.acquired(ctx); err != nil {
@@ -258,9 +262,12 @@ func (r *Replica) step(ctx context.Context) error {
 		}
 		wait := g.PrevHolder != "" && !g.PrevReleased
 		r.mu.Lock()
-		r.epoch, r.candidateSince, r.mustWait = g.Epoch, time.Now(), wait
+		if g.Epoch != epoch {
+			r.epoch, r.candidateSince, r.mustWait = g.Epoch, time.Now(), wait
+		}
+		r.unprepared = false
 		r.mu.Unlock()
-		if wait {
+		if g.Epoch != epoch && wait {
 			r.logf("replica %s: took lease epoch %d from %s (not released); writer in %s", r.id, g.Epoch, g.PrevHolder, r.takeover)
 		}
 	}
@@ -312,7 +319,8 @@ func (r *Replica) beginTenure(ctx context.Context, epoch int64, sendAt time.Time
 }
 
 // endTenure ends the current tenure (only if it is t, when t is non-nil): the requests it admitted see their ctx
-// cancelled, the maintenance is halted, and a later tenure must wait the takeover delay.
+// cancelled, the maintenance is halted, and a later tenure must wait the takeover delay and, even under the same
+// epoch, mark the pending set again first (the ended tenure's cut-off writes are a crash like any other).
 func (r *Replica) endTenure(t *Tenure) {
 	r.mu.Lock()
 	cur := r.tenure
@@ -323,7 +331,7 @@ func (r *Replica) endTenure(t *Tenure) {
 	r.tenure = nil
 	cur.cancel()
 	cur.timer.Stop()
-	r.candidateSince, r.mustWait = time.Now(), true
+	r.candidateSince, r.mustWait, r.unprepared = time.Now(), true, true
 	r.mu.Unlock()
 	r.logf("replica %s: no longer the writer (lease epoch %d)", r.id, cur.epoch)
 	r.transMu.Lock()

@@ -130,10 +130,6 @@ func TestReplicaLostLeaseStopsAdmittingBeforeExpiry(t *testing.T) {
 	case <-time.After(testLeaseTTL):
 		t.Fatal("the writer kept its tenure for a whole TTL without renewing")
 	}
-	if tenure.Valid() || a.Replica.Tenure() != nil || a.Replica.Role() != RoleReader {
-		t.Fatalf("after the loss: valid %v, tenure %v, role %q", tenure.Valid(), a.Replica.Tenure(), a.Replica.Role())
-	}
-	eventually(t, testLeaseRenew, "the old writer's maintenance stops", func() bool { return !a.OwnerIndex.armed() })
 	st, _, err := ls.Read(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -141,6 +137,10 @@ func TestReplicaLostLeaseStopsAdmittingBeforeExpiry(t *testing.T) {
 	if !st.Live || st.Holder != "a" {
 		t.Fatalf("lease when a stopped = %+v, want a's lease still live on Mongo's clock (a stops first)", st)
 	}
+	if tenure.Valid() || a.Replica.Tenure() != nil || a.Replica.Role() != RoleReader {
+		t.Fatalf("after the loss: valid %v, tenure %v, role %q", tenure.Valid(), a.Replica.Tenure(), a.Replica.Role())
+	}
+	eventually(t, testLeaseRenew, "the old writer's maintenance stops", func() bool { return !a.OwnerIndex.armed() })
 
 	eventually(t, 4*testLeaseTTL, "b takes over the expired lease", func() bool { return b.Replica.Role() == RoleWriter })
 	if gap := time.Since(stopped); gap < testLeaseTTL {
@@ -266,5 +266,42 @@ func TestReplicaRegainsTheLeaseAfterLosingIt(t *testing.T) {
 	}
 	if again := a.Replica.Tenure(); again == nil || again.Epoch() != 8 || !a.OwnerIndex.armed() {
 		t.Fatalf("new tenure %v (want epoch 8), owner index armed %v", again, a.OwnerIndex.armed())
+	}
+}
+
+// A tenure that ended while the replica still holds its epoch (its deadline passed: renewals failed but the lease did
+// not lapse on Mongo) is a crash of that tenure's writes: before the replica writes again under the same epoch, every
+// token with history is pending again, as on a new epoch.
+func TestReplicaSameEpochAfterALostTenureMarksPendingAgain(t *testing.T) {
+	a := buildV3App(t, replicaConfig("mandala3_test_wiring_replica_reprepare", "a"))
+	ctx := context.Background()
+	dep := mandalatest.Deploy(t, mandalatest.Issuer, "RPP")
+	id, topic := dep.Txid+"_0", mandala.TokenTopicOfTxid(dep.Txid)
+	raw, err := mandala.EncodeAdminDetails(mandala.AdminDetails{Kind: "pause"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Store.AppendAdminHistory(ctx, mandala.AdminHistoryEntry{TokenID: id, Txid: strings.Repeat("6", 64), Kind: "pause",
+		DetailsHex: fmt.Sprintf("%x", raw), Height: 1, AdmitSeq: 1, CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	startApp(t, a)
+	<-a.OwnerIndex.FirstRun()
+	if a.TokenPending(topic) {
+		t.Fatal("still pending after the first run")
+	}
+	first := a.Replica.Tenure()
+	held, err := a.Locks.Exclusive(ctx, []string{topic}) // the next refold of the token cannot run
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held()
+	a.Replica.endTenure(first) // what the deadline timer does
+	eventually(t, 4*testLeaseTTL, "a is the writer again", func() bool { return a.Replica.Role() == RoleWriter })
+	if again := a.Replica.Tenure(); again == nil || again.Epoch() != first.Epoch() {
+		t.Fatalf("new tenure %v, want the same epoch %d", again, first.Epoch())
+	}
+	if !a.TokenPending(topic) {
+		t.Fatal("the token is not pending again under the new tenure")
 	}
 }
