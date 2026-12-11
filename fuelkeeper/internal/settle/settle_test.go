@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -38,6 +39,27 @@ type env struct {
 	src *fuel.Fake
 	c   *clock
 	s   *Settler
+	adm *fakeAdmission
+}
+
+// fakeAdmission answers the overlay admission lookup: 200 for every txid
+// unless a test sets another status or an error.
+type fakeAdmission struct {
+	code  map[string]int
+	final map[string]bool
+	err   error
+	calls int
+}
+
+func (f *fakeAdmission) AdmissionStatus(_ context.Context, txid string) (int, bool, error) {
+	f.calls++
+	if f.err != nil {
+		return 0, false, f.err
+	}
+	if c, ok := f.code[txid]; ok {
+		return c, f.final[txid], nil
+	}
+	return 200, false, nil
 }
 
 func newEnv(t *testing.T) *env {
@@ -49,7 +71,8 @@ func newEnv(t *testing.T) *env {
 	priv, err := ec.NewPrivateKey()
 	require.NoError(t, err)
 	src := fuel.NewFake(priv)
-	return &env{ctx: context.Background(), st: st, src: src, c: c, s: New(st, src)}
+	adm := &fakeAdmission{code: map[string]int{}, final: map[string]bool{}}
+	return &env{ctx: context.Background(), st: st, src: src, c: c, s: New(st, src, adm), adm: adm}
 }
 
 func newRequester(t *testing.T) string {
@@ -155,7 +178,7 @@ func TestSettle_InternalizesEveryRowAndMarksSettled(t *testing.T) {
 	// its last holder in the same tx, and wrongly released by an eviction.
 	_, err := e.st.ReleaseRequest(e.ctx, "req2")
 	require.NoError(t, err)
-	ok, err := e.st.SetRechecked(e.ctx, b[0].fuel.Outpoint, true)
+	ok, err := e.st.SetRechecked(e.ctx, b[0].fuel.Outpoint, true, 0)
 	require.NoError(t, err)
 	require.True(t, ok)
 
@@ -291,7 +314,7 @@ func TestSettle_RepairsSpentExternal(t *testing.T) {
 	e.consume(t, txid, store.ConsumeItem{Outpoint: op, RequestID: "req1"})
 	_, err := e.st.ReleaseEvicted(e.ctx, txid, []string{op})
 	require.NoError(t, err)
-	ok, err := e.st.SetRechecked(e.ctx, op, false)
+	ok, err := e.st.SetRechecked(e.ctx, op, false, 0)
 	require.NoError(t, err)
 	require.True(t, ok)
 
@@ -476,4 +499,113 @@ func TestSettle_StoreErrorIsNotInvalid(t *testing.T) {
 	require.NotErrorIs(t, err, ErrInvalid)
 	require.Zero(t, n)
 	require.Empty(t, e.src.Internalized)
+}
+
+// /settle credits fee outputs only for a tx the overlay admitted: a txid the
+// overlay has no record of, or evicted, is refused with ErrNotAdmitted and
+// nothing is internalized or marked settled.
+func TestSettle_RefusesATxTheOverlayDidNotAdmit(t *testing.T) {
+	for _, code := range []int{404, 410, 400} {
+		e := newEnv(t)
+		p := e.draft(t, "req1", newRequester(t), 0, 1)
+		tx := buildTx(t, p)
+		txid := tx.TxID().String()
+		e.consume(t, txid, store.ConsumeItem{Outpoint: p[0].fuel.Outpoint, RequestID: "req1"})
+		e.adm.code[txid] = code
+
+		n, err := e.s.Settle(e.ctx, txid, atomicOf(t, tx))
+		require.ErrorIs(t, err, ErrNotAdmitted, "status %d", code)
+		require.Zero(t, n)
+		require.Empty(t, e.src.Internalized, "status %d: nothing credited", code)
+		rows, _ := e.st.ByTxid(e.ctx, txid)
+		require.Nil(t, rows[0].SettledAt)
+	}
+}
+
+// The overlay's answer decides the kind of refusal: 404 (no record yet) and a
+// non-final 400 are a retryable not-admitted; an eviction (410) or a final
+// 400 is a permanent not-admitted carrying the overlay's status; an answer
+// that says nothing about the tx (auth, overlay outage, transport) is a
+// failed lookup, never a verdict on the tx.
+func TestSettle_AdmissionVerdicts(t *testing.T) {
+	down := errors.New("overlay down")
+	for _, c := range []struct {
+		code   int
+		final  bool
+		err    error
+		lookup bool // ErrAdmissionLookup, not ErrNotAdmitted
+		perm   bool
+	}{
+		{code: 404}, {code: 400},
+		{code: 410, perm: true}, {code: 400, final: true, perm: true},
+		{code: 401, lookup: true}, {code: 403, lookup: true}, {code: 500, lookup: true},
+		{code: 502, lookup: true}, {code: 503, lookup: true}, {code: 429, lookup: true},
+		{err: down, lookup: true},
+	} {
+		e := newEnv(t)
+		p := e.draft(t, "req1", newRequester(t), 0, 1)
+		tx := buildTx(t, p)
+		txid := tx.TxID().String()
+		e.consume(t, txid, store.ConsumeItem{Outpoint: p[0].fuel.Outpoint, RequestID: "req1"})
+		e.adm.code[txid], e.adm.final[txid], e.adm.err = c.code, c.final, c.err
+
+		_, err := e.s.Settle(e.ctx, txid, atomicOf(t, tx))
+		name := fmt.Sprintf("status %d final %v err %v", c.code, c.final, c.err)
+		require.Empty(t, e.src.Internalized, name)
+		if c.lookup {
+			require.ErrorIs(t, err, ErrAdmissionLookup, name)
+			require.NotErrorIs(t, err, ErrNotAdmitted, name)
+			continue
+		}
+		var na *NotAdmittedError
+		require.ErrorAs(t, err, &na, name)
+		require.ErrorIs(t, err, ErrNotAdmitted, name)
+		require.Equal(t, c.code, na.Status, name)
+		require.Equal(t, c.perm, na.Final, name)
+	}
+}
+
+// A failed admission lookup is transient (retry), not a refusal, and credits
+// nothing.
+func TestSettle_AdmissionLookupErrorIsTransient(t *testing.T) {
+	e := newEnv(t)
+	p := e.draft(t, "req1", newRequester(t), 0, 1)
+	tx := buildTx(t, p)
+	txid := tx.TxID().String()
+	e.consume(t, txid, store.ConsumeItem{Outpoint: p[0].fuel.Outpoint, RequestID: "req1"})
+	e.adm.err = errors.New("overlay down")
+
+	_, err := e.s.Settle(e.ctx, txid, atomicOf(t, tx))
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrNotAdmitted)
+	require.NotErrorIs(t, err, ErrInvalid)
+	require.Empty(t, e.src.Internalized)
+}
+
+// Without an overlay to ask, /settle cannot confirm admission and refuses.
+func TestSettle_NoAdmissionCheckRefuses(t *testing.T) {
+	e := newEnv(t)
+	e.s = New(e.st, e.src, nil)
+	p := e.draft(t, "req1", newRequester(t), 0, 1)
+	tx := buildTx(t, p)
+	txid := tx.TxID().String()
+	e.consume(t, txid, store.ConsumeItem{Outpoint: p[0].fuel.Outpoint, RequestID: "req1"})
+
+	_, err := e.s.Settle(e.ctx, txid, atomicOf(t, tx))
+	require.ErrorIs(t, err, ErrNotAdmitted)
+	var na *NotAdmittedError
+	require.ErrorAs(t, err, &na)
+	require.True(t, na.Final, "only an operator config change alters this answer")
+	require.Empty(t, e.src.Internalized)
+}
+
+// An unknown txid is still a no-op that does not reach the overlay.
+func TestSettle_UnknownTxidDoesNotAskTheOverlay(t *testing.T) {
+	e := newEnv(t)
+	p := []pair{{fuel: e.src.AddFuel(t, 1000), fee: feeScript(t)}}
+	tx := buildTx(t, p)
+	n, err := e.s.Settle(e.ctx, tx.TxID().String(), atomicOf(t, tx))
+	require.NoError(t, err)
+	require.Zero(t, n)
+	require.Zero(t, e.adm.calls)
 }

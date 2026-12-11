@@ -357,9 +357,12 @@ keyed under a foreign `assetId` is a forged prior (spec §12 P5).
 
 ## fuelKeeper local run (P2)
 
+**Parked:** fuelKeeper is not wired into either overlay, and its image is no
+longer published. Run it locally only; see `fuelkeeper/README.md`.
+
 New Go module `fuelkeeper/` (spec `docs/design/2026-09-22-mandala-token-fee-design.md`
 §4, P2 done 2026-09-23). One binary: an in-process go-wallet-toolbox storage
-server, an issuer wallet client over loopback, the pool keeper, the fuel HTTP
+server, the keeper's own fuel wallet client over loopback, the pool keeper, the fuel HTTP
 API (guarded by the `X-Fuel-Key` shared-secret header; `/health` and `/livez`
 excepted), and the sweeper. Not wired into the TS/Go overlays yet (P3) — this
 section is for running fuelKeeper on its own to exercise the
@@ -371,14 +374,17 @@ in-process memory, the pool keeper assumes it is the only one fanning out,
 and the default store is a SQLite file. A restart only delays those
 decisions. In the cluster (P5) the NetworkPolicy must cover `FK_API_PORT`
 (default 8090) as well as the storage port: only the overlay pods may reach
-the API, only the console and the keeper's own pod the storage server.
+the API, and only the keeper's own pod the storage server (the toolbox binds
+it on every interface; it has no bind-address option).
 
 ### Env
 
 Required:
 
 ```bash
-export ISSUER_ROOT_KEY=<32-byte hex — the issuer's wallet root key, SSM in prod>
+export FK_FUEL_ROOT_KEY=<32-byte hex — the keeper's own fuel wallet key, never the issuer's>
+export FK_ISSUER_IDENTITY_KEY=<33-byte compressed hex — the issuer's identity PUBLIC key>
+# ISSUER_ROOT_KEY must not be set: the keeper refuses to start if it is.
 export FK_API_KEY=<random string, at least 32 chars>
 export FK_NETWORK=test
 export FK_STORAGE_CONFIG=./fuelkeeper-infra.yaml   # path to the yaml below
@@ -395,6 +401,9 @@ export FK_DB_DRIVER=sqlite             # or postgres
 export FK_DB_DSN=fuelkeeper.sqlite     # fuelKeeper's own reservation-table DB, separate from the storage DB below (relative: in the image it resolves under /data, the PVC mount)
 export FUEL_D=200                      # must equal the infra yaml's denomination_satoshis
 export FK_FANOUT_OUTPUTS_PER_TX=20     # must equal the infra yaml's fanout_outputs_per_tx — the keeper exits 1 on mismatch at startup
+export FUEL_GLOBAL_DAILY_PAIRS=2000    # pairs per 24 h across all requesters
+# export FUEL_REQUESTER_ALLOWLIST=...  # optional comma list of requester public keys allowed to draft
+# export FK_OVERLAY_URL=...            # required for /settle (it confirms admission with the overlay) and sweeper rule 4
 # export FK_WOC_API_KEY=...            # optional; without it the sweeper's chain check (rule 2) is disabled and needs_recheck rows stay pending (on ttn/tstn it is always off: WhatsOnChain has no index for them)
 ```
 
@@ -461,7 +470,7 @@ cd fuelkeeper && GOTOOLCHAIN=auto go run ./cmd/fuelkeeper
 ```
 
 Check it came up (`/livez` does no I/O; `/health` reads the pool, the
-reservation counts and the issuer balance, the first two cached for 10 s):
+reservation counts and the fuel wallet balance, all cached for 10 s):
 
 ```bash
 curl http://127.0.0.1:8090/livez
@@ -472,10 +481,11 @@ In the container image (`fuelkeeper/Dockerfile`, distroless `nonroot`) the
 working directory is `/data`: mount the PVC there and set `securityContext.fsGroup: 65532`
 (the distroless `nonroot` uid/gid) so the volume is writable.
 
-**The issuer wallet must be funded before the keeper can mint fuel.** Send
-BSV to the issuer wallet's receiving address via the storage server (the
-console / any go-wallet-toolbox client pointed at `FK_STORAGE_URL` with
-`ISSUER_ROOT_KEY`) — `/health`'s `issuerBsvSats` stays at 0 and the pool
+**The fuel wallet must be funded before the keeper can mint fuel.** Send
+BSV to the fuel wallet's receiving address via the storage server (any
+go-wallet-toolbox client pointed at `FK_STORAGE_URL` with
+`FK_FUEL_ROOT_KEY`) — `/health`'s `issuerBsvSats` (the fuel wallet's
+balance; the field kept its name) stays at 0 and the pool
 stays empty until this happens, and every `/draft` call fails
 `ERR_FUEL_UNAVAILABLE` (no proven fuel) until the keeper's first fan-out
 round confirms.

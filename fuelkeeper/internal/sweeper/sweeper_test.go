@@ -1120,6 +1120,7 @@ func TestPoolWatch_LowWater(t *testing.T) {
 	e.fake.Balance = 1_000_000
 	e.tick(t) // 1 proven row < 6
 	require.Equal(t, 1, e.alerts(AlertLowWater))
+	require.Equal(t, 1, e.fake.CountProvenCalls(), "the pool is counted without building fuel BEEF")
 	require.Contains(t, e.logs.String(), `"available":1`)
 	require.Contains(t, e.logs.String(), `"lowWater":6`)
 

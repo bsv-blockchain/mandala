@@ -1,5 +1,5 @@
 // Command fuelkeeper is the Mandala fuel service (spec §4.2): an in-process
-// go-wallet-toolbox storage server, the issuer wallet on it, the pool keeper,
+// go-wallet-toolbox storage server, the keeper's fuel wallet on it, the pool keeper,
 // the sweeper and the overlay-facing HTTP API, in one process.
 package main
 
@@ -99,15 +99,16 @@ func run() int {
 		}
 	}()
 
-	// (2) Issuer wallet over loopback HTTP.
-	priv, err := ec.PrivateKeyFromHex(cfg.IssuerRootKeyHex)
+	// (2) Fuel wallet over loopback HTTP. It runs on the keeper's own key,
+	// never the issuer's (config.Load refuses that).
+	priv, err := ec.PrivateKeyFromHex(cfg.FuelRootKeyHex)
 	if err != nil {
-		return fail("ISSUER_ROOT_KEY", err)
+		return fail("FK_FUEL_ROOT_KEY", err)
 	}
 	kd := sdk.NewKeyDeriver(priv)
 	w, err := connectWallet(startCtx, cfg, priv, logger)
 	if err != nil {
-		return fail("issuer wallet", err)
+		return fail("fuel wallet", err)
 	}
 	defer w.Close()
 
@@ -130,7 +131,7 @@ func run() int {
 		return fail("storage user lookup", fmt.Errorf("%w (user %d was just created for %s)", errReaderOtherDB, user.User.UserID, kd.IdentityKeyHex()))
 	}
 	userID := user.User.UserID
-	src := fuel.NewWalletSource(w, reader, kd, userID, logger)
+	src := fuel.NewWalletSource(w, fuel.ProviderReader{Provider: reader}, kd, userID, logger)
 	if err = selfCheck(startCtx, w, src, reader, wdk.AuthID{IdentityKey: kd.IdentityKeyHex(), UserID: &userID}, cfg.PoolBasket, logger); err != nil {
 		return fail("startup self-check", err)
 	}
@@ -165,11 +166,20 @@ func run() int {
 		return fail("request verifier", err)
 	}
 	drafter := draft.New(cfg, st, src, verifier, time.Now).WithLogger(logger)
-	settler := settle.New(st, src)
 	overlay := sweeper.NewHTTPOverlayClient(cfg.OverlayURL, cfg.OverlayAdminToken,
 		&http.Client{Timeout: overlayTimeout}, sweeper.WithFuelKey(cfg.APIKey))
+	// /settle confirms the overlay admitted a tx before crediting its fees;
+	// without FK_OVERLAY_URL every settle is refused (ERR_SETTLE_NOT_ADMITTED).
+	var admission settle.AdmissionChecker
+	if overlay != nil {
+		admission = overlay
+	} else {
+		logger.Warn("FK_OVERLAY_URL is unset: /settle cannot confirm admission and refuses every settle; sweeper rule 4 is off")
+	}
+	settler := settle.New(st, src, admission)
 	sw := sweeper.New(st, src, checker, overlay, time.Now, logger,
-		sweeper.WithPoolWatch(cfg.PoolBasket, cfg.PoolTarget, cfg.LowWaterPercent, cfg.Denomination))
+		sweeper.WithPoolWatch(cfg.PoolBasket, cfg.PoolTarget, cfg.LowWaterPercent, cfg.Denomination),
+		sweeper.WithRequestPrune(requestKeep(cfg)))
 
 	// (4) Mandala API.
 	api := &http.Server{
