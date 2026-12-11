@@ -53,13 +53,19 @@ Requires Docker. Generate the overlay's identity key and configure it:
 ```bash
 cd overlay-go
 cp .env.example .env
-openssl rand -hex 32
+openssl rand -hex 32   # -> SERVER_PRIVATE_KEY
+openssl rand -hex 24   # -> MONGO_INITDB_ROOT_PASSWORD
+openssl rand -hex 24   # -> MONGO_OVERLAY_PASSWORD
 ```
 
-Paste the output into `.env` as `SERVER_PRIVATE_KEY`. (Deployments that mount
-the key as a secret file can instead set `SERVER_PRIVATE_KEY_FILE` to the path
-inside the container and remove the `SERVER_PRIVATE_KEY` line; the compose
-quick start mounts no such file.) Set `MANDALA_ISSUER_KEYS` to a JSON
+Paste the outputs into `.env` as `SERVER_PRIVATE_KEY`,
+`MONGO_INITDB_ROOT_PASSWORD` and `MONGO_OVERLAY_PASSWORD`. Do this before any
+other `docker compose` command: until `NODE_NAME` and the four `MONGO_*`
+credentials are set, every compose command (`up`, `down`, `logs`, `ps`,
+`exec`) aborts with `required variable ... is missing a value`. (Deployments
+that mount the key as a secret file can instead set `SERVER_PRIVATE_KEY_FILE`
+to the path inside the container and remove the `SERVER_PRIVATE_KEY` line; the
+compose quick start mounts no such file.) Set `MANDALA_ISSUER_KEYS` to a JSON
 array holding the identity key of the issuer's MetaNet wallet. The overlay key
 and the issuer key must be different keys: the overlay key decrypts linkage
 and signs admissions, the issuer key holds the token authority. With
@@ -73,6 +79,11 @@ docker compose up --build
 
 The boot log line `mandala overlay-go: ... identity=<pubkey>` prints the
 overlay's identity public key; save it for step 2.
+
+MongoDB runs with authentication and is not published on any host port; only
+the overlay reaches it over the compose network, as `MONGO_OVERLAY_USERNAME`
+(readWrite on `<NODE_NAME>_lookup_services` only). The root user is for
+administration: `docker compose exec mongodb mongosh -u mandala_root -p`.
 
 Verify it's running:
 
@@ -253,6 +264,15 @@ cd app && npm run test        # component, lib and flow tests (Vitest)
 cd overlay-go && go test ./... # overlay (Mongo-backed tests skip without a local mongod)
 ```
 
+The overlay's Mongo-backed tests use an unauthenticated MongoDB at
+`localhost:27017` (the compose stack's MongoDB is neither published nor
+unauthenticated, so it does not serve them). Start a throwaway one bound to
+loopback only, and check `go test -v ./...` prints no `--- SKIP` lines:
+
+```bash
+docker run -d --rm --name mandala-test-mongo -p 127.0.0.1:27017:27017 mongo:7
+```
+
 Both suites must pass. Typecheck the app with `npx tsc --noEmit`.
 
 ---
@@ -267,7 +287,11 @@ See `overlay-go/.env.example` for every option. Required:
 NODE_NAME=mandala
 SERVER_PRIVATE_KEY=<openssl rand -hex 32>   # or, with a mounted secret, SERVER_PRIVATE_KEY_FILE=<path in the container> instead
 HOSTING_URL=http://localhost:8081
-MONGO_URL=mongodb://mongodb:27017/mandala
+MONGO_INITDB_ROOT_USERNAME=mandala_root
+MONGO_INITDB_ROOT_PASSWORD=<openssl rand -hex 24>   # admin only
+MONGO_OVERLAY_USERNAME=mandala                      # compose builds MONGO_URL from these two;
+MONGO_OVERLAY_PASSWORD=<openssl rand -hex 24>       # only A-Z a-z 0-9 . _ ~ - allowed
+MONGO_URL=mongodb://mongodb:27017/mandala           # read only outside compose
 NETWORK=test                # or main
 MANDALA_ISSUER_KEYS='["<issuer wallet identity key>"]'   # must not contain the overlay's own key on main
 # Required on main (or SANCTIONS_DISABLED=true): JSON array of sanctioned identity keys
@@ -318,6 +342,25 @@ refuses to start otherwise, and `configureMandala` throws on the same rule.
 - Check `docker compose logs mongodb` for MongoDB errors.
 - Verify `.env` has the correct `SERVER_PRIVATE_KEY` (no leading/trailing whitespace).
 - Clear volumes: `docker compose down -v && docker compose up --build`.
+- `dependency failed to start: container ... mongodb ... is unhealthy`, or
+  `Authentication failed` from the overlay: the MongoDB users are created only
+  when the `mongo-data` volume is first initialised. A volume from before
+  authentication was enabled has no users; add them in place, keeping its data
+  (MongoDB's localhost exception allows creating the first user):
+
+  ```bash
+  docker compose up -d mongodb
+  docker compose exec mongodb mongosh --quiet /docker-entrypoint-initdb.d/10-overlay-user.js
+  docker compose up -d
+  ```
+
+  The script is idempotent and leaves existing users unchanged, so it cannot
+  fix a password that differs from `.env`; change that one with
+  `db.getSiblingDB("admin").changeUserPassword(...)` as root. For a throwaway
+  local stack, `docker compose down -v` deletes the volume and all its data
+  instead.
+- `mongodb` exits with `MONGO_OVERLAY_... must be non-empty and use only ...`:
+  the overlay credentials are embedded in `MONGO_URL`; use `openssl rand -hex 24`.
 
 ### App won't connect to overlay
 
