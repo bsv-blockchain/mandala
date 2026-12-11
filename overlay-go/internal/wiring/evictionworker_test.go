@@ -571,7 +571,9 @@ func TestWorkerResumesARecordedDecisionWithoutAskingArcade(t *testing.T) {
 	a, b, iss, _ := chainWithIssue(t, app, true)
 	arc, clock := newFakeArcade(), &testClock{t: workerT0}
 	arc.set(b.Txid, "REJECTED")
-	w := workerFor(app, arc, clock)
+	var logs []string
+	w := newEvictionWorker(app.Store, app.EngineStore, evictDeps{es: app.EngineStore, store: app.Store}, arc.query, workerCfg, clock.now,
+		func(f string, a ...any) { logs = append(logs, fmt.Sprintf(f, a...)) })
 	if err := w.Enqueue(ctx, a.Txid, "REJECTED"); err != nil {
 		t.Fatal(err)
 	}
@@ -589,6 +591,9 @@ func TestWorkerResumesARecordedDecisionWithoutAskingArcade(t *testing.T) {
 
 	if p.Exhausted {
 		t.Fatalf("a decided entry gave up: %+v", p)
+	}
+	if !slices.ContainsFunc(logs, func(l string) bool { return strings.HasPrefix(l, "ALERT eviction: decided eviction of "+a.Txid) }) {
+		t.Fatalf("no alert for the failed decided eviction: %q", logs)
 	}
 
 	// Arcade has since moved on (or forgotten the tx); the recorded decision is finished regardless.
@@ -769,6 +774,20 @@ func TestWorkerRecordsAClosureThatGrewAfterTheDecision(t *testing.T) {
 	// B's eviction gave A.0 back; C spends it.
 	c := mandalatest.Transfer(t, a, 0, mandalatest.Holder, 100)
 	admitAsHost(t, app, c, topic)
+	// The grown closure is recorded before C is touched: while it cannot be recorded, C is not evicted.
+	setValidator := func(v bson.D) {
+		t.Helper()
+		if err := app.Mongo.RunCommand(ctx, bson.D{{Key: "collMod", Value: mandala.PendingEvictionsCollection}, {Key: "validator", Value: v}}).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setValidator(bson.D{{Key: "closure.2", Value: bson.D{{Key: "$exists", Value: false}}}})
+	clock.advance(time.Hour)
+	w.RunOnce(ctx)
+	if evictedAt(t, app, c.Txid) != "" {
+		t.Fatal("C was evicted before the grown closure was recorded")
+	}
+	setValidator(bson.D{})
 	clock.advance(time.Hour)
 	w.RunOnce(ctx)
 	p := pendingOf(t, app, a.Txid)
