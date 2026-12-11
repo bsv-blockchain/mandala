@@ -2,7 +2,8 @@
 // one overlay. It reads config from the environment and fails fast on any bad variable, assembles the engine with
 // wiring.Build, runs the boot (App.Start: the token-topic boot union, which must finish before it listens, and the
 // owner-index boot run, which starts in the background), builds the Fiber app with httpapi.New and serves it on $PORT
-// (default 8080), shutting down gracefully on SIGINT/SIGTERM.
+// (default 8080), shutting down gracefully on SIGINT/SIGTERM. Shutdown drains the listener before it closes the App, so
+// the writer lease is released only once nothing of this replica is still writing.
 package main
 
 import (
@@ -86,8 +87,9 @@ func run() error {
 		return fmt.Errorf("SERVER_PRIVATE_KEY: %w", err)
 	}
 	log.Printf(
-		"mandala overlay-go: node=%s network=%s arcade=%s mongo_db=%s identity=%s tokens=%d port=%s",
+		"mandala overlay-go: node=%s network=%s arcade=%s mongo_db=%s identity=%s tokens=%d port=%s instance=%s role=%s",
 		cfg.NodeName, cfg.Network, arcadeState, app.Mongo.Name(), priv.PubKey().ToDERHex(), len(app.Tokens.Registered()), port,
+		app.Replica.ID(), app.Replica.Role(),
 	)
 
 	fiberApp := httpapi.New(app)
@@ -190,6 +192,32 @@ func loadConfig(getenv envLookup) (wiring.Config, error) {
 			return wiring.Config{}, fmt.Errorf("EVICTION_SETTLE_DELAY must be a positive Go duration such as 10m, got %q", raw)
 		}
 		cfg.EvictionSettleDelay = d
+	}
+
+	// The writer lease (one replica writes, every replica reads). OVERLAY_INSTANCE_ID must be unique per replica; blank
+	// lets wiring.Build pick hostname+random.
+	cfg.InstanceID = getenv("OVERLAY_INSTANCE_ID")
+	for _, d := range []struct {
+		name string
+		dst  *time.Duration
+	}{{"OVERLAY_LEASE_TTL", &cfg.LeaseTTL}, {"OVERLAY_LEASE_RENEW_INTERVAL", &cfg.LeaseRenewInterval}} {
+		if raw := getenv(d.name); raw != "" {
+			v, err := time.ParseDuration(raw)
+			if err != nil || v <= 0 {
+				return wiring.Config{}, fmt.Errorf("%s must be a positive Go duration such as 15s, got %q", d.name, raw)
+			}
+			*d.dst = v
+		}
+	}
+	ttl, renew := cfg.LeaseTTL, cfg.LeaseRenewInterval
+	if ttl == 0 {
+		ttl = wiring.DefaultLeaseTTL
+	}
+	if renew == 0 {
+		renew = wiring.DefaultLeaseRenewInterval
+	}
+	if ttl < 3*renew {
+		return wiring.Config{}, fmt.Errorf("OVERLAY_LEASE_TTL (%s) must be at least three OVERLAY_LEASE_RENEW_INTERVAL (%s)", ttl, renew)
 	}
 
 	// A13: ADMIN_API_TOKEN gates the identity-bearing admin routes; ADMIN_CORS_ORIGINS narrows their CORS
