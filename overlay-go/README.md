@@ -84,6 +84,37 @@ silent 0 or a truncated value.
 | `SANCTIONS_DISABLED` | no | `true` runs `NETWORK=main` without a list (loud startup warning); cannot be combined with `SANCTIONS_LIST_FILE`. On `test` the list is optional and its absence is one startup warning. |
 | `PORT` | no | Listen port, default `8080`. |
 | `ARCADE_*`, `CHAINTRACKS_*`, `ADMIN_API_TOKEN`, `ADMIN_CORS_ORIGINS` | no | See `.env.example`. |
+| `ENGINE_RETENTION_DEPTH` | no | Off by default (blank or `0`). A block count of at least 100, and only with `ARCADE_URL` (the depth is counted from the Chaintracks tip): every 10 minutes the overlay deletes spent engine output documents whose own transaction and spender are both proven at least that deep. See "Engine storage". |
+
+## Engine storage
+
+`internal/enginestore` keeps engine outputs in `engineOutputs` and each transaction's BEEF once, in `engineBeefs`
+keyed by txid (P5; before, every admitted output document carried the full submitted BEEF inline). The BEEF document
+is reference-counted by its output documents and goes with the last one. A transaction's merkle facts come only from
+the BUMP its own BEEF entry names (the one SPV checked), never from a loose BUMP that lists its txid. An insert stores
+the BEEF exactly as submitted. When `/arc-ingest` lands a proof (`UpdateTransactionBEEF`, checked against the chain
+tracker by the engine) that the txid's descendants were not yet compacted with, every stored BEEF carrying that
+transaction switches it to the proof and drops what only that transaction's raw ancestry needed; the subject's
+atomic ancestry (what `/lookup` serves) and every transaction outside it (ancillary transactions) are kept. Output
+documents written before this layout keep their BEEF inline and are read, re-proved and deleted as before, so an
+existing database needs no migration and no new `NODE_NAME`.
+
+**Upgrading.** Stop the old build, then start this one; do not run both against one database. There is no rollback:
+once this build has written, an older build cannot read the outputs it admitted (no inline BEEF) and a proof it lands
+never reaches `engineBeefs`. Restore a pre-upgrade database backup instead.
+
+Retention (`ENGINE_RETENTION_DEPTH`, opt-in) deletes only spent `engineOutputs` documents whose own transaction and
+spender are both proven at least that many blocks below the tip, with each stored root confirmed by the chain tracker
+at its height on every pass (a root the chain no longer has prunes nothing). Its index is built at boot only when
+retention is on. It keeps the pruned transaction's raw tx and the pruned (topic, vout) in `engineRawTxs`, so
+`/admin/activity` still resolves the transaction and the applied-admission proof that `/submit` and
+`/admin/admission/:txid` fall back to without a `mandalaAdmissions` row still lists every admitted vout. Afterwards
+`color-admission` reports such an outpoint absent instead of admitted and spent (it is not spendable either way). A
+spent output whose spender admitted nothing (no document to read its height from) is kept. Never pruned:
+`engineAppliedTransactions` (the dupe gate; without it a resubmitted old transaction would be admitted again), and
+every Mandala collection: the owner journal (token-registry restore reads deploy rows), linkage (`/admin/activity`),
+admissions (color lookups, `/submit` verdict replay) and admin history (asset-state refold).
+`enginestore/retention.go` lists every reader.
 
 ### Sanctions list
 
@@ -432,7 +463,7 @@ overlay-go/
                                 §6.6 store, attested v1 / σI v3 admission record, fold/refold, reconciler, KYC registry
   internal/mandalatest/      — importable test kit: parties, BEEF/envelope builders, deploy/issue/transfer flows
   internal/maintenance/      — the shared/exclusive maintenance gate
-  internal/enginestore/      — in-repo engine.Storage Mongo implementation
+  internal/enginestore/      — in-repo engine.Storage Mongo implementation (BEEF once per txid, opt-in retention)
   internal/wiring/           — Build: engine, TokenTopics registrar, boot union, eviction, owner-index maintenance
   internal/httpapi/          — Fiber server: /submit (host rules, typed verdicts), /lookup, admin and token routes
   internal/activity/         — the /admin/activity feed

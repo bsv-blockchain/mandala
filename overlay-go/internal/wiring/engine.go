@@ -55,6 +55,7 @@ type Config struct {
 	// EvictionSettleDelay is the least time between the two REJECTED reads of Arcade an eviction needs
 	// (EVICTION_SETTLE_DELAY; 0 means DefaultEvictionWorkerConfig's 10 minutes).
 	EvictionSettleDelay time.Duration
+	RetentionDepth      uint32 // ENGINE_RETENTION_DEPTH (ParseRetentionDepth); 0 = retention off
 }
 
 // App is the wired application: the engine, the Mandala stores, the registrar, the gates and the host seams httpapi
@@ -73,6 +74,8 @@ type App struct {
 	OwnerIndex *OwnerIndexMaintenance
 	// Sanctions is the SANCTIONS_LIST_FILE screen (nil when none is configured); it answers a readiness check.
 	Sanctions *SanctionsList
+	// Retention prunes settled spent engine outputs on an interval; nil when ENGINE_RETENTION_DEPTH is off.
+	Retention *Retention
 
 	ArcadeEnabled       bool
 	ArcadeCallbackToken string
@@ -327,6 +330,14 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		IssuerKeys:                cfg.IssuerKeys,
 		AdminNonces:               adminNonces,
 	}
+	if cfg.RetentionDepth > 0 {
+		if err := es.EnsureRetentionIndex(ctx); err != nil {
+			return fail(err)
+		}
+		app.Retention = NewRetention(cfg.RetentionDepth, tracker.CurrentHeight, func(ctx context.Context, horizon uint32) (int, error) {
+			return es.PruneSettled(ctx, horizon, tracker.IsValidRootForHeight)
+		}, log.Printf)
+	}
 	return app, nil
 }
 
@@ -350,16 +361,23 @@ func (a *App) Start(ctx context.Context) error {
 	if a.Evictions != nil {
 		a.Evictions.Start(EvictionCheckInterval)
 	}
+	if a.Retention != nil {
+		a.Retention.Start(RetentionInterval)
+	}
 	return nil
 }
 
-// Close stops the owner-index interval and the eviction worker. It never disconnects Mongo; the caller owns the client.
+// Close stops the owner-index interval, the eviction worker and the retention interval. It never disconnects Mongo; the
+// caller owns the client.
 func (a *App) Close() {
 	if a.OwnerIndex != nil {
 		a.OwnerIndex.Stop()
 	}
 	if a.Evictions != nil {
 		a.Evictions.Stop()
+	}
+	if a.Retention != nil {
+		a.Retention.Stop()
 	}
 }
 

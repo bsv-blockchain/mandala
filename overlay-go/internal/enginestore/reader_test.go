@@ -78,7 +78,7 @@ func TestFindAdmittedOutputFailsClosedOnACorruptBEEF(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, beef := range map[string][]byte{"garbage": {0x01, 0x02, 0x03}, "empty": {}} {
-		if _, err := st.outputs.UpdateOne(ctx, bson.D{{Key: "txid", Value: txid.String()}},
+		if _, err := st.beefs.UpdateOne(ctx, bson.D{{Key: "_id", Value: txid.String()}},
 			bson.D{{Key: "$set", Value: bson.D{{Key: "beef", Value: beef}}}}); err != nil {
 			t.Fatal(err)
 		}
@@ -120,7 +120,7 @@ func TestAdmittedOutputStateReadsSpentOutputsAndTheirSpender(t *testing.T) {
 			t.Fatalf("%s: %x %v %q %v %v, want absent", name, s, spent, by, found, err)
 		}
 	}
-	if _, err := st.outputs.UpdateOne(ctx, bson.D{{Key: "txid", Value: txid.String()}, {Key: "outputIndex", Value: 1}},
+	if _, err := st.beefs.UpdateOne(ctx, bson.D{{Key: "_id", Value: txid.String()}},
 		bson.D{{Key: "$set", Value: bson.D{{Key: "beef", Value: []byte{0x01, 0x02}}}}}); err != nil {
 		t.Fatal(err)
 	}

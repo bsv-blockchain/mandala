@@ -168,8 +168,8 @@ func requireEnv(getenv envLookup, name string) (string, error) {
 // loadConfig builds a wiring.Config from the environment. Order: the required NODE_NAME, SERVER_PRIVATE_KEY (or
 // SERVER_PRIVATE_KEY_FILE, see serverPrivateKey), HOSTING_URL, MONGO_URL, NETWORK (first missing wins), the NETWORK value, MANDALA_ISSUER_KEYS (required; TS
 // parseIssuerKeys errors byte for byte), MANDALA_TOKEN_ALLOWLIST (optional; unset or blank follows every token,
-// [] hosts none), then the optional Arcade, Chaintracks and admin variables (wiring.Build applies their defaults),
-// then SANCTIONS_DISABLED and SANCTIONS_LIST_FILE (loadSanctions).
+// [] hosts none), then the optional Arcade, Chaintracks, ENGINE_RETENTION_DEPTH (wiring.ParseRetentionDepth) and admin
+// variables (wiring.Build applies their defaults), then SANCTIONS_DISABLED and SANCTIONS_LIST_FILE (loadSanctions).
 func loadConfig(getenv envLookup) (wiring.Config, error) {
 	var cfg wiring.Config
 
@@ -226,6 +226,9 @@ func loadConfig(getenv envLookup) (wiring.Config, error) {
 			return wiring.Config{}, fmt.Errorf("EVICTION_SETTLE_DELAY must be a positive Go duration such as 10m, got %q", raw)
 		}
 		cfg.EvictionSettleDelay = d
+	}
+	if cfg.RetentionDepth, err = wiring.ParseRetentionDepth(getenv("ENGINE_RETENTION_DEPTH"), cfg.ArcadeURL); err != nil {
+		return wiring.Config{}, err
 	}
 
 	// A13/S4: ADMIN_API_TOKEN is the optional service bearer on the identity-bearing admin routes (beside issuer-signed
