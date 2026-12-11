@@ -165,8 +165,9 @@ A transaction is only **admitted** to the overlay if it passes, in order
    `+amount` to that asset's authorized supply delta; `redeem` credits
    `-amount` (so partial burns satisfy conservation).
 3. **FT key-linkage verification** — each FT output must carry a valid
-   off-chain key-linkage proof binding it to a controlling identity key
-   (`verifyKeyLinkage` against the verifier wallet).
+   off-chain key-linkage reveal for a declared counterparty identity key
+   (`verifyKeyLinkage` against the verifier wallet; the counterparty is
+   declared by the sender, not proven to control the output).
 4. **Conservation** — per asset: `out == in + authorizedIssuance`. A plain
    peer transfer has zero issuance, so outputs must exactly equal inputs.
    Minting only balances because the issuer's authorized `+amount` is present.
@@ -347,7 +348,7 @@ React + Vite. Wallet access via `WalletContext` (`wallet`, `messageBoxClient`,
 | `TreasurySection.tsx` | Issuer's own holdings of the asset: balance card + Send/Receive tabs (reuses the holder flows, asset-locked). |
 | `IssuerPanel.tsx` | Issue + Redeem (burn) cards — the top of the Operations section. |
 | `RegulatoryControls.tsx` | Per-asset: pause/unpause; freeze/unfreeze output; block/allow identity; set access mode; reissue from frozen output. Rest of Operations. |
-| `OverlayActivity.tsx` | Overlay-wide transaction feed (the Activity section): semantic per-tx summaries (issue / transfer A→B / self / redeem) with linkage-proof badges; cursor-paginated + virtualized. |
+| `OverlayActivity.tsx` | Overlay-wide transaction feed (the Activity section): semantic per-tx summaries (issue / transfer A→B / self / redeem) with declared-linkage badges; cursor-paginated + virtualized. |
 | `BankingMock.tsx` | Simulated per-asset bank feed: add incoming/outgoing transfers (localStorage-persisted, per-row delete), reconciliation view (bank balance vs net supply via the admin summary). |
 | `AuditLog.tsx` | Ordered admin-action history per asset — paged newest-first, virtualized rows, full-history CSV export. |
 
@@ -534,7 +535,7 @@ Express endpoints directly on `server.app`:
 - `GET /admin/activity?assetId=&limit=&before=` → the operator-oversight
   transaction feed (`overlay/src/activity.ts`): groups the append-only
   `mandalaLinkageRecords` by txid, decodes amounts from the engine's raw-tx
-  store, walks inputs back to their linkage-proven source outputs to identify
+  store, walks inputs back to their source outputs' declared counterparties to identify
   the sender, and classifies each tx by token conservation (`issue` /
   `transfer` / `self` / `redeem`). Cursor-paginated (`limit` clamped 1–500,
   inclusive `before` cursor; boundary-straddling tx groups are dropped whole
@@ -709,7 +710,7 @@ the demo's threat model accepts this for both.
   Activity / Banking; registration lives in the Overview top bar; the
   standalone Regulatory page merged into Operations.
 - **Activity feed shipped** (overlay `/admin/activity` + app page): overlay-wide
-  per-tx summaries with linkage-proven counterparties — the operator-oversight
+  per-tx summaries with sender-declared counterparties — the operator-oversight
   showcase.
 - **Scale pass shipped**: cursor/offset pagination on activity + admin history,
   server-side supply aggregation for KPIs, boot-time mongo indexes, and

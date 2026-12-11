@@ -12,7 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const asset = "abababababababababababababababababababababababababababababababab.0"
+const asset = "abababababababababababababababababababababababababababababababab_0"
 
 func requester(t *testing.T) (*sdk.ProtoWallet, string) {
 	t.Helper()

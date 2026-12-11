@@ -16,10 +16,10 @@ import './globals.css'
 // configured here: the identity-bearing /admin routes are signed per request
 // by the connected wallet (S4, @bsv/mandala adminRequest).
 //
-// S5 fail closed: a missing or malformed overlay identity key (or overlay /
-// MessageBox URL) configures nothing and hands the reason to WalletProvider,
-// which then never constructs a wallet, so no wallet flow can start against an
-// unknown overlay.
+// S5 fail closed: a missing or malformed overlay identity key, issuer identity
+// key, overlay URL or MessageBox URL configures nothing and hands the reason to
+// WalletProvider, which then never constructs a wallet, so no wallet flow can
+// start against an unknown overlay.
 //
 // No basket is configured: holder value lives in the wallet's BRC-207 per-asset
 // `p color` baskets and issuer outputs in the lib's fixed TREASURY_BASKET.
@@ -32,6 +32,7 @@ const env = import.meta.env
 const mandalaConfig = readMandalaConfig({
   VITE_OVERLAY_URL: env.VITE_OVERLAY_URL,
   VITE_OVERLAY_IDENTITY_KEY: env.VITE_OVERLAY_IDENTITY_KEY,
+  VITE_ISSUER_IDENTITY_KEY: env.VITE_ISSUER_IDENTITY_KEY,
   VITE_MESSAGEBOX_URL: env.VITE_MESSAGEBOX_URL
 })
 if (mandalaConfig.ok) {
@@ -44,7 +45,10 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <BrowserRouter>
       <QueryClientProvider client={queryClient}>
-        <WalletProvider configError={mandalaConfig.ok ? null : mandalaConfig.reason}>
+        <WalletProvider
+          configError={mandalaConfig.ok ? null : mandalaConfig.reason}
+          issuerIdentityKey={mandalaConfig.ok ? mandalaConfig.config.issuerIdentityKey : null}
+        >
           <App />
           <DevModeToggle />
           <Toaster richColors theme="system" position="top-right" />

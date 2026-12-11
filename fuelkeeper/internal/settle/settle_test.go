@@ -18,12 +18,15 @@ import (
 	sdk "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/stretchr/testify/require"
 
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk/primitives"
+
 	"github.com/sirdeggen/mandala/fuelkeeper/internal/fuel"
 	"github.com/sirdeggen/mandala/fuelkeeper/internal/store"
 	"github.com/sirdeggen/mandala/fuelkeeper/internal/token"
 )
 
-var assetID = strings.Repeat("cd", 32) + ".0"
+var assetID = strings.Repeat("cd", 32) + "_0"
 
 type clock struct{ t time.Time }
 
@@ -61,7 +64,7 @@ func feeScript(t *testing.T) []byte {
 	pkh := make([]byte, 20)
 	_, err := rand.Read(pkh)
 	require.NoError(t, err)
-	s, err := token.LockToken(assetID, 20, pkh)
+	s, err := token.LockValue(assetID, 20, pkh)
 	require.NoError(t, err)
 	return []byte(*s)
 }
@@ -88,7 +91,7 @@ func (e *env) draft(t *testing.T, requestID, requester string, firstIndex int, n
 		require.NoError(t, err)
 		require.True(t, ok)
 		pairs[i] = pair{fuel: r, fee: feeScript(t)}
-		commit[i] = store.CommitPair{Outpoint: r.Outpoint, FeeScript: hex.EncodeToString(pairs[i].fee), KeyID: "fee-" + r.Outpoint, FeeAmount: "20"}
+		commit[i] = store.CommitPair{Outpoint: r.Outpoint, FeeScript: hex.EncodeToString(pairs[i].fee), FeePrefix: "pre-" + r.Outpoint[:8], FeeSuffix: "suf-" + r.Outpoint[:8], FeeAmount: "20"}
 	}
 	_, err := e.st.Commit(e.ctx, requestID, commit, 600)
 	require.NoError(t, err)
@@ -129,10 +132,18 @@ func atomicOf(t *testing.T, tx *transaction.Transaction) []byte {
 	return b
 }
 
-type ci struct {
-	ProtocolID   []any  `json:"protocolID"`
-	KeyID        string `json:"keyID"`
-	Counterparty string `json:"counterparty"`
+// decodeReceipt decodes customInstructions strictly: exactly the five BRC-207 receipt members.
+func decodeReceipt(t *testing.T, s string) token.Receipt {
+	t.Helper()
+	dec := json.NewDecoder(strings.NewReader(s))
+	dec.DisallowUnknownFields()
+	var r token.Receipt
+	require.NoError(t, dec.Decode(&r))
+	var m map[string]any
+	require.NoError(t, json.Unmarshal([]byte(s), &m))
+	require.Len(t, m, 5, "receipt has exactly five members: %s", s)
+	require.Less(t, len(s), 1000, "BRC-100 customInstructions limit")
+	return r
 }
 
 func TestSettle_InternalizesEveryRowAndMarksSettled(t *testing.T) {
@@ -183,16 +194,27 @@ func TestSettle_InternalizesEveryRowAndMarksSettled(t *testing.T) {
 		require.Equal(t, "basket insertion", string(out.Protocol))
 		require.Nil(t, out.PaymentRemittance)
 		require.NotNil(t, out.InsertionRemittance)
-		require.Equal(t, "mandala-tokens", out.InsertionRemittance.Basket)
+		require.Equal(t, "p color "+strings.Repeat("cd", 32)+"v0", out.InsertionRemittance.Basket)
 		require.Equal(t, []string{"mandala", "fee", assetID}, out.InsertionRemittance.Tags)
-		var got ci
-		require.NoError(t, json.Unmarshal([]byte(out.InsertionRemittance.CustomInstructions), &got))
-		require.Equal(t, []any{float64(2), "p mandala token"}, got.ProtocolID)
-		require.Equal(t, "fee-"+row.Outpoint, got.KeyID)
-		require.Equal(t, requesters[i], got.Counterparty)
-		require.Equal(t, row.Requester, got.Counterparty)
-		require.True(t, strings.HasPrefix(out.InsertionRemittance.CustomInstructions, `{"protocolID":[2,"p mandala token"],"keyID":`),
-			"field order matches the lib: %s", out.InsertionRemittance.CustomInstructions)
+		got := decodeReceipt(t, out.InsertionRemittance.CustomInstructions)
+		require.Equal(t, token.Receipt{
+			Version: 1, AssetID: assetID,
+			DerivationPrefix: "pre-" + row.Outpoint[:8], DerivationSuffix: "suf-" + row.Outpoint[:8],
+			SenderIdentityKey: requesters[i],
+		}, got)
+		require.Equal(t, row.Requester, got.SenderIdentityKey)
+		// The real go-wallet-toolbox accepts this basket insertion (any
+		// non-empty basket under 300 bytes; tags likewise).
+		tags := make([]primitives.StringUnder300, len(out.InsertionRemittance.Tags))
+		for j, tg := range out.InsertionRemittance.Tags {
+			tags[j] = primitives.StringUnder300(tg)
+		}
+		instr := out.InsertionRemittance.CustomInstructions
+		require.NoError(t, (&wdk.BasketInsertion{
+			Basket:             primitives.StringUnder300(out.InsertionRemittance.Basket),
+			CustomInstructions: &instr,
+			Tags:               tags,
+		}).Validate())
 	}
 
 	after, err := e.st.ByTxid(e.ctx, txid)

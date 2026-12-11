@@ -6,7 +6,7 @@ export const overlayActivityKey = (assetId: string) =>
   ['overlay-activity', assetId] as const
 
 /**
- * Overlay-wide transaction feed (linkage-proven counterparties) for one
+ * Overlay-wide transaction feed (sender-declared counterparties) for one
  * asset — infinite cursor pagination so thousands of transactions stream in
  * pages instead of one unbounded response.
  */

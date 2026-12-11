@@ -2,7 +2,7 @@
  * Client for the overlay's /admin/activity endpoint — the operator-oversight
  * transaction feed. Each entry is a semantic summary (sender → recipient, net
  * units moved) derived by the overlay from its append-only key-linkage
- * records (identities proven via revealSpecificKeyLinkage at submission) and
+ * records (identities declared via revealSpecificKeyLinkage at submission) and
  * the engine's raw-tx store. See overlay/src/activity.ts.
  */
 import { OVERLAY_URL, OVERLAY_URL_UNSET } from './constants.js'

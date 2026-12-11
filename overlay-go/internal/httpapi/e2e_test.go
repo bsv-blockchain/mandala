@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -34,6 +35,7 @@ const (
 	e2eNode      = "mandala3_test_e2e"
 	e2eAllowNode = "mandala3_test_e2e_allow"
 	e2eColorNode = "mandala3_test_e2e_color"
+	e2eKYCNode   = "mandala3_test_e2e_kyc"
 )
 
 type e2eOverlay struct {
@@ -871,4 +873,51 @@ func e2eAtomicSubject(t *testing.T, beef []byte) string {
 		t.Fatalf("not AtomicBEEF: %v", err)
 	}
 	return txid.String()
+}
+
+// e2eKYCAction spends the registry authority at src:0 into the next one, committing to one admin action.
+func e2eKYCAction(t *testing.T, src *mandalatest.Built, registryID string, d mandala.AdminDetails) *mandalatest.Built {
+	t.Helper()
+	details, err := mandala.EncodeAdminDetails(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return mandalatest.Build(t, []mandalatest.In{{Src: src, Vout: 0}}, []mandalatest.Out{{Owner: mandalatest.Issuer,
+		Prover: mandalatest.Issuer, TokenID: registryID, Payload: mandalatest.AdmPayload(sha256.Sum256(details)),
+		HasPayload: true, Details: details}}, nil)
+}
+
+// The overlay key is not a trusted issuer, so under an active KYC registry it gets no membership exemption: through
+// the production wiring, a transfer to the overlay identity is refused until the registry admits that identity.
+func TestE2EOverlayKeyIsNotMembershipExempt(t *testing.T) {
+	e2eDB(t, e2eKYCNode)
+	o := e2eBoot(t, e2eKYCNode, nil, false)
+	I, H, O := mandalatest.Issuer, mandalatest.Holder, mandalatest.Overlay
+
+	reg := mandalatest.Build(t, nil, []mandalatest.Out{{Owner: I, Prover: I,
+		Payload: mandalatest.DeployPayload("KYC", 0, "Mandala registry"), HasPayload: true}}, &I)
+	e2eAdmit(t, o, reg, mandala.KYCTopic)
+	regID := brc162.DeployTokenID(reg.Txid, 0)
+	admitH := e2eKYCAction(t, reg, regID, mandala.AdminDetails{Kind: "admitIdentity", IdentityKey: H.Identity})
+	e2eAdmit(t, o, admitH, mandala.KYCTopic)
+
+	dep := mandalatest.Deploy(t, I, "USD")
+	tm := mandala.TokenTopicOfTxid(dep.Txid)
+	e2eAdmit(t, o, dep, mandala.MandalaTopic, tm)
+	iss := mandalatest.Issue(t, dep, 0, I, H, 100)
+	e2eAdmit(t, o, iss, tm)
+
+	code, body := e2eSubmit(t, o, mandalatest.Transfer(t, iss, 1, O, 40), tm)
+	var e struct {
+		Code        string `json:"code"`
+		Description string `json:"description"`
+	}
+	if err := json.Unmarshal(body, &e); code != 409 || err != nil || e.Code != "ERR_MEMBERSHIP" ||
+		!strings.Contains(e.Description, O.Identity) {
+		t.Fatalf("transfer to the non-admitted overlay key: %d %s, want 409 ERR_MEMBERSHIP naming it", code, body)
+	}
+
+	// Control: once the registry admits the overlay identity, a transfer to it is admitted.
+	e2eAdmit(t, o, e2eKYCAction(t, admitH, regID, mandala.AdminDetails{Kind: "admitIdentity", IdentityKey: O.Identity}), mandala.KYCTopic)
+	e2eAdmit(t, o, mandalatest.Transfer(t, iss, 1, O, 41), tm)
 }

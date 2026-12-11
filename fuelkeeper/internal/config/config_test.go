@@ -16,7 +16,7 @@ func minimal() map[string]string {
 		"FK_API_KEY":        "0123456789abcdef0123456789abcdef",
 		"FK_STORAGE_CONFIG": "/etc/fk/infra.yaml",
 		"FK_NETWORK":        "test",
-		"FUEL_ASSET_IDS":    "abababababababababababababababababababababababababababababababab.0",
+		"FUEL_ASSET_IDS":    "abababababababababababababababababababababababababababababababab_0",
 	}
 }
 
@@ -40,9 +40,9 @@ func TestLoad_DefaultsAndRequired(t *testing.T) {
 	require.Equal(t, "fuel", cfg.PoolBasket)
 	require.Equal(t, "reserve", cfg.ReserveBasket)
 	require.Equal(t, uint64(100), cfg.PoolTarget)
-	require.Equal(t, []string{"abababababababababababababababababababababababababababababababab.0"}, cfg.AssetIDs)
-	require.True(t, cfg.AllowsAsset("abababababababababababababababababababababababababababababababab.0"))
-	require.False(t, cfg.AllowsAsset("cd.0"))
+	require.Equal(t, []string{"abababababababababababababababababababababababababababababababab_0"}, cfg.AssetIDs)
+	require.True(t, cfg.AllowsAsset("abababababababababababababababababababababababababababababababab_0"))
+	require.False(t, cfg.AllowsAsset("cd_0"))
 }
 
 func TestLoad_Rejects(t *testing.T) {
@@ -79,7 +79,7 @@ func TestLoad_EmptyAllowlistIsAllowed(t *testing.T) {
 	cfg, err := Load(env(m))
 	require.NoError(t, err)
 	require.Empty(t, cfg.AssetIDs)
-	require.False(t, cfg.AllowsAsset("abababababababababababababababababababababababababababababababab.0"))
+	require.False(t, cfg.AllowsAsset("abababababababababababababababababababababababababababababababab_0"))
 }
 
 func TestLoad_OverlayURLWithAdminToken(t *testing.T) {

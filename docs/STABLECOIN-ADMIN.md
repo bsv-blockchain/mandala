@@ -52,6 +52,16 @@ recipients. Reject if any key is in `blockedIdentities`. The issuer's own
 identity key is always authorized. Admin actions (issue/recover/reissue) are
 exempt — the issuer can still reissue a frozen coin to a blocked rightful owner.
 
+**Denylist mode alone is advisory.** The identity keys come from each output's
+key linkage, and the counterparty there is **declared by the sender, not
+proven**: the overlay checks only that the sender knows a linkage L with
+C + L·G = output key (the SDK reveals specific linkage with ProofType 0). A
+sender can declare an unlisted C′ = K − L·G for a key K the blocked holder
+controls, so the holder still receives, and can later spend under C′. To make
+the block hold, run allowlist mode, or keep KYC membership on (an active
+`tm_mandala_kyc` registry; membership then refuses any declared identity the
+registry has not admitted). The same applies to the sanctions list (§5).
+
 ---
 
 ### allowIdentity / unallowIdentity
@@ -76,6 +86,12 @@ which list the overlay enforces for peer transfers.
 
 **Default.** `'denylist'` (open transfers, only explicitly blocked identities
 are rejected). Switching to `'allowlist'` inverts the model to closed-loop.
+
+**For enforceable controls** run `'allowlist'` mode, or keep the KYC registry
+active so membership applies. Allowlist mode and membership both require every
+declared counterparty to be an identity the issuer admitted, and a coin
+declared to an admitted identity is spendable only with that identity's key. A
+denylist without KYC membership is advisory (see blockIdentity above).
 
 ---
 
@@ -166,6 +182,32 @@ issuer override exists for sanctions: you cannot reissue or recover to a
 sanctioned key. Access-mode screening (§2 gate 3) is a distinct check that
 applies only to peer transfers and exempts admin actions. Do not conflate the two.
 
+The overlay reads the list from `SANCTIONS_LIST_FILE`: a JSON array of
+compressed identity keys (`[]` lists nobody; keys are lowercased and repeats
+collapse, but any entry that is not a valid compressed key fails the file).
+Screening runs on token and registry submits (`tm_color_*`, `tm_mandala`);
+`tm_mandala_kyc` submits are not screened, since admitting or revoking an
+identity moves no value.
+
+Replace the file by atomic rename (write a temp file in the same directory,
+then rename it over the list); the overlay picks up the change on the next
+submit, no restart. In a container, mount the directory that holds the list:
+a single-file bind mount pins the old inode and never sees the rename. In
+Kubernetes use a ConfigMap or Secret volume without `subPath`; the change
+lands after the kubelet sync delay (up to a minute or two).
+
+It fails closed: while the file is missing or malformed, every token or
+registry submit that reaches the sanctions screen answers 503
+`ERR_UNAVAILABLE` (retryable), never "not sanctioned". Refusals from earlier
+checks keep their own codes, and a replay of an already-applied transaction
+still answers 200. The overlay logs each change of the list's state once (the
+key count, or the cause), and `/health/ready` reports `mandala-sanctions-list`
+as degraded until the file is fixed. `NETWORK=main` refuses to boot without
+the file unless `SANCTIONS_DISABLED=true` is set explicitly. The screen sees the identity each
+output declares (see §2 on declared counterparties), so a listed holder can
+still be paid under a fresh identity unless KYC membership or allowlist mode is
+on.
+
 ---
 
 ## 6. Audit log and proof verification
@@ -202,8 +244,8 @@ To independently verify an audit-log row:
 1. **Re-derive the expected admin pubKeyHash.**
    - Take `canonicalDetailsJson` from the CSV row.
    - Compute `sha256(canonicalDetailsJson)` — this must equal `commitment`.
-   - Use `commitment` as `keyID` and call `getPublicKey({ protocolID: [2, 'mandala admin'], keyID: commitment, counterparty: 'self' })` on the issuer's overlay wallet (or the public key the overlay was initialised with). Hash the result with `hash160` → `expectedPubKeyHash`.
-   - Fetch the tx by `txid` and decode `outputs[outputIndex]` as a `MandalaAdmin` script. Compare its `pubKeyHash` against `expectedPubKeyHash`. A match proves this output was produced by the legitimate overlay/issuer key for exactly these action parameters.
+   - Use `commitment` as `keyID` and call `getPublicKey({ protocolID: [2, 'mandala admin'], keyID: commitment, counterparty: <issuer identity key> })` on the issuer's wallet (the wallet whose identity key is in the overlay's `MANDALA_ISSUER_KEYS`; lib `lockIssuerToken` passes the issuer's own identity key as counterparty, which derives the same key as `'self'`). Hash the result with `hash160` → `expectedPubKeyHash`. The overlay's key plays no part: it only verifies the linkage the issuer reveals and signs the admission.
+   - Fetch the tx by `txid` and decode `outputs[outputIndex]` as a `MandalaAdmin` script. Compare its `pubKeyHash` against `expectedPubKeyHash`. A match proves this output was produced by the issuer key for exactly these action parameters.
 
 2. **Verify the auth-chain order.**
    - Follow `priorOutpoint` from row to row. Each row's admin output (`txid.outputIndex`) should equal the next row's `priorOutpoint`. Gaps indicate a missing row; forks indicate a branch (should not occur under normal operation).

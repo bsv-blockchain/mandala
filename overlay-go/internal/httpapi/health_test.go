@@ -83,6 +83,35 @@ func TestHealthReady_ReadinessBodies(t *testing.T) {
 	}
 }
 
+// The sanctions-list check degrades readiness like the owner index (200, listed by name); with both degraded, both
+// are listed, owner index first.
+func TestHealthReady_SanctionsListCheck(t *testing.T) {
+	ok := func() (string, string) { return "ok", "" }
+	owner := func() (string, string) { return "degraded", "owner index not yet reconciled" }
+	list := func() (string, string) { return "degraded", "sanctions list malformed" }
+	cases := []struct {
+		name         string
+		owner, lists Readiness
+		body         string
+	}{
+		{"list ok", ok, ok, `{"status":"ok"}`},
+		{"list degraded", ok, list,
+			`{"status":"degraded","checks":[{"name":"mandala-sanctions-list","status":"degraded","message":"sanctions list malformed"}]}`},
+		{"both degraded", owner, list,
+			`{"status":"degraded","checks":[{"name":"mandala-owner-index","status":"degraded","message":"owner index not yet reconciled"},` +
+				`{"name":"mandala-sanctions-list","status":"degraded","message":"sanctions list malformed"}]}`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			app := newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithReadiness(c.owner), WithSanctionsReadiness(c.lists))
+			resp := doRequest(t, app, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
+			if got := strings.TrimSpace(string(readRawBody(t, resp))); resp.StatusCode != 200 || got != c.body {
+				t.Fatalf("%d %s, want 200 %s", resp.StatusCode, got, c.body)
+			}
+		})
+	}
+}
+
 // New(app) wires the owner index into /health/ready: degraded until the boot run, ok after Start.
 func TestHealthReady_FollowsTheOwnerIndex(t *testing.T) {
 	f := newFlowApp(t, "mandala3_test_httpapi_health")
