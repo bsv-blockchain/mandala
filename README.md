@@ -292,19 +292,28 @@ MONGO_INITDB_ROOT_PASSWORD=<openssl rand -hex 24>   # admin only
 MONGO_OVERLAY_USERNAME=mandala                      # compose builds MONGO_URL from these two;
 MONGO_OVERLAY_PASSWORD=<openssl rand -hex 24>       # only A-Z a-z 0-9 . _ ~ - allowed
 MONGO_URL=mongodb://mongodb:27017/mandala           # read only outside compose
-NETWORK=test                # or main
+NETWORK=test                # or main (main requires ARCADE_URL and ARCADE_CALLBACK_TOKEN)
 MANDALA_ISSUER_KEYS='["<issuer wallet identity key>"]'   # must not contain the overlay's own key on main
 # Required on main (or SANCTIONS_DISABLED=true): JSON array of sanctioned identity keys
 # SANCTIONS_LIST_FILE=/etc/mandala/sanctions/sanctions.json   # mount the directory; see overlay-go/README.md
-# Optional — makes the overlay a full network participant (broadcast + SPV):
+# Optional on test, required on main — makes the overlay a full network participant (broadcast + SPV):
 # ARCADE_URL=<arcade host>
 # ARCADE_API_KEY=<key>
-# ARCADE_CALLBACK_TOKEN=<required with ARCADE_URL; /arc-ingest is not mounted without it>
+# ARCADE_CALLBACK_TOKEN=<at least 32 bytes; /arc-ingest is not mounted without it>
 # CHAINTRACKS_URL=<defaults to $ARCADE_URL/chaintracks>
 ```
 
 Without `ARCADE_URL` the overlay validates scripts only and the wallet is the
-sole broadcaster (local development mode).
+sole broadcaster (local development mode). `NETWORK=main` refuses to boot
+without it or without a callback token.
+
+**Behind an ingress or load balancer**, also set `TRUSTED_PROXY_HEADER` (e.g.
+`X-Real-IP`) and `TRUSTED_PROXIES` (the proxy's addresses or CIDR). Without them
+the overlay's per-client rate limits key on the proxy's address, so every client
+shares one budget and one client can lock out the rest; it logs a `WARNING` at
+boot and on the first request from a private address. Raise or disable
+`HTTP_MAX_CONNS_PER_IP` (default 64) if the proxy keeps more upstream
+connections than that. See `overlay-go/.env.example`.
 
 ### App (`app/.env`)
 

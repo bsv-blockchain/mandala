@@ -310,7 +310,7 @@ func TestSubmit_ProvisionalWriteFailureIs503AndSkipsSubmit(t *testing.T) {
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503", resp.StatusCode)
 	}
-	if body := decodeJSON(t, resp); body["code"] != CodeUnavailable || body["description"] != "provisional admission record write failed: mongo down" {
+	if body := decodeJSON(t, resp); body["code"] != CodeUnavailable || body["description"] != "provisional admission record write failed" {
 		t.Fatalf("body = %v", body)
 	}
 	if stub.gotCtx != nil {
@@ -328,7 +328,7 @@ func TestSubmit_FinalizeWriteFailureIs503(t *testing.T) {
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503 rather than a σI the overlay has no record of", resp.StatusCode)
 	}
-	if body := decodeJSON(t, resp); body["description"] != "admission record write failed: mongo down" {
+	if body := decodeJSON(t, resp); body["description"] != "admission record write failed" {
 		t.Fatalf("body = %v", body)
 	}
 }
@@ -460,7 +460,7 @@ func TestSubmit_DupeGateRaceAnswersFromTheReReadProof(t *testing.T) {
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503", resp.StatusCode)
 	}
-	if body := decodeJSON(t, resp); body["code"] != CodeUnavailable || body["description"] != "applied-transaction lookup failed: mongo down" {
+	if body := decodeJSON(t, resp); body["code"] != CodeUnavailable || body["description"] != "applied-transaction lookup failed" {
 		t.Fatalf("body = %v", body)
 	}
 	if len(rec.recorded) != 0 {
@@ -478,7 +478,7 @@ func TestSubmit_ReplayFinalizeFailureIs503(t *testing.T) {
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503", resp.StatusCode)
 	}
-	if body := decodeJSON(t, resp); body["description"] != "admission record write failed: mongo down" {
+	if body := decodeJSON(t, resp); body["description"] != "admission record write failed" {
 		t.Fatalf("body = %v", body)
 	}
 }
@@ -536,7 +536,7 @@ func TestSubmit_RecordAndProofFaultsAre503(t *testing.T) {
 	stub := &stubSubmitter{}
 	app := newServer(stub, nil, nil, nil, WithAdmissionStore(&stubAdmissionStore{getErr: errors.New("mongo down")}, nil))
 	resp := doRequest(t, app, submitBeefReq(beef))
-	if body := decodeJSON(t, resp); resp.StatusCode != 503 || body["description"] != "admission record lookup failed: mongo down" {
+	if body := decodeJSON(t, resp); resp.StatusCode != 503 || body["description"] != "admission record lookup failed" {
 		t.Fatalf("record fault: %d %v", resp.StatusCode, body)
 	}
 	failing := func(context.Context, string) (map[string][]uint32, error) {
@@ -544,7 +544,7 @@ func TestSubmit_RecordAndProofFaultsAre503(t *testing.T) {
 	}
 	app = newServer(stub, nil, nil, nil, WithAdmissionStore(&stubAdmissionStore{}, failing))
 	resp = doRequest(t, app, submitBeefReq(beef))
-	if body := decodeJSON(t, resp); resp.StatusCode != 503 || body["description"] != "applied-transaction lookup failed: engine store down" {
+	if body := decodeJSON(t, resp); resp.StatusCode != 503 || body["description"] != "applied-transaction lookup failed" {
 		t.Fatalf("proof fault: %d %v", resp.StatusCode, body)
 	}
 	if stub.gotCtx != nil {

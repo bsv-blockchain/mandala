@@ -181,7 +181,7 @@ func TestLookup_EngineError(t *testing.T) {
 	}
 	body := decodeJSON(t, resp)
 	if body["status"] != "error" || body["code"] != "ERR_UNAVAILABLE" || body["retryable"] != true ||
-		body["message"] != "lookup unavailable: ls_mandala: boom" {
+		body["message"] != "lookup unavailable: ls_mandala" {
 		t.Fatalf("body = %v", body)
 	}
 }
@@ -275,7 +275,7 @@ func TestLookupStoreFaultIs503(t *testing.T) {
 	}
 	body := decodeJSON(t, resp)
 	if body["status"] != "error" || body["code"] != "ERR_UNAVAILABLE" || body["retryable"] != true ||
-		body["description"] != "lookup unavailable: x" || body["message"] != "lookup unavailable: x" {
+		body["description"] != "lookup unavailable: ls_mandala" || body["message"] != "lookup unavailable: ls_mandala" {
 		t.Fatalf("body = %v", body)
 	}
 	stub.err = fmt.Errorf("ls_x: %w", mandala.NewLookupQueryError("Invalid lookup query: x"))
@@ -327,7 +327,7 @@ func TestLookupEngineHydrationFaultIs503(t *testing.T) {
 	}
 	body := decodeJSON(t, resp)
 	if body["status"] != "error" || body["code"] != "ERR_UNAVAILABLE" || body["retryable"] != true ||
-		body["message"] != "lookup unavailable: ls_color_"+id+": "+errHydrationDown.Error() {
+		body["message"] != "lookup unavailable: ls_color_"+id {
 		t.Fatalf("body = %v", body)
 	}
 	resp = doRequest(t, app, lookupRequest(`{"service":"ls_nope","query":{}}`))

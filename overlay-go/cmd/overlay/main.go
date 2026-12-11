@@ -32,6 +32,9 @@ const shutdownTimeout = 10 * time.Second
 // defaultPort keeps the historical :8080 when PORT is unset (V-8).
 const defaultPort = "8080"
 
+// minArcadeCallbackTokenBytes is the shortest ARCADE_CALLBACK_TOKEN accepted with Arcade on (the TS overlay's floor).
+const minArcadeCallbackTokenBytes = 32
+
 func main() {
 	if err := run(); err != nil {
 		log.Fatal(err)
@@ -55,6 +58,20 @@ func run() error {
 	}
 	if warn != "" {
 		log.Print(warn)
+	}
+
+	limits, err := httpapi.LimitsFromEnv(os.Getenv)
+	if err != nil {
+		return err
+	}
+	clientKey := "the TCP peer address"
+	if limits.ProxyHeader != "" {
+		clientKey = fmt.Sprintf("%s from %v", limits.ProxyHeader, limits.TrustedProxies)
+	}
+	log.Printf("mandala overlay-go: http body limit %d bytes, %d connections (%d per IP), request timeout %s, rate limits submit %d/min lookup %d/min admin %d/min per client keyed on %s",
+		limits.BodyLimit, limits.MaxConnections, limits.MaxConnsPerIP, limits.RequestTimeout, limits.SubmitPerMinute, limits.LookupPerMinute, limits.AdminPerMinute, clientKey)
+	if w := limits.ProxyWarning(); w != "" {
+		log.Print("mandala overlay-go: " + w)
 	}
 
 	// S4: the identity-bearing admin routes fail closed. They take a wallet-signed request from a MANDALA_ISSUER_KEYS
@@ -115,7 +132,7 @@ func run() error {
 		cfg.NodeName, cfg.Network, arcadeState, app.Mongo.Name(), priv.PubKey().ToDERHex(), len(app.Tokens.Registered()), port,
 	)
 
-	fiberApp := httpapi.New(app)
+	fiberApp := httpapi.New(app, httpapi.WithLimits(limits))
 
 	serverErr := make(chan error, 1)
 	go func() {
@@ -170,6 +187,7 @@ func requireEnv(getenv envLookup, name string) (string, error) {
 // parseIssuerKeys errors byte for byte), MANDALA_TOKEN_ALLOWLIST (optional; unset or blank follows every token,
 // [] hosts none), then the optional Arcade, Chaintracks, ENGINE_RETENTION_DEPTH (wiring.ParseRetentionDepth) and admin
 // variables (wiring.Build applies their defaults), then SANCTIONS_DISABLED and SANCTIONS_LIST_FILE (loadSanctions).
+// NETWORK=main requires ARCADE_URL and ARCADE_CALLBACK_TOKEN; a set token must be at least 32 bytes when Arcade is on (S5).
 func loadConfig(getenv envLookup) (wiring.Config, error) {
 	var cfg wiring.Config
 
@@ -229,6 +247,19 @@ func loadConfig(getenv envLookup) (wiring.Config, error) {
 	}
 	if cfg.RetentionDepth, err = wiring.ParseRetentionDepth(getenv("ENGINE_RETENTION_DEPTH"), cfg.ArcadeURL); err != nil {
 		return wiring.Config{}, err
+	}
+	// S5: without Arcade the tracker is scripts-only (every merkle root accepted) and nothing is broadcast, and
+	// without a callback token proofs and terminal statuses are never ingested, so main refuses both. A set token
+	// gates eviction on /arc-ingest and must not be guessable; on test an unset one keeps the unmounted route and the
+	// boot log line.
+	if cfg.Network == "main" && cfg.ArcadeURL == "" {
+		return wiring.Config{}, fmt.Errorf("NETWORK=main requires ARCADE_URL: without Arcade every merkle root is accepted and nothing is broadcast")
+	}
+	if cfg.Network == "main" && cfg.ArcadeCallbackToken == "" {
+		return wiring.Config{}, fmt.Errorf("NETWORK=main requires ARCADE_CALLBACK_TOKEN (at least %d bytes): without it /arc-ingest is not mounted, so proofs are never ingested and terminal transactions never evicted", minArcadeCallbackTokenBytes)
+	}
+	if cfg.ArcadeURL != "" && cfg.ArcadeCallbackToken != "" && len(cfg.ArcadeCallbackToken) < minArcadeCallbackTokenBytes {
+		return wiring.Config{}, fmt.Errorf("ARCADE_CALLBACK_TOKEN must be at least %d bytes, got %d", minArcadeCallbackTokenBytes, len(cfg.ArcadeCallbackToken))
 	}
 
 	// A13/S4: ADMIN_API_TOKEN is the optional service bearer on the identity-bearing admin routes (beside issuer-signed

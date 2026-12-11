@@ -76,8 +76,8 @@ silent 0 or a truncated value.
 
 | Route | Access | Notes |
 |---|---|---|
-| `POST /submit` | public | Holds a maintenance-gate slot; pairing rule and deploy hook; typed verdicts; an unhosted topic answers 400 `unknown-topic: <name>`. |
-| `POST /lookup` | public | Outputs only, each item with its `txid` (read from the AtomicBEEF header). `ls_color_<assetId>` takes the Mandala keys (`metadataTokenId`, `authoritiesTokenId`, `tokenId`, `txid` + `outputIndex`) and the `color-spendability` / `color-admission` queries (`version` 1, 1-1000 unique lowercase `<txid>.<vout>` outpoints). An invalid or unsupported query, or an unknown service (`unknown-topic`), answers 400 (final); any other lookup error, a store fault or an engine fault while hydrating the answer on any lookup service, answers 503 `ERR_UNAVAILABLE` (retryable). |
+| `POST /submit` | public | Rate limited per client; holds a maintenance-gate slot; pairing rule and deploy hook; typed verdicts; an unhosted topic answers 400 `unknown-topic: <name>`. |
+| `POST /lookup` | public | Rate limited per client. Outputs only, each item with its `txid` (read from the AtomicBEEF header). `ls_color_<assetId>` takes the Mandala keys (`metadataTokenId`, `authoritiesTokenId`, `tokenId`, `txid` + `outputIndex`) and the `color-spendability` / `color-admission` queries (`version` 1, 1-1000 unique lowercase `<txid>.<vout>` outpoints). An invalid or unsupported query, or an unknown service (`unknown-topic`), answers 400 (final); any other lookup error, a store fault or an engine fault while hydrating the answer on any lookup service, answers 503 `ERR_UNAVAILABLE` (retryable). |
 | `GET /admin/tokens?limit&skip` | public | The registry list with a `hosted` flag (`limit` 1–100, `skip` 0–100000). |
 | `GET /admin/authorities/:tokenId`, `/admin/asset-state/:tokenId`, `/admin/admin-history/:tokenId`, `/admin/admin-history-page/:tokenId?limit&offset`, `/admin/admin-summary/:tokenId` | public | 400 `invalid tokenId`; 404 `token not hosted`. |
 | `GET /admin/authorities/beef/:txid?vout=` | public | Served only from a `tm_color_<assetId>` copy. |
@@ -86,12 +86,14 @@ silent 0 or a truncated value.
 | `POST /arc-ingest` | Arcade callback token | Mounted only with Arcade and a non-empty token. Never evicts directly: `REJECTED`/`INVALID`/`MALFORMED` is queued (200) and `DOUBLE_SPEND_ATTEMPTED`/`MINED_IN_STALE_BLOCK`/`*ORPHAN*` queued for a re-check (202; an orphan `extraInfo` makes a callback doubtful only when it carries no merkle path); a failed queue write answers 503. The eviction worker evicts only after two `REJECTED` reads of `GET $ARCADE_URL/tx/{txid}` at least `EVICTION_SETTLE_DELAY` apart, with the admitted descendants, and never a closure holding a stored merkle proof the chain tracker still accepts or a descendant Arcade reports mined; a descendant Arcade reports `SEEN` defers it. A terminal status for an already-evicted txid re-runs its eviction steps (the repair). See runbook, "Go eviction". A `MINED` report for an evicted txid logs an `ALERT`; nothing un-evicts automatically. |
 | `GET /health`, `/health/live`, `/health/ready` | public | Readiness includes the `mandala-owner-index` check. |
 
+A 5xx answer carries a fixed description (for example `admission record lookup failed`, `lookup unavailable: <service>`, `{"error":"internal error"}` on the admin routes); the underlying Mongo or driver error goes to the server log only. A `/submit` 503 still names its class: `transaction broadcast rejected: <Arcade code>: <Arcade text>`, `transaction broadcast outcome unknown; retry the same transaction` (inputs stay marked spent; the resubmit or Arcade's callback settles it), `invalid BEEF: …`, `transaction failed SPV verification`, or go-sdk's script/merkle-path text. 4xx verdict descriptions are unchanged. A panic answers 500 `ERR_UNAVAILABLE` and logs its stack.
+
 | Variable | Required | Meaning |
 |---|---|---|
 | `NODE_NAME` | yes | Database `<NODE_NAME>_lookup_services`. Use a fresh name (e.g. `mandala_1color`); never reuse `mandala`, `mandala162` or `mandala_q3`, and never drop an existing database. An old-format database fails closed on every amount read. |
 | `SERVER_PRIVATE_KEY` | yes, or `SERVER_PRIVATE_KEY_FILE` | The overlay key: decrypts linkage, signs the attested (`tm_color_*`) and σI v3 (`tm_mandala`) admission signatures; its identity key is the K every deploy `req` must name. It must not be an issuer key: with `NETWORK=main` boot fails when its identity key is in `MANDALA_ISSUER_KEYS`; with `NETWORK=test` boot logs a warning and continues. |
 | `SERVER_PRIVATE_KEY_FILE` | instead of `SERVER_PRIVATE_KEY` | Path to a file holding the hex overlay key (a mounted secret, so the key stays out of the environment). Surrounding whitespace is stripped. Setting both is a boot error. |
-| `HOSTING_URL`, `MONGO_URL`, `NETWORK` | yes | `NETWORK` is `main` or `test`; the `MONGO_URL` path is ignored. |
+| `HOSTING_URL`, `MONGO_URL`, `NETWORK` | yes | `NETWORK` is `main` or `test`; `main` refuses to boot without `ARCADE_URL` and a 32-byte-or-longer `ARCADE_CALLBACK_TOKEN`. The `MONGO_URL` path is ignored. |
 | `MONGO_INITDB_ROOT_*`, `MONGO_OVERLAY_*` | compose | `docker-compose.yml` requires all four: MongoDB runs with authentication and no host port; root is for administration, and `MONGO_URL` is built from the overlay user (readWrite on `<NODE_NAME>_lookup_services`). |
 | `MANDALA_ISSUER_KEYS` | yes | JSON array of trusted issuer identity keys. The issuer keys belong to the issuer's wallets, never to this overlay. |
 | `MANDALA_TOKEN_ALLOWLIST` | no | JSON array of deploy txids to host; unset follows every token, `[]` hosts none. |
@@ -100,6 +102,9 @@ silent 0 or a truncated value.
 | `PORT` | no | Listen port, default `8080`. |
 | `ARCADE_*`, `CHAINTRACKS_*`, `ADMIN_API_TOKEN`, `ADMIN_CORS_ORIGINS` | no | See `.env.example`. |
 | `ENGINE_RETENTION_DEPTH` | no | Off by default (blank or `0`). A block count of at least 100, and only with `ARCADE_URL` (the depth is counted from the Chaintracks tip): every 10 minutes the overlay deletes spent engine output documents whose own transaction and spender are both proven at least that deep. See "Engine storage". |
+| `HTTP_BODY_LIMIT_BYTES`, `HTTP_MAX_CONNECTIONS`, `HTTP_MAX_CONNS_PER_IP`, `HTTP_REQUEST_TIMEOUT` | no | Body cap (4 MiB), connection cap (512, 64 per peer) and the deadline of `/lookup`, `/admin/*` and a submit's gate wait (30s). Read/write/idle timeouts are fixed at 30s/30s/60s. See `.env.example`. |
+| `RATE_LIMIT_SUBMIT_PER_MINUTE`, `RATE_LIMIT_LOOKUP_PER_MINUTE`, `RATE_LIMIT_ADMIN_PER_MINUTE` | no | Per-client limits (120, 1200, 600; `0` disables); over them 429 `ERR_UNAVAILABLE`. |
+| `TRUSTED_PROXY_HEADER`, `TRUSTED_PROXIES` | **behind a proxy** | Off by default: the client is the TCP peer. Behind an ingress or load balancer set both, or every client shares the proxy's rate-limit budget (boot and first-request WARNING). |
 
 ## Engine storage
 

@@ -2,10 +2,14 @@ package httpapi
 
 import (
 	"errors"
+	"log"
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
+	"github.com/bsv-blockchain/go-sdk/spv"
+	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/gofiber/fiber/v2"
 
+	"github.com/sirdeggen/mandala/overlay-go/internal/arcade"
 	"github.com/sirdeggen/mandala/overlay-go/internal/mandala"
 )
 
@@ -78,6 +82,8 @@ type SubmitVerdict struct {
 	Topic       string
 	Typed       bool
 	Live        bool
+	// Cause is an untyped fault's error, for the server log only: the wire gets Description (S19).
+	Cause error
 }
 
 // Persistable is A1.3: a refusal becomes the transaction's recorded verdict (for this payload) only when a manager
@@ -90,7 +96,10 @@ func (s SubmitVerdict) Persistable() bool {
 
 // VerdictForSubmitError classifies an engine.Submit error. A typed manager refusal answers its row; an untyped one, or
 // a code outside the table, answers 400 ERR_SHAPE untyped (never persisted); the engine's unknown-topic answers 400
-// ERR_SHAPE untyped (TT §9); every other error is a dependency fault, 503 ERR_UNAVAILABLE.
+// ERR_SHAPE untyped (TT §9); every other error is 503 ERR_UNAVAILABLE (retryable, as it always was), with the error kept
+// in Cause for the log. The description names the class: an Arcade rejection with Arcade's code and text, an
+// outcome-unknown broadcast, an invalid BEEF, an SPV or script failure (the go-sdk text, which describes the client's
+// own transaction), an engine input error; only a store or driver fault gets the generic text (S19).
 func VerdictForSubmitError(err error) SubmitVerdict {
 	var rej *mandala.RejectError
 	if errors.As(err, &rej) {
@@ -102,7 +111,44 @@ func VerdictForSubmitError(err error) SubmitVerdict {
 	if errors.Is(err, engine.ErrUnknownTopic) {
 		return SubmitVerdict{Verdict: verdictShape, Description: unknownTopicDescription}
 	}
-	return SubmitVerdict{Verdict: verdictUnavailable, Description: err.Error()}
+	return SubmitVerdict{Verdict: verdictUnavailable, Description: faultDescription(err), Cause: err}
+}
+
+// genericFaultDescription is the only text a store or driver fault gets (S19).
+const genericFaultDescription = "service unavailable; retry"
+
+// faultDescription is the wire description of an untyped /submit error.
+func faultDescription(err error) string {
+	var bf *transaction.BroadcastFailure
+	if errors.As(err, &bf) {
+		if bf.Code == arcade.CodeOutcomeUnknown {
+			return "transaction broadcast outcome unknown; retry the same transaction"
+		}
+		return "transaction broadcast rejected: " + bf.Code + ": " + bf.Description
+	}
+	switch {
+	case errors.Is(err, engine.ErrInvalidBeef):
+		return "invalid BEEF"
+	case errors.Is(err, engine.ErrInvalidTransaction):
+		return "transaction failed SPV verification"
+	case errors.Is(err, spv.ErrScriptVerificationFailed), errors.Is(err, spv.ErrInvalidMerklePath),
+		errors.Is(err, spv.ErrMissingSourceTransaction), errors.Is(err, spv.ErrFeeTooLow):
+		return err.Error() // go-sdk's text about the submitted transaction, no server state
+	}
+	for _, sentinel := range []error{engine.ErrMissingInput, engine.ErrMissingOutput, engine.ErrInputSpent,
+		engine.ErrMissingDependencyTx, engine.ErrMissingBeef} {
+		if errors.Is(err, sentinel) {
+			return sentinel.Error()
+		}
+	}
+	return genericFaultDescription
+}
+
+// logCause logs a 5xx's cause server-side and returns the stable description the client gets instead (S19: a 5xx
+// never carries driver or engine text).
+func logCause(c *fiber.Ctx, description string, err error) string {
+	log.Printf("httpapi: %s %s: %s: %v", c.Method(), c.Path(), description, err)
+	return description
 }
 
 // verdictResponse writes the D §6.3 error body {status, code, retryable, description, message, spendTxid?}.

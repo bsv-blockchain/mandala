@@ -476,13 +476,13 @@ func TestDeployHookOutcomes(t *testing.T) {
 		{name: "allowlisted out: Ensure false; the pre-check refuses", admit: []uint32{0}, ensureResult: false,
 			wantStatus: 400, wantCode: "ERR_SHAPE", wantDesc: "unknown-topic: " + tm, wantPrecheck: 1, wantEnsure: []string{dep.Txid + "_0"}},
 		{name: "Ensure fails: 503", admit: []uint32{0}, ensureErr: errors.New("boom"),
-			wantStatus: 503, wantCode: "ERR_UNAVAILABLE", wantDesc: "token topic registration failed: boom", wantPrecheck: 1, wantEnsure: []string{dep.Txid + "_0"}},
+			wantStatus: 503, wantCode: "ERR_UNAVAILABLE", wantDesc: "token topic registration failed", wantPrecheck: 1, wantEnsure: []string{dep.Txid + "_0"}},
 		{name: "final registry refusal: answered and persisted by tm_mandala", preErr: authority,
 			wantStatus: 400, wantCode: "ERR_AUTHORITY", wantDesc: authority.Reason, wantPrecheck: 1, wantRefusal: true},
 		{name: "retryable registry refusal: answered, never persisted", preErr: untrusted,
 			wantStatus: 409, wantCode: "ERR_UNTRUSTED", wantDesc: untrusted.Reason, wantPrecheck: 1},
 		{name: "registry dependency fault: 503, never persisted", preErr: errors.New("registry storage down"),
-			wantStatus: 503, wantCode: "ERR_UNAVAILABLE", wantDesc: "registry storage down", wantPrecheck: 1},
+			wantStatus: 503, wantCode: "ERR_UNAVAILABLE", wantDesc: "service unavailable; retry", wantPrecheck: 1},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -875,7 +875,7 @@ func TestSubmitGateEnterFailureIs503(t *testing.T) {
 	f := newServer(sub, nil, nil, nil, WithSubmitGate(hookFailingGate{}))
 	dep := mandalatest.Deploy(t, mandalatest.Issuer, "USD")
 	code, body := hookSubmit(t, f, dep, "tm_probe")
-	hookRequireError(t, code, body, 503, "ERR_UNAVAILABLE", "maintenance gate unavailable: gate closed")
+	hookRequireError(t, code, body, 503, "ERR_UNAVAILABLE", "maintenance gate unavailable")
 	if !hookDecodeError(t, body).Retryable {
 		t.Fatal("a gate failure must be retryable")
 	}

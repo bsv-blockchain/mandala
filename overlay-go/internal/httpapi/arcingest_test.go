@@ -374,8 +374,10 @@ func TestArcIngestMissingTxidIsBadRequest(t *testing.T) {
 	}
 }
 
-func TestArcIngestHandlerErrorIsBadRequest(t *testing.T) {
-	h := &stubMerkleProofHandler{err: errors.New("boom")}
+// P2-9: a failure to apply a proof (a store fault, a lagging chain tracker) is retryable: 503 with a fixed text, so
+// Arcade re-delivers instead of dropping the proof, and the cause is logged, not sent.
+func TestArcIngestHandlerErrorIs503(t *testing.T) {
+	h := &stubMerkleProofHandler{err: errors.New("connection(mongodb:27017) closed")}
 	app := newArcIngestApp(h, "")
 
 	txid, err := chainhash.NewHashFromHex(sampleTxidHex)
@@ -388,8 +390,11 @@ func TestArcIngestHandlerErrorIsBadRequest(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 
 	resp := doRequest(t, app, req)
-	if resp.StatusCode != fiber.StatusBadRequest {
-		t.Fatalf("status = %d, want 400", resp.StatusCode)
+	if resp.StatusCode != fiber.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", resp.StatusCode)
+	}
+	if body := decodeJSON(t, resp); body["message"] != "failed to apply merkle proof" {
+		t.Fatalf("body = %v", body)
 	}
 }
 

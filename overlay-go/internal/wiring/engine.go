@@ -18,7 +18,6 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/sirdeggen/mandala/overlay-go/internal/arcade"
 	"github.com/sirdeggen/mandala/overlay-go/internal/enginestore"
@@ -187,7 +186,7 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		screening, sanctions = list, list
 	}
 
-	client, err := mongo.Connect(options.Client().ApplyURI(cfg.MongoURL))
+	client, err := mongo.Connect(mongoClientOptions(cfg.MongoURL))
 	if err != nil {
 		return nil, fmt.Errorf("wiring: mongo connect: %w", err)
 	}
