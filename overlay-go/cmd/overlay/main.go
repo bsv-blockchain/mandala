@@ -54,6 +54,15 @@ func run() error {
 		log.Print("mandala overlay-go: ARCADE_CALLBACK_TOKEN is not set — /arc-ingest will NOT be mounted, so merkle proofs and terminal transaction statuses from Arcade are ignored. Set ARCADE_CALLBACK_TOKEN.")
 	}
 
+	// PPROF_ADDR (optional, e.g. 127.0.0.1:6060) serves net/http/pprof on a separate listener for load tests.
+	pprofSrv, err := startPprof(os.Getenv("PPROF_ADDR"))
+	if err != nil {
+		return err
+	}
+	if pprofSrv != nil {
+		defer func() { _ = pprofSrv.Close() }()
+	}
+
 	app, err := wiring.Build(context.Background(), cfg)
 	if err != nil {
 		return fmt.Errorf("wiring.Build: %w", err)
