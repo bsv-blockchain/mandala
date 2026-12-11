@@ -933,3 +933,44 @@ func TestAppStartSweepsPhantomRowsAndRebuildsBalances(t *testing.T) {
 		t.Fatalf("readiness = %q %q", s, msg)
 	}
 }
+
+// Finding F10: Build's own step dependencies run their writes inside the section they are given (a fake section here
+// records where the writes happen): the sweep takes a phantom row inside it, the refold writes inside it.
+func TestBuildStepsWriteInsideTheirSections(t *testing.T) {
+	app := buildV3App(t, v3Config("mandala3_test_wiring_build_sections"))
+	ctx := context.Background()
+	tokenID := strings.Repeat("7", 64) + "_0"
+	phantom := strings.Repeat("9", 64)
+	if _, err := app.Store.StoreTokenIfAbsent(ctx, mandala.TokenRecord{Txid: phantom, OutputIndex: 0, TokenID: tokenID, Amount: amt(5),
+		IdentityKey: mandalatest.Holder.Identity, CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	entered := 0
+	section := func(ctx context.Context, fn func(context.Context) error) error {
+		entered++
+		return fn(ctx)
+	}
+	n, err := app.OwnerIndex.d.SweepOwnerIndex(ctx, tokenID, section)
+	if err != nil || n != 1 {
+		t.Fatalf("sweep = %d (%v), want 1", n, err)
+	}
+	if entered == 0 {
+		t.Fatal("Build's sweep took a row without entering its section")
+	}
+
+	raw, err := mandala.EncodeAdminDetails(mandala.AdminDetails{Kind: "pause"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.Store.AppendAdminHistory(ctx, mandala.AdminHistoryEntry{TokenID: tokenID, Txid: strings.Repeat("5", 64), Kind: "pause",
+		DetailsHex: fmt.Sprintf("%x", raw), Height: 1, AdmitSeq: 1, CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	entered = 0
+	if _, err := app.OwnerIndex.d.RefoldToken(ctx, tokenID, "", section); err != nil {
+		t.Fatal(err)
+	}
+	if entered == 0 {
+		t.Fatal("Build's refold wrote without entering its section")
+	}
+}

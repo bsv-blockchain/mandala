@@ -215,3 +215,28 @@ func TestLocksSections(t *testing.T) {
 		t.Fatalf("WithShared = %v, held after = %v", err, l.Held("Y"))
 	}
 }
+
+// Finding F10: every With* section hands fn a ctx that ends SectionTimeout after the section starts, so a hung step
+// stalls its keys for at most that long.
+func TestLocksSectionsCarryTheSectionDeadline(t *testing.T) {
+	l := NewLocks(time.Second)
+	check := func(name string) func(context.Context) error {
+		return func(ctx context.Context) error {
+			deadline, ok := ctx.Deadline()
+			if left := time.Until(deadline); !ok || left > SectionTimeout || left < SectionTimeout-10*time.Second {
+				t.Errorf("%s: deadline %v (set %v), want about %v from now", name, left, ok, SectionTimeout)
+			}
+			return nil
+		}
+	}
+	ctx := context.Background()
+	if err := l.WithShared(ctx, []string{"X"}, check("WithShared")); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.WithExclusive(ctx, []string{"X"}, check("WithExclusive")); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.WithQuiesce(ctx, check("WithQuiesce")); err != nil {
+		t.Fatal(err)
+	}
+}

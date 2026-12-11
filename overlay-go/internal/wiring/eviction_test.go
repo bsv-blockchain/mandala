@@ -703,3 +703,28 @@ func TestEvictionKeysCoverTheInputsOfAMemberWithoutASnapshot(t *testing.T) {
 		t.Fatal("the eviction of a member with unknown inputs did not run quiesced")
 	}
 }
+
+// Finding F7/F10: the eviction's work under the locks (the re-check of its closure and keys, the plan, the evictions)
+// runs under the SectionTimeout deadline, so a stalled read cannot hold its topics without bound.
+func TestEvictRunsUnderTheSectionDeadline(t *testing.T) {
+	app := evictionApp(t, "mandala3_test_eviction_deadline")
+	ctx := context.Background()
+	dep, topic := hostDeploy(t, app, "USD")
+	iss := mandalatest.Issue(t, dep, 0, mandalatest.Issuer, mandalatest.Holder, 100)
+	admitAsHost(t, app, iss, topic)
+	evict := evictTx(evictDeps{es: app.EngineStore, store: app.Store, locks: maintenance.NewLocks(5 * time.Second)})
+	planned := false
+	if _, err := evict(ctx, iss.Txid, nil, func(ctx context.Context, _ []string) error {
+		planned = true
+		deadline, ok := ctx.Deadline()
+		if left := time.Until(deadline); !ok || left > maintenance.SectionTimeout || left < maintenance.SectionTimeout-10*time.Second {
+			t.Errorf("plan ctx deadline %v (set %v), want about %v", left, ok, maintenance.SectionTimeout)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !planned {
+		t.Fatal("the plan did not run")
+	}
+}
