@@ -20,6 +20,7 @@ import { withIntent } from './txJournal.js'
 import { tryWithLock } from './webLocks.js'
 import { BusyError } from './singleFlight.js'
 import { runAuthorityTx, runDeployTx } from './authority.js'
+import { listAllOutputs } from './walletPaging.js'
 
 // ---------------------------------------------------------------------------
 // Register: ONE tx, ONE output that both carries the public metadata blob and
@@ -144,8 +145,9 @@ export interface IssueParams {
   /** Exact base units, 1..2^64-1. */
   amount: bigint
   /**
-   * sha256 hex of the off-chain deposit record backing this issuance,
-   * committed on-chain as `bankRef` (32 bytes). Omitted when empty.
+   * Digest of the off-chain deposit record backing this issuance
+   * (`bankRefDigest`: an issuer-keyed HMAC, 64 hex), committed on-chain as
+   * `bankRef` (32 bytes). Omitted when empty.
    */
   depositHash?: string
 }
@@ -165,7 +167,7 @@ export async function issueTokens (p: IssueParams): Promise<IssuerOpResult> {
     const counterparty = identityKey
     const issueDetails: MandalaActionDetails = withBankRef({ kind: 'issue' as const }, depositHash)
 
-    const listResult = await wallet.listOutputs({ basket: TREASURY_BASKET, include: 'entire transactions', limit: 1000 })
+    const listResult = await listAllOutputs(wallet, { basket: TREASURY_BASKET, include: 'entire transactions' })
     if (listResult.BEEF == null) throw new Error('listOutputs returned no BEEF')
     assertSpendablePrior(asset.authOutpoint, listResult.outputs.map(o => o.outpoint))
 

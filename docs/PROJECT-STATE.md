@@ -165,8 +165,9 @@ A transaction is only **admitted** to the overlay if it passes, in order
    `+amount` to that asset's authorized supply delta; `redeem` credits
    `-amount` (so partial burns satisfy conservation).
 3. **FT key-linkage verification** — each FT output must carry a valid
-   off-chain key-linkage proof binding it to a controlling identity key
-   (`verifyKeyLinkage` against the verifier wallet).
+   off-chain key-linkage reveal for a declared counterparty identity key
+   (`verifyKeyLinkage` against the verifier wallet; the counterparty is
+   declared by the sender, not proven to control the output).
 4. **Conservation** — per asset: `out == in + authorizedIssuance`. A plain
    peer transfer has zero issuance, so outputs must exactly equal inputs.
    Minting only balances because the issuer's authorized `+amount` is present.
@@ -347,7 +348,7 @@ React + Vite. Wallet access via `WalletContext` (`wallet`, `messageBoxClient`,
 | `TreasurySection.tsx` | Issuer's own holdings of the asset: balance card + Send/Receive tabs (reuses the holder flows, asset-locked). |
 | `IssuerPanel.tsx` | Issue + Redeem (burn) cards — the top of the Operations section. |
 | `RegulatoryControls.tsx` | Per-asset: pause/unpause; freeze/unfreeze output; block/allow identity; set access mode; reissue from frozen output. Rest of Operations. |
-| `OverlayActivity.tsx` | Overlay-wide transaction feed (the Activity section): semantic per-tx summaries (issue / transfer A→B / self / redeem) with linkage-proof badges; cursor-paginated + virtualized. |
+| `OverlayActivity.tsx` | Overlay-wide transaction feed (the Activity section): semantic per-tx summaries (issue / transfer A→B / self / redeem) with declared-linkage badges; cursor-paginated + virtualized. |
 | `BankingMock.tsx` | Simulated per-asset bank feed: add incoming/outgoing transfers (localStorage-persisted, per-row delete), reconciliation view (bank balance vs net supply via the admin summary). |
 | `AuditLog.tsx` | Ordered admin-action history per asset — paged newest-first, virtualized rows, full-history CSV export. |
 
@@ -534,7 +535,7 @@ Express endpoints directly on `server.app`:
 - `GET /admin/activity?assetId=&limit=&before=` → the operator-oversight
   transaction feed (`overlay/src/activity.ts`): groups the append-only
   `mandalaLinkageRecords` by txid, decodes amounts from the engine's raw-tx
-  store, walks inputs back to their linkage-proven source outputs to identify
+  store, walks inputs back to their source outputs' declared counterparties to identify
   the sender, and classifies each tx by token conservation (`issue` /
   `transfer` / `self` / `redeem`). Cursor-paginated (`limit` clamped 1–500,
   inclusive `before` cursor; boundary-straddling tx groups are dropped whole
@@ -629,7 +630,7 @@ code fix here:
 | `GET /admin/asset-auth/:assetId` → `{authOutpoint, authDetails}` | done | done | asset's admin-auth chain head by `(height, offset, admitSeq)`; per-asset counterpart to `/admin/registry` |
 | `GET /admin/asset-auth/beef/:txid?vout=` | done | done | BEEF for a specific admin-auth output |
 | `GET /admin/registry/beef/:txid?vout=` | done | done | Go added this for parity with TS |
-| `GET /admin/admission/:txid` | done | **done — corrected 2026-09-15.** An earlier version of this row (and of `runbook.md`) said Go didn't have this route; that was stale. Go wires `registerAdmissionRoute`/`admissionHandler` in `overlay-go/internal/httpapi/admin.go`, registered in `server.go` | gated by `ADMIN_API_TOKEN` like `/admin/registry`; idempotent dupe re-signs from the engine's own applied-transaction proof even when the `mandalaAdmissions` record is missing (FIX C, both stacks) |
+| `GET /admin/admission/:txid` | done | **done — corrected 2026-09-15.** An earlier version of this row (and of `runbook.md`) said Go didn't have this route; that was stale. Go wires `registerAdmissionRoute`/`admissionHandler` in `overlay-go/internal/httpapi/admin.go`, registered in `server.go` | gated like `/admin/registry` (overlay-go: issuer-signed request or the `ADMIN_API_TOKEN` bearer, fail closed); idempotent dupe re-signs from the engine's own applied-transaction proof even when the `mandalaAdmissions` record is missing (FIX C, both stacks) |
 | `GET /admin/asset-state/:assetId` — `hasFrozenRow` per frozen ref | done | done | whether the frozen coin still has a live token row, i.e. whether a reissue of it can succeed |
 | Admin-chain anchoring (spend history, not key re-derivation) | done — repo-local wrapper (`overlay/src/adminChainGuard.ts`) | done — native (`overlay-go/internal/mandala/topic_manager.go`) | closes the admin-forgery defect; TS wrapper is provisional until ts-stack PR #532 (`@bsv/overlay-topics`) merges and is published |
 | Registry `register` is genesis-only | done | done | identical rule both stacks |
@@ -639,6 +640,7 @@ code fix here:
 | `/submit` verdict taxonomy: `{status,code,retryable,description,message,spendTxid?}`, 400 final (`ERR_CONSERVATION`/`ERR_LINKAGE`/`ERR_SHAPE`/`ERR_SATOSHIS`/`ERR_INPUT_SPENT`) persisted per txid, 409 liftable (`ERR_PAUSED`/`ERR_FROZEN`/`ERR_SANCTIONED`/`ERR_ACCESS`/`ERR_MEMBERSHIP`), 410 `ERR_EVICTED`, 503 `ERR_UNAVAILABLE` | done (`overlay/src/submitVerdict.ts`) | done (`overlay-go/internal/httpapi/verdict.go`) | Same substring-match reject-reason table, same evaluation order, on both stacks. **Shared quirk — NOT TS-only:** both the pinned TS manager (`MandalaTopicManager.js`) and Go's own native control gate (`topic_manager.go`) throw one fixed string for gates 1 (frozen/evicted input) / 2 (paused) / 3 (access-mode) — `"control gate rejected the transaction (paused asset or access mode)"` — and since the reason table checks `"paused"` before `"frozen"` on both stacks, a genuinely frozen-input rejection reports `ERR_PAUSED` on both engines, not just TS. `ERR_FROZEN` is effectively unreachable via this path on either stack; HTTP shape (409, retryable) is unaffected either way |
 | Reject-not-skip: an un-linked (or mismatched-linkage) MandalaToken-decodable output rejects the whole submission | done — wrapper (`overlay/src/tokenLinkageGuard.ts`) around the pinned manager | done — native (`overlay-go/internal/mandala/topic_manager.go`) | Identical error string both stacks: `"output <idx>: MandalaToken-decodable output with no verified linkage"`; phantom-coin regression tests on both (`overlay/src/tokenLinkageGuard.test.ts`, `overlay-go/internal/mandala/topic_manager_test.go`) |
 | Eviction restore (FIX E): eviction restores spent inputs from the admission record's snapshot before deleting the evicted outputs | done (`overlay/src/eviction.ts`) | done (`overlay-go/internal/wiring/engine.go`'s `evictTx`) | order: unmark spent → restore token rows → stamp `evictedAt` |
+| Eviction trigger (S2): callbacks and doubtful broadcasts only queue (`mandalaPendingEvictions`); a worker evicts after two `REJECTED`/`INVALID`/`MALFORMED` reads of `GET $ARCADE_URL/tx/{txid}` a settle delay apart, with the admitted descendants (children first, closure recorded before the first eviction), and never a closure with a stored merkle proof the chain tracker accepts or a descendant Arcade reports mined (a `SEEN` descendant defers it); a re-POST for an evicted txid re-runs its steps | not done — evicts at once on overlay-express's `isTerminalArcStatus` (also `DOUBLE_SPEND_ATTEMPTED`, `MINED_IN_STALE_BLOCK`, `*ORPHAN*`), descendants left live | done (`overlay-go/internal/arcade`, `internal/httpapi/arcingest.go`, `internal/wiring/eviction.go`, `internal/wiring/evictionworker.go`) | **Divergence** (TS overlay not deployed). Go's terminal 200 body no longer carries `restoredOutpoints`/`restoredTokenRows`/`alreadyEvicted` (§9.12): it answers before anything is evicted. The synchronous broadcast differs too: Go treats a 2xx with a non-final status as success (and queues a re-check), TS's ArcadeProvider as a failure |
 | No unauthenticated `/arc-ingest` | done — the overlay refuses to boot when `ARCADE_URL` is set without an `ARCADE_CALLBACK_TOKEN` (32 to 16384 bytes, constant-time compare; overlay-express 2.7.3 requires it); without `ARCADE_URL` no `/arc-ingest` is mounted | done — logs a warning and skips mounting when `ARCADE_CALLBACK_TOKEN` is empty | **Divergence:** TS fails the boot, Go boots without the route (and has no 32-byte rule). Neither ever exposes an unauthenticated, eviction-capable ingest route; `/health*` stay mounted regardless |
 | Admission record: `mandalaAdmissions` Mongo collection, written synchronously before the `/submit` response | done (`overlay/src/index.ts`) | done (`overlay-go/internal/mandala/admissions.go`) | same collection name both stacks; carries the restore snapshot plus `refusedCode`/`refusedDescription`/`refusedSpendTxid`/`evictedAt` |
 
@@ -670,9 +672,11 @@ finding 3 above.
 
 **Accepted risk (TS parity, not a Go-specific gap).** The admin `GET`
 endpoints (`/admin/asset-state`, `/admin/admin-history(-page)`,
-`/admin/admin-summary`, `/admin/activity`) are unauthenticated on both
-servers — this mirrors the TS overlay's own posture, not a regression
-introduced by the port. `POST /arc-ingest` is likewise unauthenticated
+`/admin/admin-summary`) are unauthenticated on both servers — this mirrors
+the TS overlay's own posture, not a regression introduced by the port.
+(`/admin/activity`, `/admin/registry` and `/admin/admission/:txid` are not:
+overlay-go answers them only to an issuer-signed request or its
+`ADMIN_API_TOKEN` bearer, fail closed; see `overlay-go/README.md`.) `POST /arc-ingest` is likewise unauthenticated
 unless `ARCADE_CALLBACK_TOKEN` is set (see "Optional Arcade path" above);
 the demo's threat model accepts this for both.
 
@@ -707,7 +711,7 @@ the demo's threat model accepts this for both.
   Activity / Banking; registration lives in the Overview top bar; the
   standalone Regulatory page merged into Operations.
 - **Activity feed shipped** (overlay `/admin/activity` + app page): overlay-wide
-  per-tx summaries with linkage-proven counterparties — the operator-oversight
+  per-tx summaries with sender-declared counterparties — the operator-oversight
   showcase.
 - **Scale pass shipped**: cursor/offset pagination on activity + admin history,
   server-side supply aggregation for KPIs, boot-time mongo indexes, and

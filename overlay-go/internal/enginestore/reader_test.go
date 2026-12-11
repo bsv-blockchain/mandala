@@ -293,3 +293,27 @@ func TestOutputBeefWhereChoosesTheAcceptedTopic(t *testing.T) {
 		t.Fatalf("a spent output is still served: %q %v %v", topic, found, err)
 	}
 }
+
+// HasEngineFootprint (eviction's test of a record-only spender) and UnmarkSpentBySpendTxid filter outputs on
+// {spendTxid} alone; a sparse index keeps that off a collection scan under the eviction's exclusive hold.
+func TestNewStoreIndexesOutputsBySpendTxid(t *testing.T) {
+	ctx := context.Background()
+	st := readerStore(t)
+	cur, err := st.outputs.Indexes().List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var specs []struct {
+		Key    bson.D `bson:"key"`
+		Sparse bool   `bson:"sparse"`
+	}
+	if err := cur.All(ctx, &specs); err != nil {
+		t.Fatal(err)
+	}
+	for _, spec := range specs {
+		if len(spec.Key) == 1 && spec.Key[0].Key == "spendTxid" && spec.Sparse {
+			return
+		}
+	}
+	t.Fatalf("no sparse {spendTxid: 1} index on engineOutputs: %+v", specs)
+}

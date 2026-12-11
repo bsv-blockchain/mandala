@@ -5,7 +5,7 @@ import {
 import { verifyAdmission } from './admission.js'
 import { type Attestation, attestationFromSteak, verifyAttestation } from './attestation.js'
 import { isColorTopic } from './naming.js'
-import { journalPut, journalRemove } from './txJournal.js'
+import { journalGet, journalPut, journalRemove, type JournalEntry } from './txJournal.js'
 
 /**
  * The verified primary STEAK entry of a submit (contract gap G8: C§8.1 types
@@ -160,8 +160,15 @@ export class OverlayRefusedError extends Error {
    * nothing happened.
    */
   readonly outcome: OverlayRefusalOutcome
+  /**
+   * True when the overlay answered with the contract's typed
+   * `{status:'error', code}` body: the overlay was reached and judged, so the
+   * receive path must never treat it as a transport failure (S12), whatever
+   * the code or status.
+   */
+  readonly typed: boolean
 
-  constructor (p: { code: string, description?: string, retryable?: boolean, spendTxid?: string, httpStatus?: number, outcome?: OverlayRefusalOutcome }) {
+  constructor (p: { code: string, description?: string, retryable?: boolean, spendTxid?: string, httpStatus?: number, outcome?: OverlayRefusalOutcome, typed?: boolean }) {
     super(p.description != null && p.description !== '' ? `overlay refused (${p.code}): ${p.description}` : `overlay refused (${p.code})`)
     this.name = 'OverlayRefusedError'
     this.code = p.code
@@ -171,6 +178,7 @@ export class OverlayRefusedError extends Error {
     // An explicit 'unknown' always wins; 'refused' must also satisfy the rule.
     const derived = refusalOutcome(p.code, this.httpStatus)
     this.outcome = p.outcome === 'unknown' ? 'unknown' : derived
+    this.typed = p.typed === true
   }
 }
 
@@ -211,7 +219,8 @@ export function overlayErrorFromResponse (httpStatus: number, body: string | nul
       description: typeof parsed.description === 'string' ? parsed.description : undefined,
       retryable: parsed.retryable === true,
       spendTxid: typeof parsed.spendTxid === 'string' ? parsed.spendTxid : undefined,
-      httpStatus
+      httpStatus,
+      typed: true
     })
   }
   return new OverlayRefusedError({
@@ -504,7 +513,99 @@ export async function broadcastAcceptedTx (wallet: WalletInterface, txid: string
  * recovery purposes these ARE success (the journal entry can clear).
  */
 export function isAlreadyBroadcast (e: unknown): boolean {
-  return /already|known|duplicate|mempool|txn-already/i.test(String(e))
+  // Word-anchored: a bare 'known' matched inside "unknown" (WERR_UNKNOWN).
+  return /\balready\b|\bknown\b|\bduplicate\b|mempool|txn-already/i.test(String(e))
+}
+
+/**
+ * The overlay admitted `txid` but its 'accepted' journal entry could not be
+ * stored and the wallet did not post it, so no reconcile pass will retry the
+ * broadcast. The transaction IS committed (`committed: true`, so
+ * `mayHaveCommitted` holds): never re-run the operation. Broadcast it with
+ * `broadcastAcceptedTx(wallet, txid)` once storage has room, or rely on the
+ * overlay's own broadcast where it has one.
+ */
+export class AcceptedNotDurableError extends Error {
+  readonly committed = true
+  readonly txid: string
+  constructor (txid: string, cause?: unknown) {
+    super(
+      `@bsv/mandala: the overlay admitted ${txid} but its journal entry could not be stored and the wallet did not broadcast it` +
+      `${cause != null ? ` (${String((cause as Error)?.message ?? cause)})` : ''}; ` +
+      'the transaction is committed: do NOT re-run the operation; broadcast it with broadcastAcceptedTx once storage has room'
+    )
+    this.name = 'AcceptedNotDurableError'
+    this.txid = txid
+  }
+}
+
+/**
+ * Admitted transactions whose 'accepted' entry could not be stored at all
+ * (submitAndBroadcast, a full store). In memory on purpose: it is the store
+ * that failed. The reconcile sweep (and the registry recovery abort) skip
+ * these txids and references, so this process never aborts an action the
+ * overlay already counts. Another tab or a restart cannot see it; the
+ * AcceptedNotDurableError the caller got names the txid for that case.
+ */
+// Not a journal mirror: a marker for what the journal could NOT hold.
+const unjournaledAdmitted = new Set<string>()
+
+export function markUnjournaledAdmitted (txid: string, reference?: string): void {
+  unjournaledAdmitted.add(txid)
+  if (reference != null && reference !== '') unjournaledAdmitted.add(`ref:${reference}`)
+}
+
+export function clearUnjournaledAdmitted (txid: string, reference?: string): void {
+  unjournaledAdmitted.delete(txid)
+  if (reference != null) unjournaledAdmitted.delete(`ref:${reference}`)
+}
+
+/** Whether `txid` or `reference` belongs to an admitted action with no journal entry (see markUnjournaledAdmitted). */
+export function isUnjournaledAdmitted (txid?: string, reference?: string): boolean {
+  return (txid != null && unjournaledAdmitted.has(txid)) || (reference != null && unjournaledAdmitted.has(`ref:${reference}`))
+}
+
+/** Whether the journal entry for `txid` reads back at `stage` (a read failure counts as no). */
+async function journalLanded (txid: string, stage: string): Promise<boolean> {
+  try {
+    return (await journalGet(txid))?.stage === stage
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Write an 'accepted' entry and read it back (journalPut swallows a store
+ * failure, S14). If it did not land, retry once with a minimal entry (no
+ * linkage or submit bytes): reconcile needs only the txid, reference and σ to
+ * rebroadcast. False when neither landed; the caller must then broadcast in
+ * the foreground (broadcastUnjournaled), since nothing else can see the tx.
+ */
+export async function journalAccepted (entry: JournalEntry): Promise<boolean> {
+  await journalPut(entry)
+  if (await journalLanded(entry.txid, 'accepted')) return true
+  const { offChainHex: _offChain, submit: _submit, ...minimal } = entry
+  await journalPut(minimal)
+  return await journalLanded(entry.txid, 'accepted')
+}
+
+/** The foreground broadcast of an admitted tx that has no journal entry; throws AcceptedNotDurableError unless it is posted. */
+export async function broadcastUnjournaled (wallet: WalletInterface, txid: string, reference?: string): Promise<void> {
+  console.warn(`[mandala] the 'accepted' journal entry for ${txid} was not stored; broadcasting before resolving`)
+  // Until it is posted, this process's reconcile sweep must not abort it.
+  markUnjournaledAdmitted(txid, reference)
+  let posted: boolean
+  try {
+    posted = await broadcastAcceptedTx(wallet, txid)
+  } catch (e) {
+    if (isAlreadyBroadcast(e)) {
+      clearUnjournaledAdmitted(txid, reference)
+      return
+    }
+    throw new AcceptedNotDurableError(txid, e)
+  }
+  if (!posted) throw new AcceptedNotDurableError(txid)
+  clearUnjournaledAdmitted(txid, reference)
 }
 
 export interface SubmitAndBroadcastOptions {
@@ -660,14 +761,26 @@ export async function submitAndBroadcast (
   // is forbidden), but it lets a host — and the reconcile sweep — recognise the
   // noSend action behind this txid as one the lib still owns.
   const linkageReceipt = offChainValues != null ? { offChainHex: Utils.toHex(offChainValues) } : {}
-  await journalPut({
+  const acceptedEntry: JournalEntry = {
     txid: signed.txid,
     stage: 'accepted',
     at: Date.now(),
     ...(reference != null ? { reference } : {}),
     ...linkageReceipt,
     ...admissionReceipt(admitted)
-  })
+  }
+  // S14: journalPut swallows a store failure (a full localStorage quota), so
+  // read the entry back (and retry a minimal one), as sendHandover does. Without it nothing could retry
+  // a failed background broadcast, and the reconcile sweep could later abort
+  // the unrecorded noSend action the overlay already counts. Failing or
+  // aborting here is wrong too: the overlay has folded the tx in (and, with
+  // Arcade configured, broadcasts it itself). So broadcast in the foreground:
+  // a proven post leaves nothing to recover; anything else is reported as
+  // committed (never re-run the operation) with the txid to broadcast.
+  if (!await journalAccepted(acceptedEntry)) {
+    await broadcastUnjournaled(wallet, signed.txid, reference)
+    return admitted
+  }
   void broadcastAcceptedTx(wallet, signed.txid)
     .then(async posted => {
       // ONLY a proven post clears the entry. A wallet that resolved without

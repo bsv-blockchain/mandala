@@ -37,6 +37,26 @@ describe('robustness wiring (shipped source)', () => {
     expect(src('components/issuer/IdentityRegistry.tsx')).not.toContain('tm_mandala_registry')
   })
 
+  it('the issuer console is gated on VITE_ISSUER_IDENTITY_KEY, not the overlay key', () => {
+    const m = src('main.tsx')
+    expect(m).toContain('VITE_ISSUER_IDENTITY_KEY: env.VITE_ISSUER_IDENTITY_KEY')
+    expect(m).toContain('issuerIdentityKey=')
+    const w = src('context/WalletContext.tsx')
+    expect(w).not.toMatch(/isIssuer:\s*identityKey\s*===\s*overlayIdentityKey/)
+    expect(w).toMatch(/isIssuer:\s*issuerIdentityKey != null && identityKey === issuerIdentityKey/)
+  })
+
+  it('the not-the-issuer screen names the configured issuer key, not the overlay key', () => {
+    const t = src('components/TokenDemo.tsx')
+    const start = t.indexOf('function NotIssuer(')
+    expect(start).toBeGreaterThan(-1)
+    const body = t.slice(start)
+    expect(body).not.toContain('overlayIdentityKey')
+    expect(body).toMatch(/const \{[^}]*\bissuerIdentityKey\b[^}]*\} = useWallet\(\)/)
+    expect(body).toContain('{abbr(issuerIdentityKey)}')
+    expect(src('context/WalletContext.tsx')).toMatch(/\n\s*issuerIdentityKey: string \| null\n/)
+  })
+
   it('IssuerPanel and RegisterAssetStrip use sync re-entry refs + guards', () => {
     const panel = src('components/IssuerPanel.tsx')
     const reg = src('components/issuer/RegisterAssetStrip.tsx')
@@ -138,13 +158,14 @@ describe('robustness wiring (shipped source)', () => {
     for (const f of listSrc()) expect(src(f), f).not.toContain('mandala.app.handover.')
   })
 
-  it('A14: IssuerPanel hashes the deposit ref client-side and the issue mutation passes depositHash through the guard + issueTokens', () => {
+  it('A14/S15: the issue mutation digests the deposit ref with the issuer-keyed bankRefDigest (never a bare sha256) and passes it through the guard + issueTokens', () => {
     const panel = src('components/IssuerPanel.tsx')
     const mut = src('hooks/useIssuerMutations.ts')
-    expect(panel).toContain('sha256')
-    expect(panel).toContain('depositHash')
+    expect(panel).not.toContain('sha256')
+    expect(panel).toContain('depositRef')
     expect(panel).not.toMatch(/issueRef[^\n]*UI-only/)
-    expect(mut).toMatch(/guardIssueSubmit\(\{[\s\S]*bankRef/)
+    expect(mut).toMatch(/bankRefDigest\(wallet[\s\S]*asset\.assetId/)
+    expect(mut).toMatch(/guardIssueSubmit\(\{[\s\S]*bankRef: depositHash/)
     expect(mut).toMatch(/issueTokens\(\{[\s\S]*depositHash/)
   })
 

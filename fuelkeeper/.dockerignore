@@ -1,0 +1,9 @@
+# Build context is ./fuelkeeper: keep secrets, local databases and local
+# build output out of it (the image needs only go.mod, go.sum and the sources).
+.env
+.env.*
+*.sqlite
+*.sqlite-*
+*.db
+fuelkeeper-infra.yaml
+/fuelkeeper

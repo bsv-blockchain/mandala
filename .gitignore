@@ -13,3 +13,6 @@ overlay-go/.q3-launch.local.sh
 /lib/LICENSE
 /lib/NOTICE
 /lib/PATENTS
+
+# Per-PR git worktrees
+.worktrees/

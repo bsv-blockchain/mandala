@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"time"
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -48,6 +49,12 @@ type Config struct {
 	IssuerKeys          []string // parsed MANDALA_ISSUER_KEYS; Build fails on an empty set (manager constructor error)
 	TokenAllowlist      []string // deploy txids; meaningful only when TokenAllowlistSet
 	TokenAllowlistSet   bool
+	// SanctionsListFile is the SANCTIONS_LIST_FILE path the screen reads (SanctionsList); empty screens nobody
+	// (cmd/overlay's loadConfig allows that on main only with SANCTIONS_DISABLED=true).
+	SanctionsListFile string
+	// EvictionSettleDelay is the least time between the two REJECTED reads of Arcade an eviction needs
+	// (EVICTION_SETTLE_DELAY; 0 means DefaultEvictionWorkerConfig's 10 minutes).
+	EvictionSettleDelay time.Duration
 	RetentionDepth      uint32 // ENGINE_RETENTION_DEPTH (ParseRetentionDepth); 0 = retention off
 }
 
@@ -65,17 +72,24 @@ type App struct {
 	ReconcileLock *maintenance.Gate
 	// OwnerIndex runs the boot and interval refold + reconcile and answers the readiness check.
 	OwnerIndex *OwnerIndexMaintenance
+	// Sanctions is the SANCTIONS_LIST_FILE screen (nil when none is configured); it answers a readiness check.
+	Sanctions *SanctionsList
 	// Retention prunes settled spent engine outputs on an interval; nil when ENGINE_RETENTION_DEPTH is off.
 	Retention *Retention
 
 	ArcadeEnabled       bool
 	ArcadeCallbackToken string
+	// Evictions queues the transactions Arcade reports final-rejected or doubtful and decides, on its own timer,
+	// which to evict (EvictionWorker). Set only with Arcade; Start arms it.
+	Evictions *EvictionWorker
 
 	// PrepareSubmitCompensation snapshots a submit's inputs before Engine.Submit and returns the broadcast-failure
 	// compensation (prepareSubmitCompensation). Always set: the snapshot is also what the admission record keeps for
 	// a later eviction.
 	PrepareSubmitCompensation func(ctx context.Context, beef []byte, topics []string) (compensate func(context.Context) error, restore *mandala.RestoreSnapshot, err error)
-	// EvictTx is the /arc-ingest terminal-status eviction (evictTx). Always set.
+	// EvictTx evicts txid and its admitted descendants now (evictTx with no recorded closure and no plan), refusing a
+	// closure that holds a stored merkle proof. It asks Arcade nothing: production evictions go through Evictions,
+	// which decides first. Always set.
 	EvictTx func(ctx context.Context, txid string) (mandala.EvictionOutcome, error)
 	// AppliedAdmissionProof maps every topic with an engine applied record for txid to its admitted vouts.
 	AppliedAdmissionProof func(ctx context.Context, txid string) (map[string][]uint32, error)
@@ -87,6 +101,11 @@ type App struct {
 	ServerPrivKeyHex string
 	AdminAPIToken    string
 	AdminCORSOrigins []string
+	// HostingURL (the origin signatures are bound to), IssuerKeys (MANDALA_ISSUER_KEYS) and AdminNonces back the
+	// console's wallet-signed admin requests (S4).
+	HostingURL  string
+	IssuerKeys  []string
+	AdminNonces *AdminNonceStore
 }
 
 // buildOptions carries the injection seams.
@@ -134,7 +153,9 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		opt(&o)
 	}
 
+	var txStatus func(ctx context.Context, txid string) (arcade.TxStatus, error)
 	if cfg.ArcadeURL != "" {
+		txStatus = arcade.NewStatusClient(cfg.ArcadeURL, cfg.ArcadeAPIKey, nil).Status
 		if o.broadcaster == nil {
 			callbackURL := cfg.ArcadeCallbackURL
 			if callbackURL == "" && cfg.HostingURL != "" {
@@ -153,6 +174,17 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 			}
 			o.tracker = arcade.NewChaintracks(chaintracksURL, prefix, nil)
 		}
+	}
+
+	// The sanctions list is read before Mongo, so a bad file stops the boot naming the variable.
+	var screening mandala.ScreeningProvider = mandala.NoSanctions{}
+	var sanctions *SanctionsList
+	if cfg.SanctionsListFile != "" {
+		list, err := NewSanctionsList(cfg.SanctionsListFile)
+		if err != nil {
+			return nil, fmt.Errorf("wiring: %w", err)
+		}
+		screening, sanctions = list, list
 	}
 
 	client, err := mongo.Connect(options.Client().ApplyURI(cfg.MongoURL))
@@ -186,17 +218,24 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	if err != nil {
 		return fail(err)
 	}
+	adminNonces, err := NewAdminNonceStore(ctx, db)
+	if err != nil {
+		return fail(err)
+	}
 
 	spends := spendChecker(es, store)
 	deps := mandala.TokenTopicDeps{
-		Verifier:         verifier,
-		TrustedIssuers:   cfg.IssuerKeys,
-		MembershipExempt: []string{overlayPriv.PubKey().ToDERHex()},
-		Store:            store,
-		Engine:           es,
-		Screening:        mandala.NoSanctions{},
-		Membership:       mandala.KYCMembership{Store: store},
-		Spends:           spends,
+		Verifier:       verifier,
+		TrustedIssuers: cfg.IssuerKeys,
+		// No MembershipExempt: the trusted issuers are already exempt from access mode and membership, and no flow
+		// makes the overlay identity a token owner or input (it only verifies linkage and signs admissions). Exempting
+		// it would let whoever holds the overlay key receive and move tokens past an active KYC registry, an
+		// issuer-grade privilege the overlay key must not have.
+		Store:      store,
+		Engine:     es,
+		Screening:  screening,
+		Membership: mandala.KYCMembership{Store: store},
+		Spends:     spends,
 		// the K every deploy's req must name (contract §4): this overlay's SERVER_PRIVATE_KEY pub
 		OverlayIdentityKey: overlayPriv.PubKey().ToDERHex(),
 	}
@@ -255,6 +294,15 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		},
 		RebuildBalances: store.RebuildBalances,
 	})
+	evictD := evictDeps{es: es, store: store, quiesce: maintenance.ReconcileThenSubmit(reconcileLock, gate), tracker: tracker}
+	evict := evictTx(evictD)
+	var evictions *EvictionWorker
+	if txStatus != nil {
+		evictions = newEvictionWorker(store, es, evictD, txStatus, EvictionWorkerConfig{SettleDelay: cfg.EvictionSettleDelay}, time.Now, log.Printf)
+		if b, ok := o.broadcaster.(*arcade.Broadcaster); ok {
+			b.OnNonFinal(evictions.EnqueueBroadcast)
+		}
+	}
 	app := &App{
 		Engine:                    eng,
 		Store:                     store,
@@ -266,16 +314,21 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		Gate:                      gate,
 		ReconcileLock:             reconcileLock,
 		OwnerIndex:                ownerIndex,
+		Sanctions:                 sanctions,
 		ArcadeEnabled:             cfg.ArcadeURL != "",
 		ArcadeCallbackToken:       cfg.ArcadeCallbackToken,
 		PrepareSubmitCompensation: prepareSubmitCompensation(es, store),
-		EvictTx:                   evictTx(evictDeps{es: es, store: store, quiesce: maintenance.ReconcileThenSubmit(reconcileLock, gate)}),
+		EvictTx:                   directEvict(evict),
+		Evictions:                 evictions,
 		AppliedAdmissionProof:     appliedAdmissionProof(es),
 		FindRawTxs:                findRawTxs(es),
 		OutputBeefWhere:           es.OutputBeefWhere,
 		ServerPrivKeyHex:          cfg.ServerPrivKeyHex,
 		AdminAPIToken:             cfg.AdminAPIToken,
 		AdminCORSOrigins:          cfg.AdminCORSOrigins,
+		HostingURL:                cfg.HostingURL,
+		IssuerKeys:                cfg.IssuerKeys,
+		AdminNonces:               adminNonces,
 	}
 	if cfg.RetentionDepth > 0 {
 		if err := es.EnsureRetentionIndex(ctx); err != nil {
@@ -289,7 +342,8 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 }
 
 // Start runs the boot union (TT §6.2.1), then the registry's boot repair (D-21), then the boot refold + reconcile over
-// the topics it registered (before the overlay listens), then arms the 30-minute interval. A boot-union or repair
+// the topics it registered (before the overlay listens), then arms the 30-minute interval and, with Arcade, the eviction
+// worker. A boot-union or repair
 // fault fails boot; an owner-index fault only degrades readiness.
 func (a *App) Start(ctx context.Context) error {
 	if _, err := a.Tokens.Boot(ctx, a.Store.AllRegistryTokenIDs, journalTokenIDs(a.Store)); err != nil {
@@ -304,16 +358,23 @@ func (a *App) Start(ctx context.Context) error {
 	}
 	a.OwnerIndex.RunOnce(ctx)
 	a.OwnerIndex.Start(OwnerIndexInterval)
+	if a.Evictions != nil {
+		a.Evictions.Start(EvictionCheckInterval)
+	}
 	if a.Retention != nil {
 		a.Retention.Start(RetentionInterval)
 	}
 	return nil
 }
 
-// Close stops the owner-index and retention intervals. It never disconnects Mongo; the caller owns the client.
+// Close stops the owner-index interval, the eviction worker and the retention interval. It never disconnects Mongo; the
+// caller owns the client.
 func (a *App) Close() {
 	if a.OwnerIndex != nil {
 		a.OwnerIndex.Stop()
+	}
+	if a.Evictions != nil {
+		a.Evictions.Stop()
 	}
 	if a.Retention != nil {
 		a.Retention.Stop()

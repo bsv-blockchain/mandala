@@ -1,0 +1,23 @@
+# Moves the SHA-pinned actions and digest-pinned base images forward. Without
+# it the pins freeze: Docker ignores a tag that carries a digest, so a
+# tag-only bump would still build the old image.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directories:
+      - /app
+      - /overlay-go
+      - /overlay
+      - /fuelkeeper
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker-compose
+    directories:
+      - /overlay-go
+      - /overlay
+    schedule:
+      interval: weekly
