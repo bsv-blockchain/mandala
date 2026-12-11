@@ -20,7 +20,8 @@ const EvictionCheckInterval = time.Minute
 type EvictionWorkerConfig struct {
 	// SettleDelay is the least time between the two Rejected reads an eviction needs.
 	SettleDelay time.Duration
-	// MaxAge bounds how long an undecided entry is re-checked; past it the entry gives up with an alert.
+	// MaxAge bounds how long an entry Arcade answers undecided or SEEN is re-checked; past it the entry gives up with
+	// an alert. Faults (a failed query, a busy gate, a store error) and a settled rejection never give up.
 	MaxAge time.Duration
 	// MinBackoff and MaxBackoff bound the delay before re-checking an undecided entry or retrying a failure
 	// (doubling per attempt).
@@ -73,19 +74,22 @@ var errClosureChanged = errors.New("the closure changed since it was checked")
 // EvictionWorker turns Arcade's reports into evictions, deliberately and durably. /arc-ingest and the synchronous
 // broadcast only queue a transaction (Enqueue, mandalaPendingEvictions); the worker, on its own timer, re-reads
 // Arcade's record of each due entry (GET /tx/{txid}):
-//   - Alive (SEEN_*, ACCEPTED_BY_NETWORK, MINED, a block hash or merkle path): the entry is dropped and the
-//     transaction kept;
-//   - Undecided (in flight, double-spend attempt, orphan, stale block, unknown to Arcade): re-checked with backoff;
-//     past MaxAge the entry gives up with an alert;
+//   - Mined (a block hash or merkle path, MINED, IMMUTABLE): the entry is dropped and the transaction kept;
+//   - Seen (SEEN_*, ACCEPTED_BY_NETWORK) or Undecided (in flight, double-spend attempt, orphan, stale block, unknown
+//     to Arcade): the settle clock restarts and the entry is re-checked with backoff; past MaxAge it gives up with an
+//     alert. A failed query restarts the clock too, but never gives up;
 //   - Rejected: the first read starts the settle clock; a second Rejected read at least SettleDelay later (with no
 //     other read in between) decides. One REJECTED read is not proof: peers disagree, and Arcade's record can move
 //     from REJECTED back to SEEN and MINED.
 //
 // Deciding computes the closure (the transaction and every admitted descendant), refuses it whole (alert, entry
-// abandoned) when any member has a stored merkle proof, when Arcade reports a descendant Alive, or when it exceeds
-// MaxClosure, and otherwise evicts it through evictTx. Under the locks the plan refuses a closure grown since the
-// check, and records the decision and closure before the first evictOnce. A recorded decision is final: later passes
-// finish it (children first, idempotently) without asking Arcade again, so a partial failure always converges.
+// abandoned) when any member has a stored merkle proof the chain tracker still accepts, when Arcade reports block
+// evidence for a descendant, or when it exceeds MaxClosure; a descendant Arcade reports SEEN backs off. Otherwise it
+// evicts through evictTx. Under the locks the plan refuses a closure grown since the check, and records the decision
+// and closure before the first evictOnce. A recorded decision is final: later passes finish it (children first,
+// idempotently) without asking Arcade again, so a partial failure always converges. Every write is guarded on the
+// version the pass read, so a report landing mid-pass is never overwritten; a settle-clock reset that did not land is
+// remembered in memory (unsettled) and restarts the clock on the next Rejected read.
 type EvictionWorker struct {
 	store  *mandala.Store
 	es     *enginestore.Store
@@ -98,17 +102,20 @@ type EvictionWorker struct {
 
 	mu         sync.Mutex
 	runMu      sync.Mutex
+	unsettled  map[string]bool // txids whose settle-clock reset did not land; guarded by runMu
 	timer      *time.Timer
 	generation int
 }
 
 func newEvictionWorker(store *mandala.Store, es *enginestore.Store, d evictDeps, status func(ctx context.Context, txid string) (arcade.TxStatus, error),
 	cfg EvictionWorkerConfig, now func() time.Time, logf func(string, ...any)) *EvictionWorker {
-	return &EvictionWorker{store: store, es: es, d: d, evict: evictTx(d), status: status, cfg: cfg.withDefaults(), now: now, logf: logf}
+	return &EvictionWorker{store: store, es: es, d: d, evict: evictTx(d), status: status, cfg: cfg.withDefaults(), now: now, logf: logf,
+		unsettled: map[string]bool{}}
 }
 
-// Enqueue queues txid, reported by an /arc-ingest callback with txStatus, for a re-check. A transaction already
-// evicted is not queued again (an unfinished eviction keeps its own entry until it completes).
+// Enqueue queues txid, reported by an /arc-ingest callback with txStatus, for a re-check. For a transaction already
+// evicted it queues the repair instead: its eviction steps (all idempotent) run again on the next pass, without asking
+// Arcade (mandala.Store.RequeueEvictedPendingEviction).
 func (w *EvictionWorker) Enqueue(ctx context.Context, txid, txStatus string) error {
 	return w.enqueue(ctx, txid, txStatus, "callback")
 }
@@ -125,7 +132,8 @@ func (w *EvictionWorker) enqueue(ctx context.Context, txid, txStatus, source str
 	if evicted, err := w.Evicted(ctx, txid); err != nil {
 		return err
 	} else if evicted {
-		return nil
+		w.logf("eviction: %s is already evicted (reported %s by %s); its eviction steps are queued to run again", txid, txStatus, source)
+		return w.store.RequeueEvictedPendingEviction(ctx, txid, txStatus, source, w.now())
 	}
 	return w.store.EnqueuePendingEviction(ctx, txid, txStatus, source, w.now())
 }
@@ -201,22 +209,22 @@ func (w *EvictionWorker) process(ctx context.Context, e *mandala.PendingEviction
 	case errors.Is(err, arcade.ErrNotFound):
 		e.LastStatus = "NOT_FOUND"
 	case err != nil:
-		e.RejectedSince = time.Time{}
-		w.retry(ctx, e, now, "status query: "+err.Error())
+		w.resetSettle(e)
+		w.fault(ctx, e, now, "status query: "+err.Error())
 		return
 	default:
 		e.LastStatus = st.TxStatus
 		verdict = st.Verdict()
 	}
 	switch verdict {
-	case arcade.Alive:
+	case arcade.Mined:
 		w.logf("eviction: %s kept: Arcade reports %s (blockHash=%q merklePath=%t); queued as %s by %s", e.Txid, st.TxStatus, st.BlockHash, st.MerklePath != "", e.FirstStatus, e.Source)
-		w.drop(ctx, e.Txid)
-	case arcade.Undecided:
-		e.RejectedSince = time.Time{}
+		w.drop(ctx, e)
+	case arcade.Seen, arcade.Undecided:
+		w.resetSettle(e)
 		w.retry(ctx, e, now, "")
 	case arcade.Rejected:
-		if e.RejectedSince.IsZero() {
+		if e.RejectedSince.IsZero() || w.unsettled[e.Txid] {
 			e.RejectedSince = now
 			e.NextCheckAt = now.Add(w.cfg.SettleDelay)
 			e.LastError = ""
@@ -232,18 +240,27 @@ func (w *EvictionWorker) process(ctx context.Context, e *mandala.PendingEviction
 	}
 }
 
+// resetSettle restarts the settle clock. Until a write of e lands, the reset is also held in memory: a Rejected read
+// after a lost reset starts the clock again instead of deciding.
+func (w *EvictionWorker) resetSettle(e *mandala.PendingEviction) {
+	if !e.RejectedSince.IsZero() {
+		w.unsettled[e.Txid] = true
+	}
+	e.RejectedSince = time.Time{}
+}
+
 // decide checks the closure of a settled rejection and evicts it, recording the decision under the locks first.
 func (w *EvictionWorker) decide(ctx context.Context, e *mandala.PendingEviction, now time.Time) {
 	closure, err := evictionClosure(ctx, w.d, e.Txid, nil)
 	if err != nil {
-		w.retry(ctx, e, now, "closure: "+err.Error())
+		w.fault(ctx, e, now, "closure: "+err.Error())
 		return
 	}
 	if n := len(closure) - 1; n > w.cfg.MaxClosure {
 		w.abandon(ctx, e, fmt.Sprintf("%d descendants exceed the cap of %d", n, w.cfg.MaxClosure))
 		return
 	}
-	if err := refuseOnChain(ctx, w.es, closure); err != nil {
+	if err := refuseOnChain(ctx, w.d, closure); err != nil {
 		w.refused(ctx, e, now, err)
 		return
 	}
@@ -253,11 +270,17 @@ func (w *EvictionWorker) decide(ctx context.Context, e *mandala.PendingEviction,
 			continue
 		}
 		if err != nil {
-			w.retry(ctx, e, now, fmt.Sprintf("status query of descendant %s: %v", desc, err))
+			w.fault(ctx, e, now, fmt.Sprintf("status query of descendant %s: %v", desc, err))
 			return
 		}
-		if st.Verdict() == arcade.Alive {
+		switch st.Verdict() {
+		case arcade.Mined:
 			w.abandon(ctx, e, fmt.Sprintf("descendant %s is %s in Arcade", desc, st.TxStatus))
+			return
+		case arcade.Seen:
+			// The network still holds it; Arcade may yet reject it (or mine it). Ask again later; RejectedSince is set,
+			// so this never gives up on its own.
+			w.retry(ctx, e, now, fmt.Sprintf("descendant %s is %s in Arcade", desc, st.TxStatus))
 			return
 		}
 	}
@@ -269,9 +292,10 @@ func (w *EvictionWorker) decide(ctx context.Context, e *mandala.PendingEviction,
 				return fmt.Errorf("%w: %s", errClosureChanged, txid)
 			}
 		}
+		prev := *e
 		e.Closure, e.DecidedAt, e.LastError, e.Attempts = final, now, "", 0
-		if err := w.store.SavePendingEviction(ctx, *e); err != nil {
-			e.Closure = nil
+		if err := w.store.SavePendingEviction(ctx, e); err != nil {
+			*e = prev
 			return fmt.Errorf("recording the decision: %w", err)
 		}
 		w.logf("eviction: %s decided: Arcade reported %s twice, %s apart; evicting %d transaction(s) %v", e.Txid, e.LastStatus, now.Sub(e.RejectedSince), len(final), final)
@@ -281,13 +305,14 @@ func (w *EvictionWorker) decide(ctx context.Context, e *mandala.PendingEviction,
 	switch {
 	case err == nil:
 		w.done(ctx, e)
+	case e.Decided() && errors.Is(err, errOnChainEvidence):
+		w.abandon(ctx, e, "a DECIDED eviction stopped part-way, operator repair needed: "+err.Error())
 	case e.Decided():
 		w.failed(ctx, e, now, err)
-	case errors.Is(err, errOnChainEvidence):
-		w.refused(ctx, e, now, err)
 	default:
-		// Nothing changed (closure grew, lock busy, decision not recorded): decide again on the next pass.
-		w.retry(ctx, e, now, err.Error())
+		// Nothing changed (on-chain evidence, closure grew, lock busy, decision not recorded): refused, or decided
+		// again on the next pass.
+		w.refused(ctx, e, now, err)
 	}
 }
 
@@ -299,7 +324,7 @@ func (w *EvictionWorker) finish(ctx context.Context, e *mandala.PendingEviction,
 			return nil
 		}
 		e.Closure = final
-		return w.store.SavePendingEviction(ctx, *e)
+		return w.store.SavePendingEviction(ctx, e)
 	}
 	_, err := w.evict(ctx, e.Txid, e.Closure, plan)
 	switch {
@@ -320,11 +345,12 @@ func (w *EvictionWorker) backoff(attempts int) time.Duration {
 	return min(d, w.cfg.MaxBackoff)
 }
 
-// retry re-schedules an undecided entry, or gives it up past MaxAge.
+// retry re-schedules an entry Arcade answered without settling it, or gives it up past MaxAge. A settled rejection
+// (RejectedSince set: a descendant still SEEN) never gives up here.
 func (w *EvictionWorker) retry(ctx context.Context, e *mandala.PendingEviction, now time.Time, errText string) {
 	e.Attempts++
 	e.LastError = errText
-	if now.Sub(e.FirstSeenAt) > w.cfg.MaxAge {
+	if e.RejectedSince.IsZero() && now.Sub(e.FirstSeenAt) > w.cfg.MaxAge {
 		w.abandon(ctx, e, fmt.Sprintf("still undecided after %s (last status %q, last error %q)", now.Sub(e.FirstSeenAt), e.LastStatus, errText))
 		return
 	}
@@ -332,13 +358,25 @@ func (w *EvictionWorker) retry(ctx context.Context, e *mandala.PendingEviction, 
 	w.save(ctx, e)
 }
 
-// refused handles errOnChainEvidence (or a failure to read it) before a decision.
+// fault re-schedules an entry whose check could not run (a failed query, a busy gate, a store error). A fault says
+// nothing about the transaction, so it never gives the entry up; past MaxAge each one is an alert.
+func (w *EvictionWorker) fault(ctx context.Context, e *mandala.PendingEviction, now time.Time, errText string) {
+	e.Attempts++
+	e.LastError = errText
+	e.NextCheckAt = now.Add(w.backoff(e.Attempts))
+	if age := now.Sub(e.FirstSeenAt); age > w.cfg.MaxAge {
+		w.logf("ALERT eviction: %s still unchecked after %s, retry at %s: %s", e.Txid, age, e.NextCheckAt.Format(time.RFC3339), errText)
+	}
+	w.save(ctx, e)
+}
+
+// refused handles errOnChainEvidence (abandon) or another failure (fault) before a decision.
 func (w *EvictionWorker) refused(ctx context.Context, e *mandala.PendingEviction, now time.Time, err error) {
 	if errors.Is(err, errOnChainEvidence) {
 		w.abandon(ctx, e, err.Error())
 		return
 	}
-	w.retry(ctx, e, now, err.Error())
+	w.fault(ctx, e, now, err.Error())
 }
 
 // failed re-schedules a recorded decision that did not complete. It never gives up: the overlay is inconsistent until
@@ -351,7 +389,8 @@ func (w *EvictionWorker) failed(ctx context.Context, e *mandala.PendingEviction,
 	w.save(ctx, e)
 }
 
-// abandon gives an entry up for good (never due again unless a new report revives an undecided one) with an alert.
+// abandon gives an entry up for good (never due again unless a new report revives an undecided one, or a re-POST
+// requeues an evicted transaction) with an alert.
 func (w *EvictionWorker) abandon(ctx context.Context, e *mandala.PendingEviction, reason string) {
 	e.Exhausted = true
 	e.LastError = reason
@@ -361,17 +400,24 @@ func (w *EvictionWorker) abandon(ctx context.Context, e *mandala.PendingEviction
 
 func (w *EvictionWorker) done(ctx context.Context, e *mandala.PendingEviction) {
 	w.logf("eviction: %s evicted with %d descendant(s)", e.Txid, len(e.Closure)-1)
-	w.drop(ctx, e.Txid)
+	w.drop(ctx, e)
 }
 
-func (w *EvictionWorker) drop(ctx context.Context, txid string) {
-	if err := w.store.DeletePendingEviction(ctx, txid); err != nil {
-		w.logf("eviction: removing the entry of %s failed (it will be looked at again): %v", txid, err)
+// drop deletes the entry, unless a report landed since it was read (then it is looked at again).
+func (w *EvictionWorker) drop(ctx context.Context, e *mandala.PendingEviction) {
+	if err := w.store.DeletePendingEviction(ctx, e); err != nil {
+		w.logf("eviction: removing the entry of %s failed (it will be looked at again): %v", e.Txid, err)
+		return
 	}
+	delete(w.unsettled, e.Txid)
 }
 
+// save writes the entry, unless a report landed since it was read (then it is looked at again). Once a write lands,
+// the stored settle clock is the truth again.
 func (w *EvictionWorker) save(ctx context.Context, e *mandala.PendingEviction) {
-	if err := w.store.SavePendingEviction(ctx, *e); err != nil {
-		w.logf("eviction: saving the entry of %s failed: %v", e.Txid, err)
+	if err := w.store.SavePendingEviction(ctx, e); err != nil {
+		w.logf("eviction: saving the entry of %s failed (it will be looked at again): %v", e.Txid, err)
+		return
 	}
+	delete(w.unsettled, e.Txid)
 }

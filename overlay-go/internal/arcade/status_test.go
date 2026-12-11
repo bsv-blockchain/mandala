@@ -85,8 +85,10 @@ func TestTxStatusDefaultClientHasATimeout(t *testing.T) {
 	}
 }
 
-// Rejected needs a final-rejection status and no sign of a block; Alive is positive evidence the network holds or
-// mined the transaction; everything else (in flight, double-spend attempt, orphan, stale block, retrying) is Undecided.
+// Classification is by status first. Rejected: a final-rejection status (whatever extraInfo says) with no block
+// fields. Mined: block evidence (a block hash or merkle path on any status but MINED_IN_STALE_BLOCK, or MINED,
+// IMMUTABLE, STUMP_PROCESSING). Seen: the network holds it (SEEN_* that is not an orphan, ACCEPTED_BY_NETWORK) but
+// nothing says it is in a block. Everything else, a stale-block answer with block fields included, is Undecided.
 func TestTxStatusVerdict(t *testing.T) {
 	cases := []struct {
 		s    TxStatus
@@ -95,17 +97,21 @@ func TestTxStatusVerdict(t *testing.T) {
 		{TxStatus{TxStatus: "REJECTED"}, Rejected},
 		{TxStatus{TxStatus: "invalid"}, Rejected},
 		{TxStatus{TxStatus: "MALFORMED"}, Rejected},
-		{TxStatus{TxStatus: "REJECTED", MerklePath: "fe00"}, Alive},
-		{TxStatus{TxStatus: "REJECTED", BlockHash: "bh"}, Alive},
-		{TxStatus{TxStatus: "MINED"}, Alive},
-		{TxStatus{TxStatus: "IMMUTABLE"}, Alive},
-		{TxStatus{TxStatus: "STUMP_PROCESSING"}, Alive},
-		{TxStatus{TxStatus: "SEEN_ON_NETWORK"}, Alive},
-		{TxStatus{TxStatus: "SEEN_MULTIPLE_NODES"}, Alive},
-		{TxStatus{TxStatus: "ACCEPTED_BY_NETWORK"}, Alive},
+		{TxStatus{TxStatus: "REJECTED", ExtraInfo: "orphan transaction"}, Rejected},
+		{TxStatus{TxStatus: "REJECTED", MerklePath: "fe00"}, Mined},
+		{TxStatus{TxStatus: "REJECTED", BlockHash: "bh"}, Mined},
+		{TxStatus{TxStatus: "MINED"}, Mined},
+		{TxStatus{TxStatus: "MINED", ExtraInfo: "orphan"}, Mined},
+		{TxStatus{TxStatus: "IMMUTABLE"}, Mined},
+		{TxStatus{TxStatus: "STUMP_PROCESSING"}, Mined},
+		{TxStatus{TxStatus: "SEEN_ON_NETWORK", BlockHash: "bh"}, Mined},
+		{TxStatus{TxStatus: "SEEN_ON_NETWORK"}, Seen},
+		{TxStatus{TxStatus: "SEEN_MULTIPLE_NODES"}, Seen},
+		{TxStatus{TxStatus: "ACCEPTED_BY_NETWORK"}, Seen},
 		{TxStatus{TxStatus: "SEEN_IN_ORPHAN_MEMPOOL"}, Undecided},
 		{TxStatus{TxStatus: "SEEN_ON_NETWORK", ExtraInfo: "orphan"}, Undecided},
 		{TxStatus{TxStatus: "MINED_IN_STALE_BLOCK"}, Undecided},
+		{TxStatus{TxStatus: "MINED_IN_STALE_BLOCK", BlockHash: "bh", MerklePath: "fe00"}, Undecided},
 		{TxStatus{TxStatus: "DOUBLE_SPEND_ATTEMPTED"}, Undecided},
 		{TxStatus{TxStatus: "PENDING_RETRY"}, Undecided},
 		{TxStatus{TxStatus: "SENT_TO_NETWORK"}, Undecided},
@@ -120,6 +126,7 @@ func TestTxStatusVerdict(t *testing.T) {
 }
 
 // Doubtful statuses are the non-final ones that may still end in a rejection: re-checked, never evicted on sight.
+// extraInfo naming an orphan makes doubtful only a status that is neither terminal nor mined.
 func TestIsDoubtfulStatus(t *testing.T) {
 	cases := []struct {
 		status, extra string
@@ -131,7 +138,10 @@ func TestIsDoubtfulStatus(t *testing.T) {
 		{"SEEN_ON_NETWORK", "seen orphaned parent", true},
 		{"SEEN_ON_NETWORK", "", false},
 		{"MINED", "", false},
+		{"MINED", "orphan", false},
+		{"IMMUTABLE", "orphan", false},
 		{"REJECTED", "", false},
+		{"REJECTED", "orphan", false},
 		{"", "", false},
 	}
 	for _, c := range cases {

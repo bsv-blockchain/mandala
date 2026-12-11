@@ -120,7 +120,9 @@ func arcIngestHandler(h MerkleProofHandler, callbackToken string, queue Eviction
 			})
 		}
 
-		if arcade.IsDoubtfulStatus(body.TxStatus, body.ExtraInfo) {
+		// The status alone can make a callback doubtful (MINED_IN_STALE_BLOCK keeps its 202 even with a merkle path);
+		// extraInfo only when there is no proof to ingest, since Arcade delivers each status once.
+		if arcade.IsDoubtfulStatus(body.TxStatus, "") || (body.MerklePath == "" && arcade.IsDoubtfulStatus(body.TxStatus, body.ExtraInfo)) {
 			if queue != nil {
 				if err := queue.Enqueue(c.UserContext(), body.Txid, body.TxStatus); err != nil {
 					log.Printf("arc-ingest: status %q for txid %s could not be queued for a re-check (Arcade will retry): %v", body.TxStatus, body.Txid, err)

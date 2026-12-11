@@ -841,39 +841,69 @@ func TestSpendersOf(t *testing.T) {
 	}
 }
 
-// HasMerkleProof: a stored output of txid carrying a validated or immutable proof, on any topic. An unmined or
-// invalidated output is not proof, and a txid with no outputs has none.
-func TestHasMerkleProof(t *testing.T) {
+// MerkleProofs lists the distinct (root, height) of txid's stored validated or immutable proofs, on any topic; an
+// unmined output, an unknown txid and a proof the chain later disowned (invalidated) list nothing.
+func TestMerkleProofs(t *testing.T) {
 	ctx := context.Background()
 	st := mustNew(t, testDB(t))
 
 	unmined := newTx(0x41, 1)
-	mined := newTx(0x42, 1)
-	addProof(t, mined, 100)
+	mined := newTx(0x42, 2)
+	root := addProof(t, mined, 100)
 	if err := st.InsertOutputs(ctx, topic, unmined.TxID(), []uint32{0}, nil, beefFor(t, unmined), nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.InsertOutputs(ctx, "tm_other", mined.TxID(), []uint32{0}, nil, beefFor(t, mined), nil); err != nil {
-		t.Fatal(err)
+	for _, tp := range []string{topic, "tm_other"} {
+		if err := st.InsertOutputs(ctx, tp, mined.TxID(), []uint32{0, 1}, nil, beefFor(t, mined), nil); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for _, c := range []struct {
 		txid string
-		want bool
+		want []StoredProof
 	}{
-		{unmined.TxID().String(), false},
-		{mined.TxID().String(), true},
-		{newTx(0x43, 1).TxID().String(), false},
+		{unmined.TxID().String(), nil},
+		{mined.TxID().String(), []StoredProof{{MerkleRoot: root.String(), BlockHeight: 100}}},
+		{newTx(0x43, 1).TxID().String(), nil},
 	} {
-		if got, err := st.HasMerkleProof(ctx, c.txid); err != nil || got != c.want {
-			t.Fatalf("HasMerkleProof(%s) = %v, %v; want %v", c.txid, got, err, c.want)
+		if got, err := st.MerkleProofs(ctx, c.txid); err != nil || !slices.Equal(got, c.want) {
+			t.Fatalf("MerkleProofs(%s) = %v, %v; want %v", c.txid, got, err, c.want)
 		}
 	}
 	// A proof the chain later disowned is not evidence.
-	if err := st.ReconcileMerkleRoot(ctx, "tm_other", 100, newTx(0x44, 1).TxID()); err != nil {
+	for _, tp := range []string{topic, "tm_other"} {
+		if err := st.ReconcileMerkleRoot(ctx, tp, 100, newTx(0x44, 1).TxID()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := st.MerkleProofs(ctx, mined.TxID().String()); err != nil || len(got) != 0 {
+		t.Fatalf("MerkleProofs after invalidation = %v, %v; want none", got, err)
+	}
+}
+
+// HasEngineFootprint: the engine applied txid on some topic, or txid marks some output spent. A transaction known only
+// from a provisional admission record has none.
+func TestHasEngineFootprint(t *testing.T) {
+	ctx := context.Background()
+	st := mustNew(t, testDB(t))
+
+	parent, applied, marker, none := newTx(0x51, 1), newTx(0x52, 1), newTx(0x53, 1), newTx(0x54, 1)
+	if err := st.InsertOutputs(ctx, topic, parent.TxID(), []uint32{0}, nil, beefFor(t, parent), nil); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := st.HasMerkleProof(ctx, mined.TxID().String()); err != nil || got {
-		t.Fatalf("HasMerkleProof after invalidation = %v, %v; want false", got, err)
+	if err := st.InsertAppliedTransaction(ctx, &overlay.AppliedTransaction{Txid: applied.TxID(), Topic: topic}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkUTXOsAsSpent(ctx, []*transaction.Outpoint{op(parent.TxID(), 0)}, topic, marker.TxID()); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		tx   *transaction.Transaction
+		want bool
+	}{{applied, true}, {marker, true}, {none, false}, {parent, false}} {
+		if got, err := st.HasEngineFootprint(ctx, c.tx.TxID().String()); err != nil || got != c.want {
+			t.Fatalf("HasEngineFootprint(%s) = %v, %v; want %v", c.tx.TxID(), got, err, c.want)
+		}
 	}
 }
 

@@ -30,7 +30,8 @@ import (
 //   - DOUBLE_SPEND_ATTEMPTED: ARC holds the transaction while a competitor exists, and either one may still be mined;
 //     ARC reports REJECTED once the competitor wins.
 //
-// extraInfo plays no part here: a REJECTED whose extraInfo mentions an orphan is still a rejection.
+// extraInfo plays no part here: a REJECTED whose extraInfo mentions an orphan is still a rejection (and
+// TxStatus.Verdict agrees: it classifies by status first).
 var terminalStatuses = map[string]bool{
 	"REJECTED":  true,
 	"INVALID":   true,
@@ -46,13 +47,20 @@ func IsTerminalStatus(status string) bool {
 }
 
 // IsDoubtfulStatus reports whether an Arcade status/extraInfo pair is one of the non-final answers that may still end
-// in a rejection (DOUBLE_SPEND_ATTEMPTED, MINED_IN_STALE_BLOCK, anything naming ORPHAN). Neither the broadcast nor a
-// callback treats one as a failure; both schedule a re-check, because Arcade may never deliver the rejection that
-// follows (it delivers each status once).
+// in a rejection: DOUBLE_SPEND_ATTEMPTED, MINED_IN_STALE_BLOCK or a status naming ORPHAN; or an extraInfo naming ORPHAN
+// on a status that is neither a final rejection nor mined (MINED, IMMUTABLE). Status decides first: a REJECTED or
+// MINED answer is never doubtful because of its extraInfo. Neither the broadcast nor a callback treats a doubtful
+// answer as a failure; both schedule a re-check, because Arcade may never deliver the rejection that follows (it
+// delivers each status once).
 func IsDoubtfulStatus(status, extraInfo string) bool {
 	upper := strings.ToUpper(status)
-	return upper == "DOUBLE_SPEND_ATTEMPTED" || upper == "MINED_IN_STALE_BLOCK" ||
-		strings.Contains(upper, "ORPHAN") || strings.Contains(strings.ToUpper(extraInfo), "ORPHAN")
+	switch {
+	case upper == "DOUBLE_SPEND_ATTEMPTED" || upper == "MINED_IN_STALE_BLOCK" || strings.Contains(upper, "ORPHAN"):
+		return true
+	case IsTerminalStatus(upper) || upper == "MINED" || upper == "IMMUTABLE":
+		return false
+	}
+	return strings.Contains(strings.ToUpper(extraInfo), "ORPHAN")
 }
 
 // IsBroadcastFailureErr reports whether err is (or wraps) the

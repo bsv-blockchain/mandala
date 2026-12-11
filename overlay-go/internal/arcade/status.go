@@ -39,37 +39,46 @@ const (
 	Undecided Verdict = iota
 	// Rejected: a final rejection (IsTerminalStatus) with no blockHash and no merklePath.
 	Rejected
-	// Alive: positive evidence the network accepted or mined it (a block, a merkle path, ACCEPTED_BY_NETWORK, a SEEN_*
-	// status that is not an orphan, STUMP_PROCESSING, MINED, IMMUTABLE).
-	Alive
+	// Seen: the network holds it (a SEEN_* status that is not an orphan, ACCEPTED_BY_NETWORK) but nothing puts it in a
+	// block. It may still be mined or still be rejected, so the eviction worker keeps asking.
+	Seen
+	// Mined: block evidence. A block hash or merkle path (on any status but MINED_IN_STALE_BLOCK), or MINED,
+	// IMMUTABLE, STUMP_PROCESSING.
+	Mined
 )
 
 func (v Verdict) String() string {
 	switch v {
 	case Rejected:
 		return "rejected"
-	case Alive:
-		return "alive"
+	case Seen:
+		return "seen"
+	case Mined:
+		return "mined"
 	}
 	return "undecided"
 }
 
-// Verdict classifies the answer. One Rejected read is not proof the transaction can never be mined (peers disagree,
-// and Arcade's record can move from REJECTED back to SEEN/MINED); the eviction worker requires Rejected on two reads a
+// Verdict classifies the answer, by status first: a stale-block answer is Undecided whatever block fields it carries
+// (the block is not on the main chain), and a final-rejection status is Rejected whatever extraInfo says (unless block
+// fields contradict it). One Rejected read is not proof the transaction can never be mined (peers disagree, and
+// Arcade's record can move from REJECTED back to SEEN and MINED); the eviction worker requires Rejected on two reads a
 // settle delay apart.
 func (s TxStatus) Verdict() Verdict {
-	if s.BlockHash != "" || s.MerklePath != "" {
-		return Alive
-	}
 	upper := strings.ToUpper(s.TxStatus)
 	switch {
-	case IsDoubtfulStatus(s.TxStatus, s.ExtraInfo):
+	case upper == "MINED_IN_STALE_BLOCK":
 		return Undecided
+	case s.BlockHash != "" || s.MerklePath != "":
+		return Mined
 	case IsTerminalStatus(upper):
 		return Rejected
-	case upper == "MINED" || upper == "IMMUTABLE" || upper == "STUMP_PROCESSING" || upper == "ACCEPTED_BY_NETWORK" ||
-		strings.HasPrefix(upper, "SEEN_"):
-		return Alive
+	case upper == "MINED" || upper == "IMMUTABLE" || upper == "STUMP_PROCESSING":
+		return Mined
+	case IsDoubtfulStatus(s.TxStatus, s.ExtraInfo):
+		return Undecided
+	case upper == "ACCEPTED_BY_NETWORK" || strings.HasPrefix(upper, "SEEN_"):
+		return Seen
 	}
 	return Undecided
 }

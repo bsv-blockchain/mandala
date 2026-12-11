@@ -63,6 +63,8 @@ func New(db *mongo.Database) (*Store, error) {
 		{Keys: bson.D{{Key: "txid", Value: 1}}},
 		{Keys: bson.D{{Key: "topic", Value: 1}, {Key: "spent", Value: 1}, {Key: "score", Value: 1}}},
 		{Keys: bson.D{{Key: "topic", Value: 1}, {Key: "merkleState", Value: 1}}},
+		// HasEngineFootprint and UnmarkSpentBySpendTxid filter on spendTxid alone; only spent outputs carry one.
+		{Keys: bson.D{{Key: "spendTxid", Value: 1}}, Options: options.Index().SetSparse(true)},
 	}); err != nil {
 		return nil, fmt.Errorf("engine store: index creation failed on %s: %w", "engineOutputs", err)
 	}
@@ -708,15 +710,47 @@ func (s *Store) SpendersOf(ctx context.Context, txid string) ([]string, error) {
 	return out, nil
 }
 
-// HasMerkleProof reports whether any stored output of txid, on any topic,
-// carries a validated or immutable merkle proof: the engine's own evidence
-// that the transaction is in a block. Not part of engine.Storage — eviction
-// refuses to touch a transaction (or a closure holding one) that has it.
-func (s *Store) HasMerkleProof(ctx context.Context, txid string) (bool, error) {
-	n, err := s.outputs.CountDocuments(ctx, bson.D{
+// StoredProof is the block a stored merkle proof places a transaction in.
+type StoredProof struct {
+	MerkleRoot  string
+	BlockHeight uint32
+}
+
+// MerkleProofs lists, once each, the (root, height) of every stored validated or immutable proof of txid on any topic:
+// the engine's own evidence that it is in a block. An invalidated proof (ReconcileMerkleRoot) is not listed. Eviction
+// re-checks each root against the chain tracker before treating it as evidence, since a reorg leaves it stored.
+func (s *Store) MerkleProofs(ctx context.Context, txid string) ([]StoredProof, error) {
+	cur, err := s.outputs.Find(ctx, bson.D{
 		{Key: "txid", Value: txid},
 		{Key: "merkleState", Value: bson.D{{Key: "$in", Value: bson.A{uint8(engine.MerkleStateValidated), uint8(engine.MerkleStateImmutable)}}}},
-	}, options.Count().SetLimit(1))
+	}, options.Find().SetProjection(bson.D{{Key: "merkleRoot", Value: 1}, {Key: "blockHeight", Value: 1}}))
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(ctx)
+	var out []StoredProof
+	for cur.Next(ctx) {
+		var doc outputDoc
+		if err := cur.Decode(&doc); err != nil {
+			return nil, err
+		}
+		p := StoredProof{MerkleRoot: doc.MerkleRoot, BlockHeight: doc.BlockHeight}
+		if !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	return out, cur.Err()
+}
+
+// HasEngineFootprint reports whether the engine took txid in: an applied record on some topic, or a spend mark by
+// txid on some output. A transaction known only from a provisional admission record (a submit that failed before the
+// engine touched anything) has none.
+func (s *Store) HasEngineFootprint(ctx context.Context, txid string) (bool, error) {
+	n, err := s.applied.CountDocuments(ctx, bson.D{{Key: "txid", Value: txid}}, options.Count().SetLimit(1))
+	if err != nil || n > 0 {
+		return n > 0, err
+	}
+	n, err = s.outputs.CountDocuments(ctx, bson.D{{Key: "spendTxid", Value: txid}}, options.Count().SetLimit(1))
 	return n > 0, err
 }
 

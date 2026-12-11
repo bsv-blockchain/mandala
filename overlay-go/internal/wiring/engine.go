@@ -263,7 +263,7 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		},
 		RebuildBalances: store.RebuildBalances,
 	})
-	evictD := evictDeps{es: es, store: store, quiesce: maintenance.ReconcileThenSubmit(reconcileLock, gate)}
+	evictD := evictDeps{es: es, store: store, quiesce: maintenance.ReconcileThenSubmit(reconcileLock, gate), tracker: tracker}
 	evict := evictTx(evictD)
 	var evictions *EvictionWorker
 	if txStatus != nil {

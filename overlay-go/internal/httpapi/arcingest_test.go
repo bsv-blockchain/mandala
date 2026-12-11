@@ -310,6 +310,23 @@ func TestArcIngestDoubtfulStatusesAreQueuedAndNeverProven(t *testing.T) {
 	}
 }
 
+// extraInfo naming an orphan makes a callback doubtful only when it carries no proof: a MINED (or any) answer with a
+// merkle path goes to proof ingest, because Arcade delivers each status once and the proof would otherwise be lost.
+func TestArcIngestOrphanExtraInfoWithAProofIsStillProven(t *testing.T) {
+	txid, _ := chainhash.NewHashFromHex(sampleTxidHex)
+	for _, status := range []string{"MINED", "SEEN_ON_NETWORK"} {
+		h, q := &stubMerkleProofHandler{}, &stubQueue{}
+		app := newArcIngestAppEvict(h, "", q)
+		body := `{"txid":"` + sampleTxidHex + `","txStatus":"` + status + `","extraInfo":"orphan","merklePath":"` + samplePathHex(t, txid) + `"}`
+		req := httptest.NewRequest(http.MethodPost, "/arc-ingest", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		resp := doRequest(t, app, req)
+		if resp.StatusCode != fiber.StatusOK || h.calls != 1 || q.calls != 0 {
+			t.Errorf("%s: status %d, proofs %d, queued %d; want 200, proven once, not queued", status, resp.StatusCode, h.calls, q.calls)
+		}
+	}
+}
+
 // A MINED report (or any merkle path) for a transaction this overlay evicted is an alert: the eviction was wrong and
 // needs an operator (nothing un-evicts automatically). The proof is still handed on as before.
 func TestArcIngestMinedAfterEvictionAlerts(t *testing.T) {

@@ -158,7 +158,7 @@ func forceDue(t *testing.T, f *flowApp, txid string) {
 		t.Fatalf("no pending entry for %s (%v)", txid, err)
 	}
 	p.NextCheckAt = time.Now().Add(-time.Second)
-	if err := f.app.Store.SavePendingEviction(context.Background(), *p); err != nil {
+	if err := f.app.Store.SavePendingEviction(context.Background(), p); err != nil {
 		t.Fatal(err)
 	}
 }
