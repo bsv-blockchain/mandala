@@ -196,6 +196,9 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	if instanceID == "" {
 		instanceID = DefaultInstanceID()
 	}
+	if !ValidInstanceID(instanceID) {
+		return nil, fmt.Errorf("wiring: instance id %q is not 1-128 letters, digits, '.', '_', ':' or '-' starting with a letter or digit", instanceID)
+	}
 
 	client, err := mongo.Connect(options.Client().ApplyURI(cfg.MongoURL))
 	if err != nil {
@@ -283,7 +286,7 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		rec, err := store.FindRegistryRecord(ctx, tokenID)
 		return rec != nil, err
 	}
-	leaseStore, err := lease.New(db, leaseTTL)
+	leaseStore, err := lease.New(db, leaseTTL, leaseTTL-leaseRenew)
 	if err != nil {
 		return fail(fmt.Errorf("wiring: %w", err))
 	}
@@ -453,12 +456,16 @@ func (g *SubmitGate) Enter(ctx context.Context, topics []string) (release func()
 	return g.locks.Shared(ctx, topics)
 }
 
-// Close ends the replica (its tenure, then the lease, released for the next writer), then stops the owner-index
-// maintenance (cancelling a run in flight and waiting for it to end) and the eviction worker. It never disconnects
-// Mongo; the caller owns the client.
-func (a *App) Close() {
+// Close is Shutdown(true): every request this App admitted has ended.
+func (a *App) Close() { a.Shutdown(true) }
+
+// Shutdown ends the replica (its tenure, then the lease, freed for the next writer; released cleanly only when drained
+// and no takeover delay was owed, Replica.Close), then stops the owner-index maintenance (cancelling a run in flight and
+// waiting for it to end) and the eviction worker. drained false (the listener did not drain in time) makes the next
+// writer wait the takeover delay. It never disconnects Mongo; the caller owns the client. Idempotent.
+func (a *App) Shutdown(drained bool) {
 	if a.Replica != nil {
-		a.Replica.Close()
+		a.Replica.Close(drained)
 	}
 	if a.OwnerIndex != nil {
 		a.OwnerIndex.Close()

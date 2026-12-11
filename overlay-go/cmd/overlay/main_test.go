@@ -65,7 +65,8 @@ func TestLoadConfigEvictionSettleDelay(t *testing.T) {
 	}
 }
 
-// The replica variables: OVERLAY_INSTANCE_ID is passed through ("" lets wiring.Build pick hostname+random);
+// The replica variables: OVERLAY_INSTANCE_ID is passed through when it is a valid id ("" lets wiring.Build use the
+// hostname);
 // OVERLAY_LEASE_TTL and OVERLAY_LEASE_RENEW_INTERVAL are positive Go durations (unset = wiring's defaults), and the TTL
 // must be at least three renewal intervals once both are known.
 func TestLoadConfigReplicaVariables(t *testing.T) {
@@ -80,6 +81,13 @@ func TestLoadConfigReplicaVariables(t *testing.T) {
 	cfg, err = loadConfig(envMap(vars))
 	if err != nil || cfg.InstanceID != "overlay-0" || cfg.LeaseTTL != 30*time.Second || cfg.LeaseRenewInterval != 10*time.Second {
 		t.Fatalf("set: %+v, %v", cfg, err)
+	}
+	for _, bad := range []string{"$HOSTNAME", "$(POD_NAME)", "-x", "a b", strings.Repeat("x", 129)} {
+		vars := requiredEnv()
+		vars["OVERLAY_INSTANCE_ID"] = bad
+		if _, err := loadConfig(envMap(vars)); err == nil || !strings.Contains(err.Error(), "OVERLAY_INSTANCE_ID") {
+			t.Fatalf("OVERLAY_INSTANCE_ID=%q: err %v, want a refusal naming the variable", bad, err)
+		}
 	}
 	for _, name := range []string{"OVERLAY_LEASE_TTL", "OVERLAY_LEASE_RENEW_INTERVAL"} {
 		for _, bad := range []string{"soon", "-5s", "0"} {
@@ -277,7 +285,7 @@ func TestRunBootsBeforeItListensAndClosesAfterShutdown(t *testing.T) {
 		"httpapi.New(app)",
 		`fiberApp.Listen(":" + port)`,
 		"fiberApp.ShutdownWithContext(",
-		"stop(shutdownCtx)",
+		"stop(shutdownCtx, shutdownErr == nil)",
 	} {
 		i := strings.Index(body, s)
 		if i < 0 {

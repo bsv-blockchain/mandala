@@ -115,7 +115,7 @@ func TestReplicaLostLeaseStopsAdmittingBeforeExpiry(t *testing.T) {
 	if tenure == nil || !tenure.Valid() {
 		t.Fatal("a is not the writer")
 	}
-	ls, err := lease.New(b.Mongo, testLeaseTTL)
+	ls, err := lease.New(b.Mongo, testLeaseTTL, testLeaseTTL-testLeaseRenew)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,7 +297,11 @@ func TestReplicaSameEpochAfterALostTenureMarksPendingAgain(t *testing.T) {
 	}
 	defer held()
 	a.Replica.endTenure(first) // what the deadline timer does
+	ended := time.Now()
 	eventually(t, 4*testLeaseTTL, "a is the writer again", func() bool { return a.Replica.Role() == RoleWriter })
+	if gap := time.Since(ended); gap < testLeaseTTL {
+		t.Fatalf("a wrote again %s after its own tenure ended, want at least the takeover delay %s", gap, testLeaseTTL)
+	}
 	if again := a.Replica.Tenure(); again == nil || again.Epoch() != first.Epoch() {
 		t.Fatalf("new tenure %v, want the same epoch %d", again, first.Epoch())
 	}
