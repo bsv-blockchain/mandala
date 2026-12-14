@@ -78,7 +78,7 @@ func TestFindAdmittedOutputFailsClosedOnACorruptBEEF(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, beef := range map[string][]byte{"garbage": {0x01, 0x02, 0x03}, "empty": {}} {
-		if _, err := st.outputs.UpdateOne(ctx, bson.D{{Key: "txid", Value: txid.String()}},
+		if _, err := st.beefs.UpdateOne(ctx, bson.D{{Key: "_id", Value: txid.String()}},
 			bson.D{{Key: "$set", Value: bson.D{{Key: "beef", Value: beef}}}}); err != nil {
 			t.Fatal(err)
 		}
@@ -120,7 +120,7 @@ func TestAdmittedOutputStateReadsSpentOutputsAndTheirSpender(t *testing.T) {
 			t.Fatalf("%s: %x %v %q %v %v, want absent", name, s, spent, by, found, err)
 		}
 	}
-	if _, err := st.outputs.UpdateOne(ctx, bson.D{{Key: "txid", Value: txid.String()}, {Key: "outputIndex", Value: 1}},
+	if _, err := st.beefs.UpdateOne(ctx, bson.D{{Key: "_id", Value: txid.String()}},
 		bson.D{{Key: "$set", Value: bson.D{{Key: "beef", Value: []byte{0x01, 0x02}}}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -291,5 +291,74 @@ func TestOutputBeefWhereChoosesTheAcceptedTopic(t *testing.T) {
 	}
 	if _, topic, found, err := st.OutputBeefWhere(ctx, txid.String(), 0, mandala.IsTokenTopic); err != nil || !found || topic != tokenTopicA {
 		t.Fatalf("a spent output is still served: %q %v %v", topic, found, err)
+	}
+}
+
+// HasEngineFootprint (eviction's test of a record-only spender) and UnmarkSpentBySpendTxid filter outputs on
+// {spendTxid} alone; a sparse index keeps that off a collection scan under the eviction's exclusive hold.
+func TestNewStoreIndexesOutputsBySpendTxid(t *testing.T) {
+	ctx := context.Background()
+	st := readerStore(t)
+	cur, err := st.outputs.Indexes().List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var specs []struct {
+		Key    bson.D `bson:"key"`
+		Sparse bool   `bson:"sparse"`
+	}
+	if err := cur.All(ctx, &specs); err != nil {
+		t.Fatal(err)
+	}
+	for _, spec := range specs {
+		if len(spec.Key) == 1 && spec.Key[0].Key == "spendTxid" && spec.Sparse {
+			return
+		}
+	}
+	t.Fatalf("no sparse {spendTxid: 1} index on engineOutputs: %+v", specs)
+}
+
+// P8: the color-* engine read is one query over the unique index that reads no BEEF; a document whose BEEF is corrupt
+// still reads as held (the answer needs no script).
+func TestOutputSpendStatesIsOneIndexedReadWithoutBEEF(t *testing.T) {
+	ctx := context.Background()
+	db := testmongo.DB(t, "mandala3_test_enginestore")
+	st := mustNew(t, db)
+	a := scriptTx(0x21, []byte{0x51}, []byte{0x52})
+	b := scriptTx(0x22, []byte{0x53}, []byte{0x54})
+	for _, tx := range []*transaction.Transaction{a, b} {
+		if err := st.InsertOutputs(ctx, tokenTopicA, tx.TxID(), []uint32{0, 1}, nil, beefFor(t, tx), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.InsertOutputs(ctx, tokenTopicB, a.TxID(), []uint32{1}, nil, beefFor(t, a), nil); err != nil {
+		t.Fatal(err)
+	}
+	spender, _ := chainhash.NewHashFromHex(strings.Repeat("cd", 32))
+	if err := st.MarkUTXOsAsSpent(ctx, []*transaction.Outpoint{op(a.TxID(), 1)}, tokenTopicA, spender); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Collection("engineOutputs").UpdateOne(ctx, bson.D{{Key: "topic", Value: tokenTopicA}, {Key: "txid", Value: b.TxID().String()}, {Key: "outputIndex", Value: 0}},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "beef", Value: []byte{1, 2, 3}}}}}); err != nil {
+		t.Fatal(err)
+	}
+	missing, _ := chainhash.NewHashFromHex(strings.Repeat("ef", 32))
+	ask := []transaction.Outpoint{*op(a.TxID(), 0), *op(a.TxID(), 1), *op(b.TxID(), 0), *op(missing, 0)} // b.1 not asked
+	got, err := st.OutputSpendStates(ctx, tokenTopicA, ask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[transaction.Outpoint]bool{*op(a.TxID(), 0): false, *op(a.TxID(), 1): true, *op(b.TxID(), 0): false}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("states = %v, want %v", got, want)
+	}
+	if got, err := st.OutputSpendStates(ctx, tokenTopicB, ask); err != nil || len(got) != 1 || got[*op(a.TxID(), 1)] {
+		t.Fatalf("topic B = %v, %v; want only a.1 unspent", got, err)
+	}
+	plan := testmongo.WinningPlan(t, db, testmongo.FindCmd("engineOutputs", outputSpendStatesFilter(tokenTopicA, ask), nil, 0, 0))
+	testmongo.RequireIndexServed(t, "OutputSpendStates", plan, "topic_1_txid_1_outputIndex_1")
+	// Review P2-6: the filter matches the asked pairs only, never the cross pairs of their txids and vouts (b.1).
+	if n, err := db.Collection("engineOutputs").CountDocuments(ctx, outputSpendStatesFilter(tokenTopicA, ask)); err != nil || n != 3 {
+		t.Fatalf("filter matches %d documents, %v; want the 3 asked that exist", n, err)
 	}
 }

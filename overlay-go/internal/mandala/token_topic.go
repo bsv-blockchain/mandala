@@ -18,7 +18,7 @@ import (
 type TokenTopicDeps struct {
 	Verifier         LinkageVerifier
 	TrustedIssuers   []string
-	MembershipExempt []string // the overlay identity key in production
+	MembershipExempt []string // extra non-issuer exemptions; production wiring sets none
 	Store            StateStore
 	Engine           EngineOutputReader
 	Screening        ScreeningProvider
@@ -106,6 +106,9 @@ func (m *TokenTopicManager) identify(ctx context.Context, beef *transaction.Beef
 		if err := requireUnspent(ctx, m.deps.Spends, m.topic, tx, txidHex, previousCoins); err != nil {
 			return fail(err)
 		}
+	}
+	if err := RequireDistinctInputs(tx); err != nil {
+		return fail(err)
 	}
 	env, err := DecodeEnvelope(OffChainValuesFrom(ctx))
 	if err != nil {
@@ -199,6 +202,25 @@ func requireUnspent(ctx context.Context, spends SpendChecker, topic string, tx *
 			continue
 		}
 		return rInputSpent(fmt.Sprintf("%s.%d", src, in.SourceTxOutIndex), spender)
+	}
+	return nil
+}
+
+// RequireDistinctInputs refuses a transaction that names one outpoint at two input indexes:
+// layer A de-duplicates input indexes, not outpoints, so the ledger would count its value twice.
+// A property of the bytes alone, so the refusal is final.
+func RequireDistinctInputs(tx *transaction.Transaction) error {
+	seen := make(map[string]bool, len(tx.Inputs))
+	for i, in := range tx.Inputs {
+		src := spendSourceTxid(in)
+		if src == "" {
+			continue
+		}
+		op := fmt.Sprintf("%s.%d", src, in.SourceTxOutIndex)
+		if seen[op] {
+			return rDuplicateInput(uint32(i), op)
+		}
+		seen[op] = true
 	}
 	return nil
 }

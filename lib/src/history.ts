@@ -2,6 +2,7 @@ import { WalletInterface } from '@bsv/sdk'
 import { decodeToken, isTokenId } from './brc162.js'
 import { parseAmount } from './amount.js'
 import { TREASURY_BASKET } from './constants.js'
+import { listAllActions, listAllOutputs } from './walletPaging.js'
 
 // ---------------------------------------------------------------------------
 // Public interface
@@ -244,7 +245,7 @@ export function parseActionsToHistory (
 /**
  * Fetch mandala actions from the wallet and parse them to HistoryRows.
  *
- * One `listActions` (label `mandala`) serves every scope. The treasury basket
+ * One paged `listActions` (label `mandala`) serves every scope. The treasury basket
  * listing (the reliable source of customInstructions for treasury outputs)
  * runs only when the scope includes treasury. A `p color` basket is never
  * listed: that would prompt the holder for `color_access`.
@@ -255,21 +256,19 @@ export async function loadHistory (
 ): Promise<HistoryRow[]> {
   const scope = o.scope ?? 'all'
   const [actionsRes, outputsRes] = await Promise.all([
-    wallet.listActions({
+    listAllActions(wallet, {
       labels: ['mandala'],
       labelQueryMode: 'any',
       includeLabels: true,
       includeOutputs: true,
-      includeOutputLockingScripts: true,
-      limit: 1000
-    } as any),
+      includeOutputLockingScripts: true
+    }),
     scope === 'holder'
       ? Promise.resolve({ outputs: [] })
-      : wallet.listOutputs({
+      : listAllOutputs(wallet, {
         basket: TREASURY_BASKET,
-        includeCustomInstructions: true,
-        limit: 1000
-      } as any).catch(() => ({ outputs: [] }))
+        includeCustomInstructions: true
+      }).catch(() => ({ outputs: [] }))
   ])
 
   const ciByOutpoint: Record<string, string> = {}

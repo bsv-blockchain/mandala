@@ -45,14 +45,18 @@ type OwnerIndexDeps struct {
 	// RebuildBalances recomputes mandalaBalances from mandalaTokens (ruling V-11, (*mandala.Store).RebuildBalances).
 	// Required.
 	RebuildBalances func(ctx context.Context) (mandala.BalanceRebuild, error)
+	// RebuildSupply recomputes the mandalaSupply counters from mandalaTokens ((*mandala.Store).RebuildSupply), healing
+	// a counter left behind by a crash or fault between a row write and its counter write. It runs in the same
+	// exclusive section as RebuildBalances, so no submit moves a counter while it is rewritten. Required.
+	RebuildSupply func(ctx context.Context) (mandala.SupplyRebuild, error)
 }
 
 // OwnerIndexMaintenance is D §4.2a rule 5 on the host: at boot and on the interval it (1) refolds every token with
 // admin history inside the exclusive submit gate (a refold must never run beside a live fold), then, in the same
-// exclusive section, sweeps the phantom index rows (V-13) and rebuilds the balances (V-11), then (2) reconciles each
-// topic under the reconcile lock only, beside live submits. The two steps never nest, so with eviction taking the lock
-// and then the gate there is no wait-for cycle. A run never fails the caller: faults are recorded, readiness degrades,
-// and the next run comes sooner (10 s, doubling, capped at the interval).
+// exclusive section, sweeps the phantom index rows (V-13) and rebuilds the balances (V-11) and the supply counters, then
+// (2) reconciles each topic under the reconcile lock only, beside live submits. The two steps never nest, so with
+// eviction taking the lock and then the gate there is no wait-for cycle. A run never fails the caller: faults are
+// recorded, readiness degrades, and the next run comes sooner (10 s, doubling, capped at the interval).
 type OwnerIndexMaintenance struct {
 	d          OwnerIndexDeps
 	mu         sync.Mutex
@@ -64,11 +68,12 @@ type OwnerIndexMaintenance struct {
 	failures   int
 }
 
-// NewOwnerIndexMaintenance builds the maintenance; nothing runs until RunOnce or Start. A nil SweepOwnerIndex or
-// RebuildBalances is a wiring bug and panics: a run without them would leave phantom rows and drifted balances.
+// NewOwnerIndexMaintenance builds the maintenance; nothing runs until RunOnce or Start. A nil SweepOwnerIndex,
+// RebuildBalances or RebuildSupply is a wiring bug and panics: a run without them would leave phantom rows, drifted
+// balances and drifted supply counters.
 func NewOwnerIndexMaintenance(d OwnerIndexDeps) *OwnerIndexMaintenance {
-	if d.SweepOwnerIndex == nil || d.RebuildBalances == nil {
-		panic("wiring: OwnerIndexDeps.SweepOwnerIndex and OwnerIndexDeps.RebuildBalances are required")
+	if d.SweepOwnerIndex == nil || d.RebuildBalances == nil || d.RebuildSupply == nil {
+		panic("wiring: OwnerIndexDeps.SweepOwnerIndex, RebuildBalances and RebuildSupply are required")
 	}
 	if d.Logf == nil {
 		d.Logf = func(string, ...any) {}
@@ -130,7 +135,7 @@ type topicError struct {
 
 // summarizeOwnerIndex joins the run's faults in run order: the refold, the sweep (V-13), the balance rebuild (V-11),
 // then each topic's reconcile.
-func summarizeOwnerIndex(refold []error, sweep, rebuild error, reconcile []topicError) string {
+func summarizeOwnerIndex(refold []error, sweep, rebuild, supply error, reconcile []topicError) string {
 	var parts []string
 	if len(refold) > 0 {
 		parts = append(parts, fmt.Sprintf("refold failed for %d token(s) (%s)", len(refold), errorClasses(refold)))
@@ -140,6 +145,9 @@ func summarizeOwnerIndex(refold []error, sweep, rebuild error, reconcile []topic
 	}
 	if rebuild != nil {
 		parts = append(parts, fmt.Sprintf("balance rebuild failed (%s)", errorClass(rebuild)))
+	}
+	if supply != nil {
+		parts = append(parts, fmt.Sprintf("supply rebuild failed (%s)", errorClass(supply)))
 	}
 	for _, r := range reconcile {
 		parts = append(parts, fmt.Sprintf("reconcile %s failed (%s)", r.topic, errorClass(r.err)))
@@ -167,7 +175,7 @@ func (m *OwnerIndexMaintenance) RunOnce(ctx context.Context) {
 
 func (m *OwnerIndexMaintenance) run(ctx context.Context) {
 	var refoldErrs []error
-	var sweepErr, rebuildErr error
+	var sweepErr, rebuildErr, supplyErr error
 	// Step 1, submit gate only.
 	err := m.d.Gate.Exclusive(ctx, func(ctx context.Context) error {
 		started := time.Now()
@@ -185,7 +193,8 @@ func (m *OwnerIndexMaintenance) run(ctx context.Context) {
 		// Rulings V-13 then V-11. The sweep's debits come first, so the rebuild sums the rows that remain. A fault in
 		// either is recorded like a refold fault (readiness degrades, the next run comes sooner) and the reconcile still
 		// runs: the sweep takes rows of coins that are not unspent admitted, the reconcile repairs rows of coins that
-		// are, so one never undoes the other. A sweep fault skips the rebuild, which would sum a half-swept index.
+		// are, so one never undoes the other. A sweep fault skips both rebuilds, which would sum a half-swept index; the
+		// supply rebuild runs whatever the balance rebuild's outcome (both read the rows, neither the other's output).
 		swept, err := m.d.SweepOwnerIndex(ctx)
 		m.d.Logf("[mandala] owner index sweep: %d row(s) taken back", swept) // also on a fault: those takes stand
 		if err != nil {
@@ -193,15 +202,23 @@ func (m *OwnerIndexMaintenance) run(ctx context.Context) {
 			m.d.Logf("[mandala] owner index error: sweep: %s: %v", errorClass(err), err)
 			return nil
 		}
-		rebuilt, err := m.d.RebuildBalances(ctx)
-		if err != nil {
+		if rebuilt, err := m.d.RebuildBalances(ctx); err != nil {
 			rebuildErr = err
 			m.d.Logf("[mandala] owner index error: balance rebuild: %s: %v", errorClass(err), err)
-			return nil
+		} else {
+			m.d.Logf("[mandala] owner index balances: %d rebuilt", rebuilt.Changed)
+			for _, key := range rebuilt.Unsafe {
+				m.d.Logf("[mandala] owner index balance of %s exceeds the safe amount and was left as it is", key)
+			}
 		}
-		m.d.Logf("[mandala] owner index balances: %d rebuilt", rebuilt.Changed)
-		for _, key := range rebuilt.Unsafe {
-			m.d.Logf("[mandala] owner index balance of %s exceeds the safe amount and was left as it is", key)
+		if rebuilt, err := m.d.RebuildSupply(ctx); err != nil {
+			supplyErr = err
+			m.d.Logf("[mandala] owner index error: supply rebuild: %s: %v", errorClass(err), err)
+		} else {
+			m.d.Logf("[mandala] owner index supply counters: %d rebuilt", rebuilt.Changed)
+			for _, id := range rebuilt.Unsafe {
+				m.d.Logf("[mandala] owner index supply of %s exceeds the safe amount: its mints fail until it is back in range", id)
+			}
 		}
 		return nil
 	})
@@ -224,7 +241,7 @@ func (m *OwnerIndexMaintenance) run(ctx context.Context) {
 				m.d.Logf("[mandala] owner index UNREPAIRABLE outpoint %s", op)
 			}
 			m.mu.Lock()
-			m.status = OwnerIndexStatus{Ran: true, LastRunAt: time.Now(), LastError: summarizeOwnerIndex(refoldErrs, sweepErr, rebuildErr, reconcileErrs), Unrepairable: unrepairable}
+			m.status = OwnerIndexStatus{Ran: true, LastRunAt: time.Now(), LastError: summarizeOwnerIndex(refoldErrs, sweepErr, rebuildErr, supplyErr, reconcileErrs), Unrepairable: unrepairable}
 			m.mu.Unlock()
 			return nil
 		})
@@ -236,7 +253,7 @@ func (m *OwnerIndexMaintenance) run(ctx context.Context) {
 	defer m.mu.Unlock()
 	if err != nil {
 		failed := fmt.Sprintf("owner index run failed (%s)", errorClass(err))
-		if faults := summarizeOwnerIndex(refoldErrs, sweepErr, rebuildErr, nil); faults != "" {
+		if faults := summarizeOwnerIndex(refoldErrs, sweepErr, rebuildErr, supplyErr, nil); faults != "" {
 			failed += "; " + faults
 		}
 		m.status.LastError = failed

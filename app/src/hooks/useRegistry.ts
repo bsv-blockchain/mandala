@@ -11,11 +11,13 @@ export const overlayRegistryKey = ['overlay-registry'] as const
 export const registryAuthKey = (identityKey: string | null) =>
   ['registry-auth', identityKey] as const
 
-/** Overlay cache of the issuer-level identity chain. */
+/** Overlay cache of the issuer-level identity chain (an issuer-signed read, so it waits for the wallet). */
 export function useOverlayRegistry () {
+  const { wallet } = useWallet()
   return useQuery({
     queryKey: overlayRegistryKey,
-    queryFn: fetchRegistry
+    enabled: wallet != null,
+    queryFn: async (): Promise<OverlayRegistryRow[]> => fetchRegistry(wallet as any)
   })
 }
 

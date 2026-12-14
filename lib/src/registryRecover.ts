@@ -13,6 +13,8 @@ import {
   RegistryAuth
 } from './registry.js'
 import { INTENT_TTL_MS, journalList } from './txJournal.js'
+import { isUnjournaledAdmitted } from './overlay.js'
+import { listAllActions } from './walletPaging.js'
 
 function asBytes (v: unknown): number[] | null {
   if (Array.isArray(v) && v.every(n => typeof n === 'number')) return v as number[]
@@ -212,11 +214,10 @@ export async function abortStuckRegistryActions (
   }
 
   try {
-    const res = await wallet.listActions({
+    const res = await listAllActions(wallet, {
       labels: ['mandala', 'registry'],
       labelQueryMode: 'all',
-      includeInputs: true,
-      limit: 100
+      includeInputs: true
     })
     for (const a of res.actions) {
       if (a.status === 'completed' || a.status === 'failed' || a.status === 'unproven') continue
@@ -224,20 +225,21 @@ export async function abortStuckRegistryActions (
       if (ref == null || ref === '') continue
       if (protectedRefs.has(ref)) continue
       if (typeof a.txid === 'string' && protectedTxids.has(a.txid)) continue
+      if (isUnjournaledAdmitted(a.txid, ref)) continue
       const createdAt = actionCreatedAt(a)
       if (createdAt != null && now - createdAt < INTENT_TTL_MS) continue
       try {
         await wallet.abortAction({ reference: ref })
       } catch { /* on-chain already */ }
     }
-  } catch { /* listing unsupported */ }
+  } catch { /* listing unsupported or incomplete: abort nothing */ }
 }
 
 export async function recoverRegistryAuth (p: {
   wallet: WalletInterface
   issuerIdentityKey: string
 }): Promise<RegistryAuth | null> {
-  const row = pickRecoverableRegistryRow(await fetchRegistry())
+  const row = pickRecoverableRegistryRow(await fetchRegistry(p.wallet))
   if (row == null) return await listRegistryAuth(p.wallet)
   const op = `${row.txid}.${row.outputIndex}`
   const listed = await listRegistryAuth(p.wallet)
@@ -250,6 +252,9 @@ export async function recoverRegistryAuth (p: {
   const decoded = script != null ? decodeToken(script) : null
   if (authKeyID == null || decoded == null) throw new Error(`${op} is not a registry authority output`)
   const tokenId = decoded.assetId ?? `${row.txid}_0`
+  // A wallet error stands unless the re-list below shows the output attached
+  // anyway (a replay); matching its text swallowed unrelated failures.
+  let internalizeError: unknown
   try {
     await p.wallet.internalizeAction({
       tx: atomic,
@@ -266,10 +271,11 @@ export async function recoverRegistryAuth (p: {
       description: 'Re-attach identity registry authorization'
     })
   } catch (e) {
-    if (!/already|duplicate|exists/i.test(String(e))) throw e
+    internalizeError = e
   }
   const again = await listRegistryAuth(p.wallet)
   if (again?.authOutpoint === op) return again
+  if (internalizeError !== undefined) throw internalizeError
   // Overlay is the source of truth for the live head. Basket CI is bookkeeping.
   return { authOutpoint: op, authKeyID, tokenId }
 }

@@ -227,7 +227,7 @@ func TestEngineContractUnknownTopic(t *testing.T) {
 	if n := tm.calls.Load(); n != 0 {
 		t.Fatalf("manager ran %d times, want 0", n)
 	}
-	for _, coll := range []string{"engineOutputs", "engineAppliedTransactions"} {
+	for _, coll := range []string{"engineOutputs", "engineAppliedTransactions", "engineBeefs"} {
 		if n := countDocs(t, ctx, db, coll); n != 0 {
 			t.Fatalf("%s holds %d docs, want 0", coll, n)
 		}

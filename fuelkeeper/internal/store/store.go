@@ -91,7 +91,8 @@ type Reservation struct {
 	AssetID          string
 	PairIndex        int
 	FeeScript        string
-	KeyID            string
+	FeePrefix        string // BRC-207 derivation prefix of the fee output
+	FeeSuffix        string // BRC-207 derivation suffix of the fee output
 	FeeAmount        string
 	Status           Status
 	NeedsRecheck     bool
@@ -100,14 +101,28 @@ type Reservation struct {
 	SettledAt        *int64
 	CreatedAt        int64
 	UpdatedAt        int64
+	// RecheckAt and RecheckGap (unix seconds, seconds) schedule rule 2's
+	// watch of a cleared released row: the next chain re-check is due at
+	// RecheckAt; RecheckGap is the gap that produced it. 0 = not watched.
+	// Every consume, release and settle zeroes both, so a row that comes
+	// back to the watch starts its back-off over.
+	RecheckAt  int64
+	RecheckGap int64
 }
 
 // Quotas are the per-requester and global draft limits (spec §4.3 step 2).
 // A limit ≤ 0 refuses every request (fail closed).
+//
+// InFlightTTL (seconds) is how long an admitted request that has neither
+// committed nor ended (EndRequest) keeps counting as in flight: it bounds the
+// damage of a draft that died without cleaning up. The drafter passes the
+// reserving TTL, which already bounds how long a draft may hold fuel.
 type Quotas struct {
-	MaxOutstanding int
-	DailyPairs     int
-	PairsPerMinute int
+	MaxOutstanding   int
+	DailyPairs       int
+	PairsPerMinute   int
+	GlobalDailyPairs int
+	InFlightTTL      int64
 }
 
 // Candidate is a fuel output that may be claimed for a draft.
@@ -124,7 +139,8 @@ type Candidate struct {
 type CommitPair struct {
 	Outpoint  string
 	FeeScript string
-	KeyID     string
+	FeePrefix string
+	FeeSuffix string
 	FeeAmount string
 }
 
@@ -210,6 +226,12 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("store: migrate lock: %w", err)
 		}
 	}
+	// Columns first: an index in the schema may name an added column.
+	for _, c := range addedColumns {
+		if err := s.addColumn(ctx, tx, c); err != nil {
+			return err
+		}
+	}
 	for _, stmt := range strings.Split(schema, ";") {
 		if stmt = strings.TrimSpace(stmt); stmt == "" {
 			continue
@@ -218,8 +240,47 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("store: migrate: %w", err)
 		}
 	}
+	// A database from before the rule-2 watch holds released rows already
+	// cleared (needs_recheck=0) whose draft was signed: the signature stays
+	// spendable while the fuel is, so put them back on the watch, due now.
+	// Idempotent: today a signed released row is always on the watch until
+	// it is found spent (SetRechecked), so only such old rows match.
+	if _, err := tx.ExecContext(ctx, s.q(`UPDATE fuel_reservations SET recheck_at=?
+  WHERE status='released' AND needs_recheck=0 AND recheck_at=0 AND fee_script IS NOT NULL AND fee_script<>''`), s.unix()); err != nil {
+		return fmt.Errorf("store: migrate: watch cleared rows: %w", err)
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store: migrate commit: %w", err)
+	}
+	return nil
+}
+
+// addColumn adds c to its table when the table exists without it (a database
+// created by an older keeper). A missing table is left to the schema.
+func (s *Store) addColumn(ctx context.Context, tx *sql.Tx, c addedColumn) error {
+	if s.driver == DriverPostgres {
+		// No-op when the table does not exist yet or already has the column.
+		if _, err := tx.ExecContext(ctx, `DO $$ BEGIN IF to_regclass('`+c.table+`') IS NOT NULL THEN
+  ALTER TABLE `+c.table+` ADD COLUMN IF NOT EXISTS `+c.ddl+`; END IF; END $$`); err != nil {
+			return fmt.Errorf("store: migrate add %s.%s: %w", c.table, c.column, err)
+		}
+		return nil
+	}
+	var tables, cols int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, c.table).Scan(&tables); err != nil {
+		return fmt.Errorf("store: migrate inspect %s: %w", c.table, err)
+	}
+	if tables == 0 {
+		return nil
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info(?) WHERE name=?`, c.table, c.column).Scan(&cols); err != nil {
+		return fmt.Errorf("store: migrate inspect %s.%s: %w", c.table, c.column, err)
+	}
+	if cols > 0 {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE `+c.table+` ADD COLUMN `+c.ddl); err != nil {
+		return fmt.Errorf("store: migrate add %s.%s: %w", c.table, c.column, err)
 	}
 	return nil
 }
@@ -283,25 +344,26 @@ func b2i(b bool) int {
 }
 
 const reservationCols = `outpoint, satoshis, fuel_script, fuel_beef, derivation_prefix, derivation_suffix,
-  request_id, requester, asset_id, pair_index, fee_script, key_id, fee_amount,
-  status, needs_recheck, txid, expires_at, settled_at, created_at, updated_at`
+  request_id, requester, asset_id, pair_index, fee_script, fee_prefix, fee_suffix, fee_amount,
+  status, needs_recheck, txid, expires_at, settled_at, created_at, updated_at, recheck_at, recheck_gap`
 
 func scanReservations(rows *sql.Rows) ([]Reservation, error) {
 	defer rows.Close()
 	var out []Reservation
 	for rows.Next() {
 		var (
-			r                                 Reservation
-			sats                              int64
-			reqID, requester, assetID         sql.NullString
-			feeScript, keyID, feeAmount, txid sql.NullString
-			status                            string
-			needsRecheck                      int64
-			settledAt                         sql.NullInt64
+			r                          Reservation
+			sats                       int64
+			reqID, requester, assetID  sql.NullString
+			feeScript, feeAmount, txid sql.NullString
+			feePrefix, feeSuffix       sql.NullString
+			status                     string
+			needsRecheck               int64
+			settledAt                  sql.NullInt64
 		)
 		if err := rows.Scan(&r.Outpoint, &sats, &r.FuelScript, &r.FuelBeef, &r.DerivationPrefix, &r.DerivationSuffix,
-			&reqID, &requester, &assetID, &r.PairIndex, &feeScript, &keyID, &feeAmount,
-			&status, &needsRecheck, &txid, &r.ExpiresAt, &settledAt, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			&reqID, &requester, &assetID, &r.PairIndex, &feeScript, &feePrefix, &feeSuffix, &feeAmount,
+			&status, &needsRecheck, &txid, &r.ExpiresAt, &settledAt, &r.CreatedAt, &r.UpdatedAt, &r.RecheckAt, &r.RecheckGap); err != nil {
 			return nil, fmt.Errorf("store: scan reservation: %w", err)
 		}
 		if sats < 0 {
@@ -309,7 +371,8 @@ func scanReservations(rows *sql.Rows) ([]Reservation, error) {
 		}
 		r.Satoshis = uint64(sats)
 		r.RequestID, r.Requester, r.AssetID = reqID.String, requester.String, assetID.String
-		r.FeeScript, r.KeyID, r.FeeAmount, r.Txid = feeScript.String, keyID.String, feeAmount.String, txid.String
+		r.FeeScript, r.FeeAmount, r.Txid = feeScript.String, feeAmount.String, txid.String
+		r.FeePrefix, r.FeeSuffix = feePrefix.String, feeSuffix.String
 		r.Status = Status(status)
 		r.NeedsRecheck = needsRecheck != 0
 		if settledAt.Valid {
@@ -347,13 +410,29 @@ func (s *Store) exec(ctx context.Context, query string, args ...any) (int64, err
 // ---------------------------------------------------------------------------
 // §4.3 step 2: nonce + quota gate
 
+// beginRequestLock is the Postgres advisory lock key every BeginRequest takes.
+const beginRequestLock = "fuelkeeper.store.begin_request"
+
 // BeginRequest records the request nonce and applies the quotas in one
-// transaction serialized per requester (SQLite: BEGIN IMMEDIATE via the DSN;
-// Postgres: pg_advisory_xact_lock(hashtext(requester))). Any verdict other
-// than ok rolls back, so the nonce is only kept for requests that proceed.
-func (s *Store) BeginRequest(ctx context.Context, nonce, requester string, ts int64, q Quotas) (QuotaVerdict, error) {
+// transaction serialized globally (SQLite: BEGIN IMMEDIATE via the DSN;
+// Postgres: one pg_advisory_xact_lock for every requester, since the
+// per-minute cap is global). Any verdict other than ok rolls back, so the
+// nonce is only kept for requests that proceed.
+//
+// The request's rows are claimed only after this gate, so counting rows alone
+// would let a concurrent burst through before any row exists. The admitted
+// request's nonce row therefore carries its pair count, and every quota adds
+// the requests still in flight: admitted within InFlightTTL, not yet ended
+// (EndRequest) or committed (Commit ends it in the same transaction), each
+// counting as outstanding and contributing the pairs it has not claimed yet.
+// Each count is one SQL statement, so on Postgres (READ COMMITTED) a claim
+// landing mid-check cannot be missed by both halves.
+func (s *Store) BeginRequest(ctx context.Context, nonce, requester string, ts int64, pairs int, q Quotas) (QuotaVerdict, error) {
 	if nonce == "" || requester == "" {
 		return "", errors.New("store: BeginRequest needs nonce and requester")
+	}
+	if pairs < 0 {
+		return "", errors.New("store: BeginRequest needs pairs >= 0")
 	}
 	now := s.unix()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -362,18 +441,27 @@ func (s *Store) BeginRequest(ctx context.Context, nonce, requester string, ts in
 	}
 	defer func() { _ = tx.Rollback() }()
 	if s.driver == DriverPostgres {
-		if _, err := tx.ExecContext(ctx, s.q(`SELECT pg_advisory_xact_lock(hashtext(?))`), requester); err != nil {
-			return "", fmt.Errorf("store: requester lock: %w", err)
+		if _, err := tx.ExecContext(ctx, s.q(`SELECT pg_advisory_xact_lock(hashtext(?))`), beginRequestLock); err != nil {
+			return "", fmt.Errorf("store: begin-request lock: %w", err)
 		}
 	}
-	res, err := tx.ExecContext(ctx, s.q(`INSERT INTO fuel_requests(nonce, requester, ts, created_at) VALUES(?, ?, ?, ?)
-  ON CONFLICT(nonce) DO NOTHING`), nonce, requester, ts, now)
+	res, err := tx.ExecContext(ctx, s.q(`INSERT INTO fuel_requests(nonce, requester, ts, created_at, pairs) VALUES(?, ?, ?, ?, ?)
+  ON CONFLICT(nonce) DO NOTHING`), nonce, requester, ts, now, pairs)
 	if err != nil {
 		return "", fmt.Errorf("store: insert nonce: %w", err)
 	}
 	if n, err := res.RowsAffected(); err != nil {
 		return "", fmt.Errorf("store: rows affected: %w", err)
 	} else if n == 0 {
+		return VerdictNonceUsed, nil
+	}
+	// The nonce is also the request id on every reservation row it claims,
+	// which outlive the pruned fuel_requests row: a request id never repeats.
+	var reused int
+	if err := tx.QueryRowContext(ctx, s.q(`SELECT COUNT(*) FROM fuel_reservations WHERE request_id=?`), nonce).Scan(&reused); err != nil {
+		return "", fmt.Errorf("store: request id lookup: %w", err)
+	}
+	if reused > 0 {
 		return VerdictNonceUsed, nil
 	}
 	count := func(query string, args ...any) (int, error) {
@@ -383,32 +471,82 @@ func (s *Store) BeginRequest(ctx context.Context, nonce, requester string, ts in
 		}
 		return c, nil
 	}
-	outstanding, err := count(`SELECT COUNT(DISTINCT request_id) FROM fuel_reservations
-  WHERE requester=? AND status='reserved' AND expires_at>?`, requester, now)
+	inFlightSince := now - q.InFlightTTL
+	outstanding, err := count(`SELECT
+  (SELECT COUNT(DISTINCT request_id) FROM fuel_reservations WHERE requester=? AND status='reserved' AND expires_at>?) +
+  (SELECT COUNT(*) FROM fuel_requests WHERE requester=? AND pairs>0 AND created_at>? AND nonce<>?)`,
+		requester, now, requester, inFlightSince, nonce)
 	if err != nil {
 		return "", err
 	}
 	if outstanding >= q.MaxOutstanding {
 		return VerdictQuota, nil
 	}
-	daily, err := count(`SELECT COUNT(*) FROM fuel_reservations WHERE requester=? AND created_at>?`, requester, now-86400)
+	daily, err := count(`SELECT
+  (SELECT COUNT(*) FROM fuel_reservations WHERE requester=? AND created_at>?) +`+unclaimedInFlight(`q.requester=? AND `),
+		requester, now-86400, requester, inFlightSince, nonce)
 	if err != nil {
 		return "", err
 	}
 	if daily >= q.DailyPairs {
 		return VerdictQuota, nil
 	}
-	perMinute, err := count(`SELECT COUNT(*) FROM fuel_reservations WHERE created_at>?`, now-60)
+	perMinute, err := count(`SELECT
+  (SELECT COUNT(*) FROM fuel_reservations WHERE created_at>?) +`+unclaimedInFlight(``),
+		now-60, inFlightSince, nonce)
 	if err != nil {
 		return "", err
 	}
 	if perMinute >= q.PairsPerMinute {
 		return VerdictUnavailable, nil
 	}
+	globalDaily, err := count(`SELECT
+  (SELECT COUNT(*) FROM fuel_reservations WHERE created_at>?) +`+unclaimedInFlight(``),
+		now-86400, inFlightSince, nonce)
+	if err != nil {
+		return "", err
+	}
+	if globalDaily >= q.GlobalDailyPairs {
+		return VerdictUnavailable, nil
+	}
 	if err := tx.Commit(); err != nil {
 		return "", fmt.Errorf("store: commit: %w", err)
 	}
 	return VerdictOK, nil
+}
+
+// unclaimedInFlight is the scalar subquery summing, over the in-flight
+// requests matching filter (a condition on alias q, ending in AND, or empty),
+// the pairs each has not claimed a row for yet. Its placeholders, after
+// filter's own: the in-flight cutoff, then the nonce to exclude.
+func unclaimedInFlight(filter string) string {
+	return `
+  (SELECT CAST(COALESCE(SUM(CASE WHEN u.pairs > u.claimed THEN u.pairs - u.claimed ELSE 0 END), 0) AS BIGINT) FROM
+    (SELECT q.pairs AS pairs, (SELECT COUNT(*) FROM fuel_reservations f WHERE f.request_id=q.nonce) AS claimed
+     FROM fuel_requests q WHERE ` + filter + `q.pairs>0 AND q.created_at>? AND q.nonce<>?) u)`
+}
+
+// PruneRequests deletes fuel_requests rows whose request ts and admission
+// time are both more than keep ago, and returns how many went. The caller
+// picks keep at least the verifier's ts window (an older nonce is refused on
+// its ts, so its row no longer guards a replay) and at least the in-flight
+// TTL (an older row no longer counts for the quotas). A ts in the future
+// keeps its row. A pruned nonce still cannot be reused while a reservation
+// row carries it as request_id (BeginRequest checks).
+func (s *Store) PruneRequests(ctx context.Context, keep time.Duration) (int64, error) {
+	if keep <= 0 {
+		return 0, errors.New("store: PruneRequests needs keep > 0")
+	}
+	cutoff := s.unix() - int64(keep/time.Second)
+	return s.exec(ctx, `DELETE FROM fuel_requests WHERE ts<? AND created_at<?`, cutoff, cutoff)
+}
+
+// EndRequest takes an admitted request out of flight (BeginRequest): its
+// unclaimed pairs stop counting, and it is no longer outstanding unless it
+// has reserved rows. The drafter calls it on every path that did not commit.
+func (s *Store) EndRequest(ctx context.Context, nonce string) error {
+	_, err := s.exec(ctx, `UPDATE fuel_requests SET pairs=0 WHERE nonce=?`, nonce)
+	return err
 }
 
 // ---------------------------------------------------------------------------
@@ -521,10 +659,10 @@ func (s *Store) Commit(ctx context.Context, requestID string, pairs []CommitPair
 	// Same global lock order as Consume (sorted outpoints): no Postgres deadlock.
 	sorted := append([]CommitPair(nil), pairs...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Outpoint < sorted[j].Outpoint })
-	stmt := s.q(`UPDATE fuel_reservations SET status='reserved', fee_script=?, key_id=?, fee_amount=?, expires_at=?, updated_at=?
+	stmt := s.q(`UPDATE fuel_reservations SET status='reserved', fee_script=?, fee_prefix=?, fee_suffix=?, fee_amount=?, expires_at=?, updated_at=?
   WHERE outpoint=? AND request_id=? AND status='reserving'`)
 	for _, p := range sorted {
-		res, err := tx.ExecContext(ctx, stmt, p.FeeScript, p.KeyID, p.FeeAmount, now+ttl, now, p.Outpoint, requestID)
+		res, err := tx.ExecContext(ctx, stmt, p.FeeScript, p.FeePrefix, p.FeeSuffix, p.FeeAmount, now+ttl, now, p.Outpoint, requestID)
 		if err != nil {
 			return 0, fmt.Errorf("store: commit %s: %w", p.Outpoint, err)
 		}
@@ -535,6 +673,10 @@ func (s *Store) Commit(ctx context.Context, requestID string, pairs []CommitPair
 		if n != 1 {
 			return 0, ErrCommitConflict
 		}
+	}
+	// The request's reserved rows now carry its quota weight: end it.
+	if _, err := tx.ExecContext(ctx, s.q(`UPDATE fuel_requests SET pairs=0 WHERE nonce=?`), requestID); err != nil {
+		return 0, fmt.Errorf("store: commit end request: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("store: commit: %w", err)
@@ -637,7 +779,7 @@ func (s *Store) Consume(ctx context.Context, txid string, items []ConsumeItem) (
 		*states[op] = rowState{found: true, status: Status(status), requestID: reqID.String, txid: rowTxid.String, needsRecheck: needsRecheck != 0}
 	}
 
-	write := s.q(`UPDATE fuel_reservations SET status='consumed', txid=?, settled_at=NULL, updated_at=?
+	write := s.q(`UPDATE fuel_reservations SET status='consumed', txid=?, settled_at=NULL, recheck_at=0, recheck_gap=0, updated_at=?
   WHERE outpoint=? AND status=?`)
 	for _, it := range items {
 		st := states[it.Outpoint]
@@ -670,7 +812,7 @@ func (s *Store) Consume(ctx context.Context, txid string, items []ConsumeItem) (
 // ReleaseRequest is POST /release {requestId}: reserved rows of the request →
 // released, needs_recheck=1. Never touches consumed rows.
 func (s *Store) ReleaseRequest(ctx context.Context, requestID string) (int64, error) {
-	return s.exec(ctx, `UPDATE fuel_reservations SET status='released', needs_recheck=1, updated_at=?
+	return s.exec(ctx, `UPDATE fuel_reservations SET status='released', needs_recheck=1, recheck_at=0, recheck_gap=0, updated_at=?
   WHERE request_id=? AND status='reserved'`, s.unix(), requestID)
 }
 
@@ -692,7 +834,7 @@ func (s *Store) ReleaseEvicted(ctx context.Context, txid string, outpoints []str
 	defer func() { _ = tx.Rollback() }()
 	sorted := append([]string(nil), outpoints...)
 	sort.Strings(sorted) // same global lock order as Consume
-	stmt := s.q(`UPDATE fuel_reservations SET status='released', needs_recheck=1, updated_at=?
+	stmt := s.q(`UPDATE fuel_reservations SET status='released', needs_recheck=1, recheck_at=0, recheck_gap=0, updated_at=?
   WHERE outpoint=? AND txid=? AND status='consumed'`)
 	var total int64
 	for _, op := range sorted {
@@ -719,7 +861,7 @@ func (s *Store) ReleaseByRule4(ctx context.Context, txid string) (int64, error) 
 	if txid == "" {
 		return 0, errors.New("store: ReleaseByRule4 needs txid")
 	}
-	return s.exec(ctx, `UPDATE fuel_reservations SET status='released', needs_recheck=1, updated_at=?
+	return s.exec(ctx, `UPDATE fuel_reservations SET status='released', needs_recheck=1, recheck_at=0, recheck_gap=0, updated_at=?
   WHERE txid=? AND status='consumed' AND settled_at IS NULL`, s.unix(), txid)
 }
 
@@ -735,13 +877,15 @@ func (s *Store) ByRequest(ctx context.Context, requestID string) ([]Reservation,
 
 // MarkSettled records a successful settle (§4.6): a consumed, released or
 // spent_external row carrying this txid → consumed with settled_at. The
-// released/spent_external cases repair a wrongful release.
+// released/spent_external cases repair a wrongful release, which /settle
+// reaches only when the overlay admits the txid after the release (rule 4's
+// 404 path); a tx the overlay evicted (410) or finally refused never settles.
 func (s *Store) MarkSettled(ctx context.Context, outpoint, txid string) (bool, error) {
 	if txid == "" {
 		return false, errors.New("store: MarkSettled needs txid")
 	}
 	now := s.unix()
-	n, err := s.exec(ctx, `UPDATE fuel_reservations SET status='consumed', needs_recheck=0, settled_at=?, updated_at=?
+	n, err := s.exec(ctx, `UPDATE fuel_reservations SET status='consumed', needs_recheck=0, settled_at=?, recheck_at=0, recheck_gap=0, updated_at=?
   WHERE outpoint=? AND txid=? AND status IN ('consumed','released','spent_external')`, now, now, outpoint, txid)
 	if err != nil {
 		return false, err
@@ -761,48 +905,67 @@ func (s *Store) ExpiredReserving(ctx context.Context) ([]Reservation, error) {
 // needs_recheck=1 (rule 1: the holder may have broadcast the bare draft).
 func (s *Store) ExpireReserved(ctx context.Context) (int64, error) {
 	now := s.unix()
-	return s.exec(ctx, `UPDATE fuel_reservations SET status='released', needs_recheck=1, updated_at=?
+	return s.exec(ctx, `UPDATE fuel_reservations SET status='released', needs_recheck=1, recheck_at=0, recheck_gap=0, updated_at=?
   WHERE status='reserved' AND expires_at<?`, now, now)
 }
 
-// RecheckPending lists released rows awaiting a chain check (rule 2), oldest
-// first.
+// inRecheck is the condition for a released row rule 2 still looks at:
+// awaiting its first chain check (needs_recheck=1) or cleared but watched
+// (recheck_at > 0).
+const inRecheck = `status='released' AND (needs_recheck=1 OR recheck_at>0)`
+
+// RecheckPending lists released rows due for a chain check (rule 2), oldest
+// update first: rows awaiting their first check, and watched rows whose
+// recheck_at has come.
 func (s *Store) RecheckPending(ctx context.Context, limit int) ([]Reservation, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
-	return s.selectReservations(ctx, `status='released' AND needs_recheck=1 ORDER BY updated_at, outpoint LIMIT ?`, limit)
+	return s.selectReservations(ctx, `status='released' AND (needs_recheck=1 OR (recheck_at>0 AND recheck_at<=?))
+  ORDER BY updated_at, outpoint LIMIT ?`, s.unix(), limit)
 }
 
-// SetRechecked records a rule-2 verdict: unspent → needs_recheck=0 (claimable
-// again); spent → spent_external (terminal). CAS on released,
-// needs_recheck=1. The bool is true only when this call made the transition;
-// false means the row moved on meanwhile (e.g. /settle repaired it to
-// consumed), so the caller must not deny the requester on a stale verdict.
-func (s *Store) SetRechecked(ctx context.Context, outpoint string, unspent bool) (bool, error) {
-	query := `UPDATE fuel_reservations SET status='spent_external', needs_recheck=0, updated_at=?
-  WHERE outpoint=? AND status='released' AND needs_recheck=1`
+// SetRechecked records a rule-2 verdict: unspent → needs_recheck=0 (its last
+// holder may submit late), and with watchGap > 0 the row stays watched: the
+// next re-check is due watchGap seconds from now (watchGap ≤ 0 ends the
+// watch); spent → spent_external (terminal, never watched). CAS on a released
+// row rule 2 still looks at. The bool is true only when this call made the
+// transition; false means the row moved on meanwhile (e.g. /settle repaired
+// it to consumed), so the caller must not deny the requester on a stale
+// verdict.
+func (s *Store) SetRechecked(ctx context.Context, outpoint string, unspent bool, watchGap int64) (bool, error) {
+	now := s.unix()
+	query := `UPDATE fuel_reservations SET status='spent_external', needs_recheck=0, recheck_at=0, updated_at=?
+  WHERE outpoint=? AND ` + inRecheck
+	args := []any{now, outpoint}
 	if unspent {
-		query = `UPDATE fuel_reservations SET needs_recheck=0, updated_at=?
-  WHERE outpoint=? AND status='released' AND needs_recheck=1`
+		at := int64(0)
+		if watchGap > 0 {
+			at = now + watchGap
+		} else {
+			watchGap = 0
+		}
+		query = `UPDATE fuel_reservations SET needs_recheck=0, recheck_at=?, recheck_gap=?, updated_at=?
+  WHERE outpoint=? AND ` + inRecheck
+		args = []any{at, watchGap, now, outpoint}
 	}
-	n, err := s.exec(ctx, query, s.unix(), outpoint)
+	n, err := s.exec(ctx, query, args...)
 	if err != nil {
 		return false, err
 	}
 	return n == 1, nil
 }
 
-// TouchRecheck moves a released, needs_recheck=1 row to the back of the
+// TouchRecheck moves a row rule 2 still looks at to the back of the
 // RecheckPending queue (updated_at = now) without changing anything else, so
 // a row whose chain check keeps failing cannot starve the rows behind it.
-// CAS on released, needs_recheck=1: a row that moved on is left alone.
+// CAS on the same condition: a row that moved on is left alone.
 func (s *Store) TouchRecheck(ctx context.Context, outpoint string) error {
 	if outpoint == "" {
 		return errors.New("store: TouchRecheck needs outpoint")
 	}
 	_, err := s.exec(ctx, `UPDATE fuel_reservations SET updated_at=?
-  WHERE outpoint=? AND status='released' AND needs_recheck=1`, s.unix(), outpoint)
+  WHERE outpoint=? AND `+inRecheck, s.unix(), outpoint)
 	return err
 }
 

@@ -20,7 +20,7 @@ func TestWorkedExample(t *testing.T) {
 	require.Equal(t, 1, k)
 	f, err := FeePerPair(defaults, 10)
 	require.NoError(t, err)
-	require.Equal(t, int64(20), f)
+	require.Equal(t, uint64(20), f)
 }
 
 func TestSizeDraft_GrowsAndCaps(t *testing.T) {
@@ -37,19 +37,27 @@ func TestSizeDraft_GrowsAndCaps(t *testing.T) {
 func TestFeePerPair_Rounding(t *testing.T) {
 	f, err := FeePerPair(defaults, 1)
 	require.NoError(t, err)
-	require.Equal(t, int64(2), f) // ceil(1*2000/1000)
+	require.Equal(t, uint64(2), f) // ceil(1*2000/1000)
 	f, err = FeePerPair(Params{D: 30, BSVRatePerKb: 100, KMax: 4}, 7)
 	require.NoError(t, err)
-	require.Equal(t, int64(3), f) // covered=300, ceil(2100/1000)=3
+	require.Equal(t, uint64(3), f) // covered=300, ceil(2100/1000)=3
 }
 
 func TestFeePerPair_Bounds(t *testing.T) {
 	_, err := FeePerPair(defaults, 0)
 	require.Error(t, err)
-	_, err = FeePerPair(defaults, 9007199254740992)
-	require.Error(t, err)
+	// BRC-162 amounts are uint64: no 2^53 cap on the rate or the fee.
+	f, err := FeePerPair(defaults, 9007199254740992)
+	require.NoError(t, err)
+	require.Equal(t, uint64(18014398509481984), f) // 2^53 * 2000 / 1000
+	_, err = FeePerPair(defaults, 1<<62)
+	require.Error(t, err, "product overflow must be detected, not wrapped")
 	_, err = FeePerPair(Params{D: 1 << 60, BSVRatePerKb: 1, KMax: 4}, 9007199254740991)
 	require.Error(t, err, "product overflow must be detected, not wrapped")
+	// The largest fee that fits: ceil without overflowing near 2^64.
+	f, err = FeePerPair(Params{D: 1, BSVRatePerKb: 1, KMax: 4}, ^uint64(0)/1000)
+	require.NoError(t, err)
+	require.Equal(t, ^uint64(0)/1000, f)
 }
 
 func TestChangeDustTracksRate(t *testing.T) {

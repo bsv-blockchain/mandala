@@ -24,8 +24,8 @@ func TrustedSet(keys []string, owner string) (map[string]bool, error) {
 }
 
 // ExemptKeys ports TS exemptKeys (Q2/mandala/MandalaTopicManager.ts:92-103): the configured
-// membership-exempt keys (the overlay identity in production), held to the trusted issuers'
-// spelling. nil is no exemption. The result is a copy.
+// membership-exempt keys beyond the trusted issuers (production wiring sets none: the overlay
+// identity is not exempt), held to the trusted issuers' spelling. nil is no exemption. The result is a copy.
 func ExemptKeys(keys []string, owner string) ([]string, error) {
 	out := make([]string, 0, len(keys))
 	for _, key := range keys {
