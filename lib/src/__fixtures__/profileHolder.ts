@@ -12,7 +12,7 @@
  * The basename starts with `profile` because this file imports the color
  * module, which only the profile entry may do (coreIsolation.test.ts).
  */
-import { Hash, PrivateKey, Utils, type WalletInterface } from '@bsv/sdk'
+import { PrivateKey, type WalletInterface } from '@bsv/sdk'
 import { WalletPermissionsManager } from '@bsv/wallet-toolbox-client'
 import { createColorModule, type ColorPermissionModule, type RequiredProfileHandler } from '@bsv/color-permission-module'
 import { FakeWallet, memoryColorStore, withOriginator, type MemoryColorStore } from './fakeWallet.js'

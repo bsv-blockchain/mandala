@@ -89,7 +89,7 @@ export default function BankingMock({ assetId: controlledAssetId }: BankingMockP
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-[27px] font-semibold tracking-[-0.5px] leading-tight">Banking</h1>
-          <p className="text-[13px] text-muted-foreground mt-[3px]">Demo deposit feed &amp; reserve reconciliation — issuance lives on Operations</p>
+          <p className="text-[13px] text-muted-foreground mt-[3px]">Simulated deposit feed (demo data in this browser, not a real bank) &amp; reserve reconciliation</p>
         </div>
         {controlledAssetId == null && (
           <Select
@@ -242,14 +242,17 @@ export default function BankingMock({ assetId: controlledAssetId }: BankingMockP
                   {recon.drift > 0n ? '+' : ''}{displayAmount(recon.drift, decimals)}
                 </span>
               </div>
-              {/* Amber callout — how to close the gap */}
+              {/* Amber callout — what the gap means. The feed is simulated, so
+                  it must never tell the operator to issue or redeem real
+                  tokens to match it. */}
               {hasDrift && (
                 <div className="bg-warning/[0.08] rounded px-[13px] py-[10px] text-[11.5px] text-warning leading-[1.4]">
                   <span className="font-semibold">
                     {recon.drift > 0n
-                      ? 'Bank reserves exceed on-chain supply — issue tokens from the Operations page to match.'
-                      : 'On-chain supply exceeds bank reserves — redeem tokens from the Operations page (or add deposits) to match.'}
-                  </span>
+                      ? 'The simulated bank balance exceeds on-chain supply.'
+                      : 'On-chain supply exceeds the simulated bank balance.'}
+                  </span>{' '}
+                  This feed is demo data, not a real bank: do not issue or redeem tokens to match it.
                 </div>
               )}
               {/* Reconciled callout */}

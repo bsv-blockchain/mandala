@@ -121,6 +121,8 @@ func (f *batchFixture) requireIndexed(t *testing.T, ctx context.Context) {
 			t.Fatalf("linkage records for output %d = %d, want 1", vout, n)
 		}
 	}
+	// The transfer moved value and minted none: the supply counter still equals the row scan, on either index path.
+	requireSupply(t, f.st, f.tokenID, 100, "after the transfer")
 }
 
 // A transfer whose owners identify journalled is indexed in one bulk per collection. The spend keeps its
@@ -135,8 +137,8 @@ func TestTokenLookupBatchesAJournalledTransfer(t *testing.T) {
 	f.commit(t, ctx)
 	on.Store(false)
 	f.requireIndexed(t, ctx)
-	if got := n.Load(); got != 5 {
-		t.Fatalf("commands for the transfer's lookup = %d, want 5 (take, debit, linkage, tokens, credits)", got)
+	if got := n.Load(); got != 7 {
+		t.Fatalf("commands for the transfer's lookup = %d, want 7 (take, its supply debit, debit, linkage, tokens, their supply credit, credits)", got)
 	}
 	// a replayed notification changes nothing and credits nothing twice
 	lkAdmit(t, f.ls, f.xfer, f.ls.Topic(), 0, 1)
@@ -223,6 +225,13 @@ func TestStoreTokensIfAbsentReportsEachInsert(t *testing.T) {
 	if err != nil || len(got) != 3 || !got[0] || got[1] || !got[2] {
 		t.Fatalf("inserted = %v (%v), want [true false true]", got, err)
 	}
+	// Every inserted row is in the supply counter exactly once: the fixture's issue of 100, one row from
+	// StoreTokenIfAbsent and two from the bulk.
+	requireSupply(t, f.st, f.tokenID, 103, "after the bulk insert")
+	if _, err := f.st.StoreTokensIfAbsent(ctx, []TokenRecord{row(0), row(1), row(2)}); err != nil {
+		t.Fatal(err)
+	}
+	requireSupply(t, f.st, f.tokenID, 103, "after a replayed bulk insert")
 }
 
 // The hand-over is bounded: batches of submits that never commit are evicted oldest first.

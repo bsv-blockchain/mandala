@@ -19,7 +19,8 @@ type AdminStore interface {
 	ListKYC(ctx context.Context) ([]mandala.KYCRow, error)
 	GetAssetState(ctx context.Context, tokenID string) (mandala.AssetAdminState, error)
 	GetTokenRow(ctx context.Context, txid string, vout uint32) (*mandala.TokenRecord, error)
-	FindAdminHistory(ctx context.Context, tokenID string, limit, skip int64) ([]mandala.AdminHistoryEntry, error)
+	EachAdminHistory(ctx context.Context, tokenID string, fn func(mandala.AdminHistoryEntry) error) error
+	SummarizeAdminHistory(ctx context.Context, tokenID string) (mandala.AdminHistorySummary, error)
 	PageAdminHistoryNewestFirst(ctx context.Context, tokenID string, limit, offset int64) ([]mandala.AdminHistoryEntry, error)
 	ListAuthorities(ctx context.Context, topic, tokenID string) ([]mandala.AuthorityRecord, error)
 	ListRegistryRecords(ctx context.Context, limit, skip int64) ([]mandala.TokenRegistryRecord, error)
@@ -34,11 +35,11 @@ type OutputBeefWhereFunc func(ctx context.Context, txid string, vout uint32, acc
 // registryTxNotFound is shared with overlay/src/index.ts.
 const registryTxNotFound = "registry tx not in overlay storage"
 
-// registerAdminRoutes wires the KYC registry routes (A1.5: same URLs, tm_mandala_kyc). /admin/registry is gated;
-// its BEEF recovery route is public.
-func registerAdminRoutes(f *fiber.App, store AdminStore, beefWhere OutputBeefWhereFunc, adminToken string) {
+// registerAdminRoutes wires the KYC registry routes (A1.5: same URLs, tm_mandala_kyc). /admin/registry is behind
+// adminGate (AdminAuthMiddleware); its BEEF recovery route is public.
+func registerAdminRoutes(f *fiber.App, store AdminStore, beefWhere OutputBeefWhereFunc, adminGate fiber.Handler) {
 	f.Get("/admin/registry/beef/:txid", beefWhereHandler(beefWhere, isKYCTopic, registryTxNotFound))
-	f.Get("/admin/registry", AdminAuthMiddleware(adminToken), registryHandler(store))
+	f.Get("/admin/registry", adminGate, registryHandler(store))
 }
 
 func isKYCTopic(topic string) bool { return topic == mandala.KYCTopic }
@@ -60,9 +61,9 @@ func registryHandler(store AdminStore) fiber.Handler {
 	}
 }
 
-// registerAdmissionRoute wires GET /admin/admission/:txid, gated like /admin/registry (bearer + narrowed CORS).
-func registerAdmissionRoute(f *fiber.App, rec AdmissionRecorder, proof AppliedAdmissionProof, signer mandala.AdmissionSigner, adminToken string) {
-	f.Get("/admin/admission/:txid", AdminAuthMiddleware(adminToken), admissionHandler(rec, proof, signer))
+// registerAdmissionRoute wires GET /admin/admission/:txid, gated like /admin/registry (adminGate + narrowed CORS).
+func registerAdmissionRoute(f *fiber.App, rec AdmissionRecorder, proof AppliedAdmissionProof, signer mandala.AdmissionSigner, adminGate fiber.Handler) {
+	f.Get("/admin/admission/:txid", adminGate, admissionHandler(rec, proof, signer))
 }
 
 // txid64Hex matches the only txid shape this API accepts, after lowercasing.
@@ -91,7 +92,7 @@ func admissionHandler(rec AdmissionRecorder, proof AppliedAdmissionProof, signer
 		if rec != nil {
 			record, err := rec.GetAdmission(ctx, txid)
 			if err != nil {
-				return verdictResponse(c, verdictUnavailable, "admission record lookup failed: "+err.Error(), "")
+				return verdictResponse(c, verdictUnavailable, logCause(c, "admission record lookup failed", err), "")
 			}
 			switch {
 			case record == nil:
@@ -108,7 +109,7 @@ func admissionHandler(rec AdmissionRecorder, proof AppliedAdmissionProof, signer
 		if proof != nil {
 			applied, err := proof(ctx, txid)
 			if err != nil {
-				return verdictResponse(c, verdictUnavailable, "applied-transaction lookup failed: "+err.Error(), "")
+				return verdictResponse(c, verdictUnavailable, logCause(c, "applied-transaction lookup failed", err), "")
 			}
 			adm := map[string]mandala.TopicAdmission{}
 			for topic, outs := range applied {
@@ -182,7 +183,8 @@ func beefWhereHandler(where OutputBeefWhereFunc, accept func(topic string) bool,
 	}
 }
 
-// adminErrorResponse mirrors overlay/src/index.ts's 500 {"error": String(e)}.
+// adminErrorResponse keeps overlay/src/index.ts's 500 {"error": string} shape, with a fixed string: the cause is
+// logged, never echoed (S19).
 func adminErrorResponse(c *fiber.Ctx, err error) error {
-	return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+	return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": logCause(c, "internal error", err)})
 }

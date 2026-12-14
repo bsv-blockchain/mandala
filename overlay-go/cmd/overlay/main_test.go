@@ -5,6 +5,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/sirdeggen/mandala/overlay-go/internal/wiring"
 )
 
 const (
@@ -45,6 +48,25 @@ func TestLoadConfigArcadeCallbackTokenDefaultsEmpty(t *testing.T) {
 	}
 }
 
+// EVICTION_SETTLE_DELAY is a Go duration; unset leaves the worker's default (0); anything else is refused.
+func TestLoadConfigEvictionSettleDelay(t *testing.T) {
+	cfg, err := loadConfig(envMap(requiredEnv()))
+	if err != nil || cfg.EvictionSettleDelay != 0 {
+		t.Fatalf("unset: %v, %v", cfg.EvictionSettleDelay, err)
+	}
+	vars := requiredEnv()
+	vars["EVICTION_SETTLE_DELAY"] = "90s"
+	if cfg, err := loadConfig(envMap(vars)); err != nil || cfg.EvictionSettleDelay != 90*time.Second {
+		t.Fatalf("90s: %v, %v", cfg.EvictionSettleDelay, err)
+	}
+	for _, bad := range []string{"ten minutes", "-1m", "0"} {
+		vars["EVICTION_SETTLE_DELAY"] = bad
+		if _, err := loadConfig(envMap(vars)); err == nil || !strings.Contains(err.Error(), "EVICTION_SETTLE_DELAY") {
+			t.Fatalf("%q: err %v, want a refusal naming the variable", bad, err)
+		}
+	}
+}
+
 func TestLoadConfigMissingRequiredVarFails(t *testing.T) {
 	vars := requiredEnv()
 	delete(vars, "NODE_NAME")
@@ -53,12 +75,43 @@ func TestLoadConfigMissingRequiredVarFails(t *testing.T) {
 	}
 }
 
+const strongAdminToken = "0123456789abcdef0123456789abcdef" // 32 bytes
+
 func TestLoadConfigReadsAdminAPIToken(t *testing.T) {
 	vars := requiredEnv()
-	vars["ADMIN_API_TOKEN"] = "shh-console-token"
+	vars["ADMIN_API_TOKEN"] = strongAdminToken
 	cfg, err := loadConfig(envMap(vars))
-	if err != nil || cfg.AdminAPIToken != "shh-console-token" {
+	if err != nil || cfg.AdminAPIToken != strongAdminToken {
 		t.Fatalf("cfg.AdminAPIToken = %q, err %v", cfg.AdminAPIToken, err)
+	}
+}
+
+// The bearer bypasses the signed gate, so a guessable or mangled one is a boot error, not a silent weakness.
+func TestLoadConfigRejectsWeakAdminAPIToken(t *testing.T) {
+	for name, tok := range map[string]string{
+		"short":            "shh-console-token",
+		"trailing newline": strongAdminToken + "\n",
+		"inner space":      "0123456789abcdef 0123456789abcdef",
+		"leading tab":      "\t" + strongAdminToken,
+	} {
+		t.Run(name, func(t *testing.T) {
+			vars := requiredEnv()
+			vars["ADMIN_API_TOKEN"] = tok
+			if _, err := loadConfig(envMap(vars)); err == nil || !strings.Contains(err.Error(), "ADMIN_API_TOKEN") {
+				t.Fatalf("err = %v, want an ADMIN_API_TOKEN boot error", err)
+			}
+		})
+	}
+}
+
+// Signed admin requests are bound to HOSTING_URL's origin, so it must have one.
+func TestLoadConfigRejectsHostingURLWithoutOrigin(t *testing.T) {
+	for _, raw := range []string{"localhost:8081", "overlay.example", "ftp://overlay.example"} {
+		vars := requiredEnv()
+		vars["HOSTING_URL"] = raw
+		if _, err := loadConfig(envMap(vars)); err == nil || !strings.Contains(err.Error(), "HOSTING_URL") {
+			t.Fatalf("HOSTING_URL %q: err = %v, want a HOSTING_URL boot error", raw, err)
+		}
 	}
 }
 
@@ -180,6 +233,64 @@ func TestLoadConfigCheckOrder(t *testing.T) {
 	}
 }
 
+// SANCTIONS_LIST_FILE is required on main unless SANCTIONS_DISABLED=true says so explicitly; on test it is optional.
+// loadConfig takes the path as given: Build reads and validates the file.
+func TestLoadConfigSanctions(t *testing.T) {
+	const required = `SANCTIONS_LIST_FILE is required on NETWORK=main (set SANCTIONS_DISABLED=true to run without sanctions screening)`
+	cases := []struct {
+		name     string
+		network  string
+		file     string
+		disabled string
+		wantFile string
+		err      string
+	}{
+		{"main without a list", "main", "", "", "", required},
+		{"main with disabled=false", "main", "", "false", "", required},
+		{"main with a list", "main", "/etc/mandala/sanctions.json", "", "/etc/mandala/sanctions.json", ""},
+		{"main disabled explicitly", "main", "", "true", "", ""},
+		{"test without a list", "test", "", "", "", ""},
+		{"test with a list", "test", "/s.json", "", "/s.json", ""},
+		{"disabled is not a boolean", "test", "", "yes", "", `SANCTIONS_DISABLED must be "true", "false" or unset, got "yes"`},
+		{"disabled and a list", "main", "/s.json", "true", "", "SANCTIONS_DISABLED=true and SANCTIONS_LIST_FILE are both set; pick one"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vars := requiredEnv()
+			vars["NETWORK"] = tc.network
+			vars["SANCTIONS_LIST_FILE"] = tc.file
+			vars["SANCTIONS_DISABLED"] = tc.disabled
+			if tc.network == "main" { // main also requires Arcade and its callback token (S5), checked before the list
+				vars["ARCADE_URL"] = "https://arcade.example"
+				vars["ARCADE_CALLBACK_TOKEN"] = strings.Repeat("t", 32)
+			}
+			cfg, err := loadConfig(envMap(vars))
+			if tc.err != "" {
+				if err == nil || err.Error() != tc.err {
+					t.Fatalf("err = %v, want %q", err, tc.err)
+				}
+				return
+			}
+			if err != nil || cfg.SanctionsListFile != tc.wantFile {
+				t.Fatalf("SanctionsListFile = %q, err %v; want %q", cfg.SanctionsListFile, err, tc.wantFile)
+			}
+		})
+	}
+}
+
+// Running without a list is a startup warning on either network; with one there is none.
+func TestSanctionsWarning(t *testing.T) {
+	if w := sanctionsWarning(wiring.Config{Network: "main"}); !strings.Contains(w, "SANCTIONS_DISABLED=true") {
+		t.Fatalf("main, disabled: %q", w)
+	}
+	if w := sanctionsWarning(wiring.Config{Network: "test"}); !strings.Contains(w, "SANCTIONS_LIST_FILE is not set") {
+		t.Fatalf("test, no list: %q", w)
+	}
+	if w := sanctionsWarning(wiring.Config{Network: "main", SanctionsListFile: "/s.json"}); w != "" {
+		t.Fatalf("with a list: %q", w)
+	}
+}
+
 func TestParsePort(t *testing.T) {
 	for _, c := range []struct{ raw, want string }{{"", "8080"}, {"8081", "8081"}, {"1", "1"}, {"65535", "65535"}} {
 		if got, err := parsePort(c.raw); err != nil || got != c.want {
@@ -213,10 +324,11 @@ func TestRunBootsBeforeItListensAndClosesAfterShutdown(t *testing.T) {
 		"loadConfig(os.Getenv)",
 		`parsePort(os.Getenv("PORT"))`,
 		"checkKeySplit(",
+		"httpapi.LimitsFromEnv(os.Getenv)",
 		"wiring.Build(",
 		"app.Start(",
 		"len(app.Tokens.Registered())",
-		"httpapi.New(app)",
+		"httpapi.New(app, httpapi.WithLimits(limits))",
 		`fiberApp.Listen(":" + port)`,
 		"fiberApp.ShutdownWithContext(",
 		"stop(shutdownCtx)",
@@ -374,5 +486,71 @@ func TestCheckKeySplit(t *testing.T) {
 	}
 	if warn, _ := checkKeySplit("test", "SERVER_PRIVATE_KEY_FILE", gPriv, []string{keyG}); !strings.Contains(warn, "(SERVER_PRIVATE_KEY_FILE)") {
 		t.Fatalf("shared key from file on test: warn %q, want it to name SERVER_PRIVATE_KEY_FILE", warn)
+	}
+}
+
+// P5: ENGINE_RETENTION_DEPTH is opt-in (blank or 0 = off), at least wiring.MinRetentionDepth, and needs ARCADE_URL:
+// the depth is counted from Chaintracks' tip.
+func TestLoadConfigEngineRetentionDepth(t *testing.T) {
+	for _, c := range []struct {
+		depth, arcade string
+		want          uint32
+		wantErr       bool
+	}{
+		{"", "", 0, false},
+		{"0", "", 0, false},
+		{"1000", "https://arcade.example", 1000, false},
+		{"1000", "", 0, true},
+		{"99", "https://arcade.example", 0, true},
+		{"-5", "https://arcade.example", 0, true},
+		{"1e3", "https://arcade.example", 0, true},
+		{"01000", "https://arcade.example", 0, true},
+	} {
+		vars := requiredEnv()
+		vars["ENGINE_RETENTION_DEPTH"] = c.depth
+		vars["ARCADE_URL"] = c.arcade
+		cfg, err := loadConfig(envMap(vars))
+		if (err != nil) != c.wantErr || (err == nil && cfg.RetentionDepth != c.want) {
+			t.Fatalf("depth %q arcade %q: RetentionDepth=%d err=%v", c.depth, c.arcade, cfg.RetentionDepth, err)
+		}
+	}
+}
+
+// S5: on main the overlay refuses to boot without Arcade (the scripts-only tracker accepts every merkle root and
+// nothing is broadcast); with Arcade, a callback token is either unset (today: /arc-ingest unmounted, one log line)
+// or at least 32 bytes.
+func TestLoadConfigArcadeRules(t *testing.T) {
+	token32 := strings.Repeat("t", 32)
+	for _, c := range []struct {
+		name, network, arcade, token, wantErr string
+	}{
+		{"main without Arcade", "main", "", "", "NETWORK=main requires ARCADE_URL: without Arcade every merkle root is accepted and nothing is broadcast"},
+		{"main without Arcade, token set", "main", "", token32, "NETWORK=main requires ARCADE_URL: without Arcade every merkle root is accepted and nothing is broadcast"},
+		{"main with Arcade and a 32-byte token", "main", "https://arcade.example", token32, ""},
+		{"main with Arcade, token unset", "main", "https://arcade.example", "", "NETWORK=main requires ARCADE_CALLBACK_TOKEN (at least 32 bytes): without it /arc-ingest is not mounted, so proofs are never ingested and terminal transactions never evicted"},
+		{"test without Arcade", "test", "", "", ""},
+		{"short token with Arcade", "test", "https://arcade.example", strings.Repeat("t", 31), "ARCADE_CALLBACK_TOKEN must be at least 32 bytes, got 31"},
+		{"short token on main", "main", "https://arcade.example", "short", "ARCADE_CALLBACK_TOKEN must be at least 32 bytes, got 5"},
+		{"short token without Arcade is unused", "test", "", "short", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			vars := requiredEnv()
+			vars["NETWORK"] = c.network
+			vars["ARCADE_URL"] = c.arcade
+			vars["ARCADE_CALLBACK_TOKEN"] = c.token
+			if c.network == "main" { // main also requires a sanctions list or the explicit opt-out, checked after Arcade
+				vars["SANCTIONS_DISABLED"] = "true"
+			}
+			_, err := loadConfig(envMap(vars))
+			if c.wantErr == "" {
+				if err != nil {
+					t.Fatalf("err = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || err.Error() != c.wantErr {
+				t.Fatalf("err = %v, want %q", err, c.wantErr)
+			}
+		})
 	}
 }

@@ -1,6 +1,6 @@
 /**
  * The Mandala issuer-v1 handler on the REAL `@bsv/color-permission-module`
- * (0.2.0 at ts-stack 993c98b, B7 + #1338), registered on a wallet-toolbox
+ * (0.2.2, B7 + #1338), registered on a wallet-toolbox
  * `WalletPermissionsManager` over the lib's FakeWallet (profileHolder.ts):
  *
  * - the handler is the module's `RequiredProfileHandler` (compile time);
@@ -11,7 +11,7 @@
  *   tagged `color_offline`, and is never submitted by the module;
  * - the Mandala provider answers spendability (and the asset's deploy) from
  *   the host ledger while the overlay is unreachable;
- * - #1338: every output the module files carries its `p color <sha256(suffix)>`
+ * - #1338: every output the module files carries its own `p color <64 hex>`
  *   tag, an output without it is never selected, and the module hands the
  *   wallet the selected inputs' source transactions in `inputBEEF`.
  */

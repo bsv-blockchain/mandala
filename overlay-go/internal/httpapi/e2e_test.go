@@ -3,7 +3,9 @@ package httpapi_test
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -14,8 +16,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/gofiber/fiber/v2"
 
 	"github.com/sirdeggen/mandala/overlay-go/internal/brc162"
@@ -108,7 +112,62 @@ func e2eSubmit(t *testing.T, o e2eOverlay, b *mandalatest.Built, topics ...strin
 
 func e2eGet(t *testing.T, o e2eOverlay, path string) (int, []byte) {
 	t.Helper()
-	return e2eDo(t, o, httptest.NewRequest(http.MethodGet, path, nil))
+	return e2eDo(t, o, e2eSignedGet(t, path))
+}
+
+// e2eSignedGet is a GET signed by the trusted issuer the way the console signs its admin requests (fresh timestamp
+// and nonce); the public routes ignore the headers.
+func e2eSignedGet(t *testing.T, path string) *http.Request {
+	t.Helper()
+	ts := strconv.FormatInt(time.Now().UnixMilli(), 10)
+	nb := make([]byte, 16)
+	if _, err := rand.Read(nb); err != nil {
+		t.Fatal(err)
+	}
+	nonce := hex.EncodeToString(nb)
+	pw, err := wallet.NewProtoWallet(wallet.ProtoWalletArgs{Type: wallet.ProtoWalletArgsTypePrivateKey, PrivateKey: mandalatest.Issuer.Priv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := pw.CreateSignature(context.Background(), wallet.CreateSignatureArgs{
+		EncryptionArgs: wallet.EncryptionArgs{
+			ProtocolID:   httpapi.AdminRequestProtocol,
+			KeyID:        nonce,
+			Counterparty: wallet.Counterparty{Type: wallet.CounterpartyTypeOther, Counterparty: mandalatest.Overlay.Priv.PubKey()},
+		},
+		Data: httpapi.AdminRequestMessage("http://localhost:8081", http.MethodGet, path, ts, nonce), // e2eBoot's HOSTING_URL
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := res.Signature.ToDER()
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.Header.Set(httpapi.HeaderAdminIdentity, mandalatest.Issuer.Identity)
+	req.Header.Set(httpapi.HeaderAdminTimestamp, ts)
+	req.Header.Set(httpapi.HeaderAdminNonce, nonce)
+	req.Header.Set(httpapi.HeaderAdminSignature, hex.EncodeToString(der))
+	return req
+}
+
+// TestE2E_AdminRoutesNeedASignedRequestAndRefuseReplays runs the production gate (httpapi.New over wiring.Build): an
+// unsigned GET is 401, the issuer's signed GET is 200, and the same request again is 401 via the Mongo nonce record.
+func TestE2E_AdminRoutesNeedASignedRequestAndRefuseReplays(t *testing.T) {
+	e2eDB(t, e2eNode)
+	o := e2eBoot(t, e2eNode, nil, false)
+	if code, body := e2eDo(t, o, httptest.NewRequest(http.MethodGet, "/admin/registry", nil)); code != http.StatusUnauthorized {
+		t.Fatalf("unsigned: %d %s, want 401", code, body)
+	}
+	req := e2eSignedGet(t, "/admin/registry")
+	replay := req.Clone(context.Background())
+	if code, body := e2eDo(t, o, req); code != http.StatusOK {
+		t.Fatalf("signed: %d %s, want 200", code, body)
+	}
+	if code, body := e2eDo(t, o, replay); code != http.StatusUnauthorized {
+		t.Fatalf("replayed: %d %s, want 401", code, body)
+	}
 }
 
 type e2eAdmittance struct {

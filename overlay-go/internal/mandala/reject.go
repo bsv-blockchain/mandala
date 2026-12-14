@@ -32,6 +32,10 @@ type RejectError struct {
 	Topic     string // the refusing topic, stamped by WithTopic
 	SpendTxid string // ERR_INPUT_SPENT only
 	Cause     error  // the dependency fault behind an ERR_UNAVAILABLE, else nil
+	// Live marks a refusal that reads live state: which inputs are admitted, the asset state, the
+	// supply. A later admission can turn it into an admission of the same bytes (a child submitted
+	// before its parent), so the host answers it but never records it as the payload's verdict.
+	Live bool
 }
 
 func (e *RejectError) Error() string { return e.Reason }
@@ -59,9 +63,16 @@ func newReject(code Code, format string, args ...any) *RejectError {
 	return &RejectError{Code: code, Reason: fmt.Sprintf(format, args...)}
 }
 
+// asLive marks e Live (see RejectError.Live) and returns it.
+func asLive(e *RejectError) *RejectError {
+	e.Live = true
+	return e
+}
+
 // The catalogue: one constructor per TS Reasons key (ts-stack 37468f290
 // packages/overlays/topics/src/mandala/reject.ts:83-148; fact base ts-layers §8),
-// plus the Go-only rInputSpent. Every Reason is a cross-engine contract: never
+// plus the Go-only rInputSpent, rFreezeReissued, rDuplicateInput, rAuthorityHolder,
+// rTwoAuthorities and rRegistryClaimPending. Every Reason is a cross-engine contract: never
 // reword. *big.Int amounts print via String(), so a negative delta prints "-40".
 
 func rInvalidTokenOutput(i uint32, detail string) *RejectError {
@@ -90,9 +101,10 @@ func rOneSat(i uint32) *RejectError {
 
 // rAggregateRange replaces the 2^53 caps (uint64 end to end; design §2 goal 2, 0162:140-143). An
 // output amount is any uint64; only an aggregate past the Decimal128 storage range (10^34-1) is
-// refused, because Mongo could no longer hold it exactly (contract §6, D13).
+// refused, because Mongo could no longer hold it exactly (contract §6, D13). Live: it reads the
+// supply (Δ > 0) or the admitted inputs (Δ < 0).
 func rAggregateRange(tokenID string) *RejectError {
-	return newReject(CodeShape, "token %s: amount aggregate exceeds storage range", tokenID)
+	return asLive(newReject(CodeShape, "token %s: amount aggregate exceeds storage range", tokenID))
 }
 
 func rNoLinkage(i uint32) *RejectError {
@@ -147,12 +159,23 @@ func rDeployNotAtZero(i uint32) *RejectError {
 	return newReject(CodeShape, "output %d: a deploy must be output 0", i)
 }
 
+// rAuthorityWithoutInput is Live: the authority input may be admitted later.
 func rAuthorityWithoutInput(i uint32, tokenID string) *RejectError {
-	return newReject(CodeAuthority, "output %d: authority output without an admitted authority input of token %s", i, tokenID)
+	return asLive(newReject(CodeAuthority, "output %d: authority output without an admitted authority input of token %s", i, tokenID))
 }
 
 func rContinuity(tokenID string) *RejectError {
 	return newReject(CodeAuthority, "token %s: spends an authority but creates none", tokenID)
+}
+
+// rAuthorityHolder (S18) prints the authority output or input ("output"/"input") whose owner is
+// not the token's authority holder.
+func rAuthorityHolder(side string, i uint32, tokenID, holder, owner string) *RejectError {
+	return newReject(CodeAuthority, "%s %d: authority of token %s must stay with its holder %s, not %s", side, i, tokenID, holder, owner)
+}
+
+func rTwoAuthorities(tokenID string) *RejectError {
+	return newReject(CodeAuthority, "token %s: more than one authority output", tokenID)
 }
 
 func rTwoCommitments(tokenID string) *RejectError {
@@ -184,16 +207,22 @@ func rEnvelope(detail string) *RejectError {
 	return newReject(CodeShape, "Mandala payload %s", detail)
 }
 
+// rHolderConservation and rDeltaRule are Live: value in counts only the admitted inputs.
 func rHolderConservation(tokenID string, vin, vout *big.Int) *RejectError {
-	return newReject(CodeConservation, "token %s: value in %s != value out %s without an authority", tokenID, vin.String(), vout.String())
+	return asLive(newReject(CodeConservation, "token %s: value in %s != value out %s without an authority", tokenID, vin.String(), vout.String()))
 }
 
 func rDeltaRule(tokenID, kind, rule string, delta *big.Int) *RejectError {
-	return newReject(CodeConservation, "token %s: %s requires delta %s but delta is %s", tokenID, kind, rule, delta.String())
+	return asLive(newReject(CodeConservation, "token %s: %s requires delta %s but delta is %s", tokenID, kind, rule, delta.String()))
 }
 
 func rReissue(tokenID, detail string) *RejectError {
 	return newReject(CodeShape, "token %s: reissue %s", tokenID, detail)
+}
+
+// rFreezeReissued is Live: a refold after the reissue's eviction frees the outpoint again.
+func rFreezeReissued(tokenID, outpoint string) *RejectError {
+	return asLive(newReject(CodeShape, "token %s: freezeOutput target %s was already reissued", tokenID, outpoint))
 }
 
 func rFrozenInput(i uint32, outpoint string) *RejectError {
@@ -228,8 +257,16 @@ func rRegistryExists() *RejectError {
 	return newReject(CodeShape, "%s: registration chain already exists; register is genesis-only", kycRegistryLabel)
 }
 
+func rRegistryClaimPending(claimant string) *RejectError {
+	return asLive(newReject(CodeUnavailable, "the registry claim of %s is pending; retry", claimant))
+}
+
 func rRegistryValue(i uint32) *RejectError {
 	return newReject(CodeShape, "output %d: %s does not admit value outputs", i, kycRegistryLabel)
+}
+
+func rDuplicateInput(i uint32, outpoint string) *RejectError {
+	return newReject(CodeShape, "input %d: outpoint %s is spent twice", i, outpoint)
 }
 
 // rInputSpent is Go-only (V-4): the TS P2 spentGuard text.

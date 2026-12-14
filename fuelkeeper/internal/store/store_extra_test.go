@@ -70,7 +70,7 @@ func TestClaimNeverReissuesAnIssuedRow(t *testing.T) {
 			ok, err = s.Claim(ctx, cand("aa.0"), "req2", "02bb", "asset2_0", 3, 60)
 			require.NoError(t, err)
 			require.False(t, ok, "released awaiting recheck is not claimable")
-			ok, err = s.SetRechecked(ctx, "aa.0", true)
+			ok, err = s.SetRechecked(ctx, "aa.0", true, 0)
 			require.NoError(t, err)
 			require.True(t, ok)
 			before, _ := s.ByRequest(ctx, "req1")
@@ -102,7 +102,7 @@ func TestClaimNeverReissuesAnIssuedRow(t *testing.T) {
 			require.NoError(t, err)
 			n, _ = s.ReleaseRequest(ctx, "req3")
 			require.EqualValues(t, 1, n)
-			ok, _ = s.SetRechecked(ctx, "bb.2", false)
+			ok, _ = s.SetRechecked(ctx, "bb.2", false, 0)
 			require.True(t, ok)
 			for _, op := range []string{"bb.0", "bb.1", "bb.2"} {
 				ok, err := s.Claim(ctx, cand(op), "req4", "02dd", "asset_0", 0, 60)
@@ -152,7 +152,7 @@ func TestConsumeEdgeCases(t *testing.T) {
 			require.EqualValues(t, 2, n)
 			ref, _ = s.Consume(ctx, "tx1", []ConsumeItem{{"aa.0", "req1"}})
 			require.Equal(t, "unknown", ref.Reason, "released awaiting recheck is not consumable")
-			ok, err := s.SetRechecked(ctx, "aa.0", true)
+			ok, err := s.SetRechecked(ctx, "aa.0", true, 0)
 			require.NoError(t, err)
 			require.True(t, ok)
 			ref, _ = s.Consume(ctx, "tx1", []ConsumeItem{{"aa.0", "someone-else"}})
@@ -184,10 +184,10 @@ func TestBeginRequestRefusalDoesNotBurnNonce(t *testing.T) {
 	for _, e := range openAll(t) {
 		t.Run(e.name, func(t *testing.T) {
 			ctx := context.Background()
-			v, err := e.s.BeginRequest(ctx, "n1", "02aa", 1, Quotas{})
+			v, err := e.s.BeginRequest(ctx, "n1", "02aa", 1, 1, Quotas{})
 			require.NoError(t, err)
 			require.Equal(t, VerdictQuota, v, "zero limits fail closed")
-			v, err = e.s.BeginRequest(ctx, "n1", "02aa", 1, Quotas{MaxOutstanding: 1, DailyPairs: 1, PairsPerMinute: 1})
+			v, err = e.s.BeginRequest(ctx, "n1", "02aa", 1, 1, Quotas{MaxOutstanding: 1, DailyPairs: 1, PairsPerMinute: 1, GlobalDailyPairs: 1000})
 			require.NoError(t, err)
 			require.Equal(t, VerdictOK, v)
 		})
@@ -286,7 +286,7 @@ func TestSetRecheckedMissesMovedRow(t *testing.T) {
 
 			e.c.t = e.c.t.Add(time.Minute)
 			for _, unspent := range []bool{false, true} {
-				ok, err := s.SetRechecked(ctx, "aa.0", unspent)
+				ok, err := s.SetRechecked(ctx, "aa.0", unspent, 0)
 				require.NoError(t, err)
 				require.False(t, ok, "no transition on a consumed row (unspent=%v)", unspent)
 			}
@@ -436,7 +436,7 @@ func TestTouchRecheckRotatesThePendingQueue(t *testing.T) {
 			n, err := s.ReleaseRequest(ctx, "req1")
 			require.NoError(t, err)
 			require.EqualValues(t, 3, n)
-			ok, err := s.SetRechecked(ctx, "aa.2", true) // released, needs_recheck=0: not pending
+			ok, err := s.SetRechecked(ctx, "aa.2", true, 0) // released, needs_recheck=0: not pending
 			require.NoError(t, err)
 			require.True(t, ok)
 			pend, err := s.RecheckPending(ctx, 1)

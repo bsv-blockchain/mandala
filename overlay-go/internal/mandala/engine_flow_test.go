@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"math"
+	"math/big"
 	"reflect"
 	"slices"
 	"sort"
@@ -601,4 +602,48 @@ func TestHolderColorTransferMissingOutputLinkage(t *testing.T) {
 	_, topic, tr := colorHolderTransfer(t, f, true)
 	_, err := f.submit(tr, topic)
 	mgrRefusal(t, err, CodeLinkage, "output 1: token output with no verified linkage", topic)
+}
+
+// S17: a reissued outpoint is evicted, and a freeze of it is refused (Live: a refold after the
+// reissue's eviction frees it again), so the token row that survives the reissue cannot be frozen
+// and reissued a second time to mint its amount again.
+func TestEngineReissuedOutpointCannotBeFrozenAndReissuedAgain(t *testing.T) {
+	f := newEngineFlow(t, "mandala3_test_flow_double_reissue")
+	issuer, holder, receiver := mandalatest.Issuer, mandalatest.Holder, mandalatest.Receiver
+	d := mandalatest.Deploy(t, issuer, "USD")
+	id := brc162.DeployTokenID(d.Txid, 0)
+	topic := f.hostWithLookup(id)
+	f.mustSubmit(d, MandalaTopic, topic)
+	iss := mandalatest.Issue(t, d, 0, issuer, holder, 100)
+	f.mustSubmit(iss, topic)
+
+	target := iss.Txid + ".1"
+	freeze := mandalatest.Build(t, []mandalatest.In{{Src: iss, Vout: 0}},
+		[]mandalatest.Out{mgrActionOut(t, id, AdminDetails{Kind: "freezeOutput", Outpoint: target})}, nil)
+	f.mustSubmit(freeze, topic)
+	reissue := mandalatest.Build(t, []mandalatest.In{{Src: freeze, Vout: 0}}, []mandalatest.Out{
+		mgrActionOut(t, id, AdminDetails{Kind: "reissue", Outpoint: target, Recipient: receiver.Identity}),
+		{Owner: receiver, Prover: issuer, TokenID: id, Amount: 100},
+	}, nil)
+	f.mustSubmit(reissue, topic)
+
+	refreeze := mandalatest.Build(t, []mandalatest.In{{Src: reissue, Vout: 0}},
+		[]mandalatest.Out{mgrActionOut(t, id, AdminDetails{Kind: "freezeOutput", Outpoint: target})}, nil)
+	_, err := f.submit(refreeze, topic)
+	if rej := requireReject(t, err, CodeShape, "token "+id+": freezeOutput target "+target+" was already reissued"); !rej.Live {
+		t.Fatal("the refusal reads the asset state and must be Live")
+	}
+
+	// The second reissue, built on the reissue's authority, finds no frozen row to mint from.
+	again := mandalatest.Build(t, []mandalatest.In{{Src: reissue, Vout: 0}}, []mandalatest.Out{
+		mgrActionOut(t, id, AdminDetails{Kind: "reissue", Outpoint: target, Recipient: receiver.Identity}),
+		{Owner: receiver, Prover: issuer, TokenID: id, Amount: 100},
+	}, nil)
+	_, err = f.submit(again, topic)
+	requireReject(t, err, CodeShape, "token "+id+": reissue target was already reissued")
+
+	supply, err := f.store.CirculatingSupply(f.ctx, id)
+	if err != nil || supply.Cmp(big.NewInt(100)) != 0 {
+		t.Fatalf("circulating supply = %v (%v), want 100", supply, err)
+	}
 }

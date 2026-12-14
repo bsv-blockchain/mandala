@@ -200,7 +200,7 @@ func reconcileRowAgrees(ctx context.Context, s ReconcileStore, txid string, vout
 
 // SweepStore is the slice of the store the sweep lists and takes back.
 type SweepStore interface {
-	ListTokenRowsByTokenID(ctx context.Context, tokenID string, limit, skip int64) ([]TokenRecord, error)
+	ListTokenRowsByTokenID(ctx context.Context, tokenID string, limit int64, after *Outpoint) ([]TokenRecord, error)
 	ListAuthorities(ctx context.Context, topic, tokenID string) ([]AuthorityRecord, error)
 	RepairUndoStore
 }
@@ -345,12 +345,13 @@ func sweepUnspent(ctx context.Context, e EngineOutputReader, topic string, limit
 	}
 }
 
-// sweepValueRows pages every value row of the token and keeps the outpoints that are not live. Nothing is taken while
-// it pages, so the skip offsets stay valid.
+// sweepValueRows pages every value row of the token by keyset (the last row of a page is the next cursor) and keeps
+// the outpoints that are not live.
 func sweepValueRows(ctx context.Context, s SweepStore, tokenID string, limit int, live map[string]bool) ([]sweepRow, error) {
 	var dead []sweepRow
-	for skip := int64(0); ; {
-		page, err := s.ListTokenRowsByTokenID(ctx, tokenID, int64(limit), skip)
+	var after *Outpoint
+	for {
+		page, err := s.ListTokenRowsByTokenID(ctx, tokenID, int64(limit), after)
 		if err != nil {
 			return nil, err
 		}
@@ -362,6 +363,7 @@ func sweepValueRows(ctx context.Context, s SweepStore, tokenID string, limit int
 		if len(page) < limit {
 			return dead, nil
 		}
-		skip += int64(len(page))
+		last := page[len(page)-1]
+		after = &Outpoint{Txid: last.Txid, OutputIndex: last.OutputIndex}
 	}
 }

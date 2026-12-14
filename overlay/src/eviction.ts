@@ -50,8 +50,15 @@ import { constantTimeEqual } from './secrets.js'
 
 /**
  * `@bsv/overlay-express`'s own classifier, the one its /arc-ingest route and
- * ArcadeProvider use. Re-exported so the tests pin it against the cases
- * overlay-go's `arcade.IsTerminalStatus` must agree with exactly.
+ * ArcadeProvider use. Re-exported so the tests pin its cases.
+ *
+ * Divergence: overlay-go no longer agrees with it. Go treats only REJECTED,
+ * INVALID and MALFORMED as terminal (DOUBLE_SPEND_ATTEMPTED,
+ * MINED_IN_STALE_BLOCK and *ORPHAN* are re-checked, not evicted), queues a
+ * terminal callback instead of evicting at once, and evicts only after two
+ * REJECTED reads of Arcade's GET /tx/{txid} a settle delay apart, together
+ * with the admitted descendants (overlay-go/internal/wiring/evictionworker.go).
+ * This stack is not deployed and keeps the upstream behaviour.
  */
 export { isTerminalArcStatus }
 

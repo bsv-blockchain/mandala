@@ -128,7 +128,7 @@ func TestReleaseExpiryRecheckAndDeny(t *testing.T) {
 			require.EqualValues(t, 1, n)
 			pend, _ := s.RecheckPending(ctx, 10)
 			require.Len(t, pend, 1)
-			ok, err = s.SetRechecked(ctx, "aa.0", true)
+			ok, err = s.SetRechecked(ctx, "aa.0", true, 0)
 			require.NoError(t, err)
 			require.True(t, ok)
 			c, _ := s.ReleasedCandidates(ctx, 10)
@@ -142,7 +142,7 @@ func TestReleaseExpiryRecheckAndDeny(t *testing.T) {
 			// Eviction release puts it back to recheck; a chain "spent" verdict denies the requester.
 			n, _ = s.ReleaseEvicted(ctx, "tx9", []string{"aa.0"})
 			require.EqualValues(t, 1, n)
-			ok, err = s.SetRechecked(ctx, "aa.0", false)
+			ok, err = s.SetRechecked(ctx, "aa.0", false, 0)
 			require.NoError(t, err)
 			require.True(t, ok)
 			rows, _ := s.ByTxid(ctx, "tx9")
@@ -184,19 +184,19 @@ func TestQuotas(t *testing.T) {
 		t.Run(e.name, func(t *testing.T) {
 			ctx := context.Background()
 			s := e.s
-			q := Quotas{MaxOutstanding: 1, DailyPairs: 3, PairsPerMinute: 100}
-			v, err := s.BeginRequest(ctx, "n1", "02aa", e.c.t.Unix(), q)
+			q := Quotas{MaxOutstanding: 1, DailyPairs: 3, PairsPerMinute: 100, GlobalDailyPairs: 1000}
+			v, err := s.BeginRequest(ctx, "n1", "02aa", e.c.t.Unix(), 1, q)
 			require.NoError(t, err)
 			require.Equal(t, VerdictOK, v)
-			v, _ = s.BeginRequest(ctx, "n1", "02aa", e.c.t.Unix(), q)
+			v, _ = s.BeginRequest(ctx, "n1", "02aa", e.c.t.Unix(), 1, q)
 			require.Equal(t, VerdictNonceUsed, v)
 			_, _ = s.Claim(ctx, cand("aa.0"), "n1", "02aa", "asset_0", 0, 60)
 			_, _ = s.Commit(ctx, "n1", []CommitPair{{Outpoint: "aa.0"}}, 600)
-			v, _ = s.BeginRequest(ctx, "n2", "02aa", e.c.t.Unix(), q)
+			v, _ = s.BeginRequest(ctx, "n2", "02aa", e.c.t.Unix(), 1, q)
 			require.Equal(t, VerdictQuota, v, "outstanding reserved drafts ≥ MaxOutstanding")
-			v, _ = s.BeginRequest(ctx, "n3", "02bb", e.c.t.Unix(), q)
+			v, _ = s.BeginRequest(ctx, "n3", "02bb", e.c.t.Unix(), 1, q)
 			require.Equal(t, VerdictOK, v, "quota is per requester")
-			v, _ = s.BeginRequest(ctx, "n4", "02cc", e.c.t.Unix(), Quotas{MaxOutstanding: 5, DailyPairs: 5, PairsPerMinute: 1})
+			v, _ = s.BeginRequest(ctx, "n4", "02cc", e.c.t.Unix(), 1, Quotas{MaxOutstanding: 5, DailyPairs: 5, PairsPerMinute: 1, GlobalDailyPairs: 1000})
 			require.Equal(t, VerdictUnavailable, v, "global per-minute cap counts pairs created in the last minute")
 		})
 	}

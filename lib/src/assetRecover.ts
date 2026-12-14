@@ -108,6 +108,9 @@ export async function recoverAdminAuth (p: {
   const authKeyID = script != null ? authorityKeyIdOf(script) : null
   if (authKeyID == null) throw new Error(`${head.authOutpoint} is not an authority output`)
   const { label, metadata } = await describeAsset(p.assetId, listed)
+  // A wallet error stands unless the re-list below shows the output attached
+  // anyway (a replay); matching its text swallowed unrelated failures.
+  let internalizeError: unknown
   try {
     await p.wallet.internalizeAction({
       tx: atomic,
@@ -124,9 +127,10 @@ export async function recoverAdminAuth (p: {
       description: actionDescription(`Re-attach ${label} asset authority`)
     })
   } catch (e) {
-    if (!/already|duplicate|exists/i.test(String(e))) throw e
+    internalizeError = e
   }
   const again = await listedFor()
   if (again?.authOutpoint === head.authOutpoint) return again
+  if (internalizeError !== undefined) throw internalizeError
   return { assetId: p.assetId, label, authOutpoint: head.authOutpoint, authKeyID, metadata }
 }

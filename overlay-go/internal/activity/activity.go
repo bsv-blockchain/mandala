@@ -2,8 +2,10 @@
 // feed behind GET /admin/activity.
 //
 // Built entirely from data the overlay operator already holds:
-//   - mandalaLinkageRecords (append-only): every token output ever admitted, with the identityKey proven by its
-//     linkage at submission time (mandala.Store.ListLinkage / FindLinkageByOutpoints);
+//   - mandalaLinkageRecords (append-only): every token output ever admitted, with the identityKey its linkage
+//     declared at submission time (mandala.Store.ListLinkage / FindLinkageByOutpoints). The admission check proves
+//     only that the submitter knows L with identityKey + L·G = the output key; the counterparty is the sender's
+//     declaration, not proof that identityKey controls the coin;
 //   - the engine's raw transaction store: decodes amounts and token ids for every output (spent ones included) and
 //     walks each tx's inputs back to their source outputs to find the sender (Deps.FindRawTxs).
 //

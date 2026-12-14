@@ -1,6 +1,6 @@
 # Build context is the repo root (app depends on ../lib via file:../lib).
 #   docker build -f app/Dockerfile --build-arg VITE_OVERLAY_URL=... .
-FROM node:22-alpine AS build
+FROM node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS build
 WORKDIR /src
 
 # Install lib deps without running its `prepare` build (sources not copied yet).
@@ -19,15 +19,14 @@ ARG VITE_OVERLAY_URL
 ARG VITE_OVERLAY_IDENTITY_KEY
 ARG VITE_ISSUER_IDENTITY_KEY
 ARG VITE_MESSAGEBOX_URL
-ARG VITE_ADMIN_API_TOKEN=
 ENV VITE_OVERLAY_URL=$VITE_OVERLAY_URL \
     VITE_OVERLAY_IDENTITY_KEY=$VITE_OVERLAY_IDENTITY_KEY \
     VITE_ISSUER_IDENTITY_KEY=$VITE_ISSUER_IDENTITY_KEY \
-    VITE_MESSAGEBOX_URL=$VITE_MESSAGEBOX_URL \
-    VITE_ADMIN_API_TOKEN=$VITE_ADMIN_API_TOKEN
+    VITE_MESSAGEBOX_URL=$VITE_MESSAGEBOX_URL
 RUN cd app && npm run build
 
-FROM nginx:1.30.8-alpine
+FROM nginx:1.30.8-alpine@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3
 COPY app/nginx.conf /etc/nginx/conf.d/default.conf
+COPY app/security-headers.conf /etc/nginx/snippets/security-headers.conf
 COPY --from=build /src/app/dist /usr/share/nginx/html
 EXPOSE 8080

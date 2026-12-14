@@ -39,6 +39,9 @@ type Source interface {
 	// sorted OutputID desc. Rows under minSats are dropped before the sort
 	// and the truncation, so they never crowd usable fuel out of a listing.
 	ListProven(ctx context.Context, basket string, max int, minSats uint64) ([]Row, error)
+	// CountProven is how many rows ListProven could return with no max,
+	// counted without building any BEEF (for health and pool alerts).
+	CountProven(ctx context.Context, basket string, minSats uint64) (int, error)
 	// Detach removes the output from every basket (RelinquishOutput with
 	// basket "") so the toolbox never selects it as change. It stays
 	// spendable; Detach is idempotent.
@@ -47,7 +50,8 @@ type Source interface {
 	// An unknown (or ambiguous) output is an error, never "spent": a caller
 	// must not drop fuel it cannot see.
 	StillSpendable(ctx context.Context, outpoint string) (bool, error)
-	// FeePubKeyHash is the issuer-side fee key hash for requester (spec §1.2).
+	// FeePubKeyHash is the fee key hash for requester (spec §1.2), derived by
+	// the keeper's own fuel wallet: the issuer's private key is not here.
 	FeePubKeyHash(ctx context.Context, assetID, prefix, suffix string, requester *ec.PublicKey) ([]byte, error)
 	// Unlocker signs a fuel input locked by the toolbox as self→self BRC-29
 	// change, with SINGLE|ANYONECANPAY|FORKID.
@@ -72,11 +76,11 @@ var FuelSigHash = sighash.SingleForkID | sighash.AnyOneCanPay // 0xC3
 // originator is the BRC-100 originator the keeper presents to its wallet.
 const originator = "fuelkeeper"
 
-// feePubKeyHash derives the issuer-side fee key for a requester (spec §1.2,
+// feePubKeyHash derives the keeper-side fee key for a requester (spec §1.2,
 // ported to 1Color): the BRC-207 `p color` key of assetID under prefix and
-// suffix, keyID "color", counterparty = the requester, for the issuer itself.
-// The requester derives the same key without forSelf, exactly as a sender
-// derives a recipient's `p color` key.
+// suffix, keyID "color", counterparty = the requester, for the keeper's own
+// fuel wallet itself. The requester derives the same key without forSelf,
+// exactly as a sender derives a recipient's `p color` key.
 func feePubKeyHash(ctx context.Context, pw interface {
 	GetPublicKey(context.Context, sdk.GetPublicKeyArgs, string) (*sdk.GetPublicKeyResult, error)
 }, assetID, prefix, suffix string, requester *ec.PublicKey) ([]byte, error) {

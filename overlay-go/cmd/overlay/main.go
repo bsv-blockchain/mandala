@@ -18,6 +18,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 
@@ -30,6 +31,9 @@ const shutdownTimeout = 10 * time.Second
 
 // defaultPort keeps the historical :8080 when PORT is unset (V-8).
 const defaultPort = "8080"
+
+// minArcadeCallbackTokenBytes is the shortest ARCADE_CALLBACK_TOKEN accepted with Arcade on (the TS overlay's floor).
+const minArcadeCallbackTokenBytes = 32
 
 func main() {
 	if err := run(); err != nil {
@@ -56,10 +60,25 @@ func run() error {
 		log.Print(warn)
 	}
 
-	// A13: an unset ADMIN_API_TOKEN is a supported dev default (the identity-bearing admin routes stay open), but it
-	// must be loud: one startup warning, not a per-request log.
+	limits, err := httpapi.LimitsFromEnv(os.Getenv)
+	if err != nil {
+		return err
+	}
+	clientKey := "the TCP peer address"
+	if limits.ProxyHeader != "" {
+		clientKey = fmt.Sprintf("%s from %v", limits.ProxyHeader, limits.TrustedProxies)
+	}
+	log.Printf("mandala overlay-go: http body limit %d bytes, %d connections (%d per IP), request timeout %s, rate limits submit %d/min lookup %d/min admin %d/min per client keyed on %s",
+		limits.BodyLimit, limits.MaxConnections, limits.MaxConnsPerIP, limits.RequestTimeout, limits.SubmitPerMinute, limits.LookupPerMinute, limits.AdminPerMinute, clientKey)
+	if w := limits.ProxyWarning(); w != "" {
+		log.Print("mandala overlay-go: " + w)
+	}
+
+	// S4: the identity-bearing admin routes fail closed. They take a wallet-signed request from a MANDALA_ISSUER_KEYS
+	// identity; ADMIN_API_TOKEN, when set, also admits that bearer (service callers such as fuelkeeper). Say once
+	// which.
 	if cfg.AdminAPIToken == "" {
-		log.Print("mandala overlay-go: ADMIN_API_TOKEN is not set — /admin/registry, /admin/activity and /admin/admission/:txid are UNAUTHENTICATED. Set ADMIN_API_TOKEN before any public demo.")
+		log.Print("mandala overlay-go: /admin/registry, /admin/activity and /admin/admission/:txid accept only issuer-signed requests (ADMIN_API_TOKEN is not set, so no service bearer is accepted).")
 	}
 	// FIX E: with Arcade on but no callback token, httpapi.New refuses to mount /arc-ingest. Say so once at boot.
 	if cfg.ArcadeURL != "" && cfg.ArcadeCallbackToken == "" {
@@ -73,6 +92,10 @@ func run() error {
 	}
 	if pprofSrv != nil {
 		defer func() { _ = pprofSrv.Close() }()
+	}
+
+	if w := sanctionsWarning(cfg); w != "" {
+		log.Print(w)
 	}
 
 	app, err := wiring.Build(context.Background(), cfg)
@@ -109,7 +132,7 @@ func run() error {
 		cfg.NodeName, cfg.Network, arcadeState, app.Mongo.Name(), priv.PubKey().ToDERHex(), len(app.Tokens.Registered()), port,
 	)
 
-	fiberApp := httpapi.New(app)
+	fiberApp := httpapi.New(app, httpapi.WithLimits(limits))
 
 	serverErr := make(chan error, 1)
 	go func() {
@@ -162,7 +185,9 @@ func requireEnv(getenv envLookup, name string) (string, error) {
 // loadConfig builds a wiring.Config from the environment. Order: the required NODE_NAME, SERVER_PRIVATE_KEY (or
 // SERVER_PRIVATE_KEY_FILE, see serverPrivateKey), HOSTING_URL, MONGO_URL, NETWORK (first missing wins), the NETWORK value, MANDALA_ISSUER_KEYS (required; TS
 // parseIssuerKeys errors byte for byte), MANDALA_TOKEN_ALLOWLIST (optional; unset or blank follows every token,
-// [] hosts none), then the optional Arcade, Chaintracks and admin variables (wiring.Build applies their defaults).
+// [] hosts none), then the optional Arcade, Chaintracks, ENGINE_RETENTION_DEPTH (wiring.ParseRetentionDepth) and admin
+// variables (wiring.Build applies their defaults), then SANCTIONS_DISABLED and SANCTIONS_LIST_FILE (loadSanctions).
+// NETWORK=main requires ARCADE_URL and ARCADE_CALLBACK_TOKEN; a set token must be at least 32 bytes when Arcade is on (S5).
 func loadConfig(getenv envLookup) (wiring.Config, error) {
 	var cfg wiring.Config
 
@@ -192,6 +217,10 @@ func loadConfig(getenv envLookup) (wiring.Config, error) {
 	if cfg.Network != "main" && cfg.Network != "test" {
 		return wiring.Config{}, fmt.Errorf(`NETWORK must be "main" or "test", got %q`, cfg.Network)
 	}
+	// S4: signed admin requests are bound to HOSTING_URL's origin.
+	if _, err := httpapi.CanonicalOrigin(cfg.HostingURL); err != nil {
+		return wiring.Config{}, fmt.Errorf("HOSTING_URL must be an http(s) URL with a host: %w", err)
+	}
 
 	keys, err := wiring.ParseIssuerKeys(getenv("MANDALA_ISSUER_KEYS"))
 	if err != nil {
@@ -209,11 +238,41 @@ func loadConfig(getenv envLookup) (wiring.Config, error) {
 	cfg.ArcadeCallbackToken = getenv("ARCADE_CALLBACK_TOKEN")
 	cfg.ChaintracksURL = getenv("CHAINTRACKS_URL")
 	cfg.ChaintracksPrefix = getenv("CHAINTRACKS_API_PREFIX")
+	if raw := getenv("EVICTION_SETTLE_DELAY"); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d <= 0 {
+			return wiring.Config{}, fmt.Errorf("EVICTION_SETTLE_DELAY must be a positive Go duration such as 10m, got %q", raw)
+		}
+		cfg.EvictionSettleDelay = d
+	}
+	if cfg.RetentionDepth, err = wiring.ParseRetentionDepth(getenv("ENGINE_RETENTION_DEPTH"), cfg.ArcadeURL); err != nil {
+		return wiring.Config{}, err
+	}
+	// S5: without Arcade the tracker is scripts-only (every merkle root accepted) and nothing is broadcast, and
+	// without a callback token proofs and terminal statuses are never ingested, so main refuses both. A set token
+	// gates eviction on /arc-ingest and must not be guessable; on test an unset one keeps the unmounted route and the
+	// boot log line.
+	if cfg.Network == "main" && cfg.ArcadeURL == "" {
+		return wiring.Config{}, fmt.Errorf("NETWORK=main requires ARCADE_URL: without Arcade every merkle root is accepted and nothing is broadcast")
+	}
+	if cfg.Network == "main" && cfg.ArcadeCallbackToken == "" {
+		return wiring.Config{}, fmt.Errorf("NETWORK=main requires ARCADE_CALLBACK_TOKEN (at least %d bytes): without it /arc-ingest is not mounted, so proofs are never ingested and terminal transactions never evicted", minArcadeCallbackTokenBytes)
+	}
+	if cfg.ArcadeURL != "" && cfg.ArcadeCallbackToken != "" && len(cfg.ArcadeCallbackToken) < minArcadeCallbackTokenBytes {
+		return wiring.Config{}, fmt.Errorf("ARCADE_CALLBACK_TOKEN must be at least %d bytes, got %d", minArcadeCallbackTokenBytes, len(cfg.ArcadeCallbackToken))
+	}
 
-	// A13: ADMIN_API_TOKEN gates the identity-bearing admin routes; ADMIN_CORS_ORIGINS narrows their CORS
-	// (resolution lives in httpapi.ParseAdminCORSOrigins).
+	// A13/S4: ADMIN_API_TOKEN is the optional service bearer on the identity-bearing admin routes (beside issuer-signed
+	// requests); ADMIN_CORS_ORIGINS narrows their CORS (resolution lives in httpapi.ParseAdminCORSOrigins).
 	cfg.AdminAPIToken = getenv("ADMIN_API_TOKEN")
+	if err := checkAdminAPIToken(cfg.AdminAPIToken); err != nil {
+		return wiring.Config{}, err
+	}
 	cfg.AdminCORSOrigins = httpapi.ParseAdminCORSOrigins(getenv("ADMIN_CORS_ORIGINS"), cfg.HostingURL)
+
+	if err := loadSanctions(getenv, &cfg); err != nil {
+		return wiring.Config{}, err
+	}
 
 	return cfg, nil
 }
@@ -274,6 +333,56 @@ func checkKeySplit(network, source, serverPrivHex string, issuerKeys []string) (
 	return fmt.Sprintf("mandala overlay-go: WARNING the overlay identity key %s (%s) is in "+
 		"MANDALA_ISSUER_KEYS — a compromised overlay holds the issuer's authority. Refused on NETWORK=main; "+
 		"give the overlay its own key (see runbook.md).", k, source), nil
+}
+
+// loadSanctions reads SANCTIONS_LIST_FILE and SANCTIONS_DISABLED. On main the list is required unless
+// SANCTIONS_DISABLED=true opts out explicitly; on test it is optional. Setting both is refused rather than guessed.
+func loadSanctions(getenv envLookup, cfg *wiring.Config) error {
+	disabled := getenv("SANCTIONS_DISABLED")
+	if disabled != "" && disabled != "true" && disabled != "false" {
+		return fmt.Errorf(`SANCTIONS_DISABLED must be "true", "false" or unset, got %q`, disabled)
+	}
+	cfg.SanctionsListFile = getenv("SANCTIONS_LIST_FILE")
+	if disabled == "true" && cfg.SanctionsListFile != "" {
+		return errors.New("SANCTIONS_DISABLED=true and SANCTIONS_LIST_FILE are both set; pick one")
+	}
+	if cfg.Network == "main" && cfg.SanctionsListFile == "" && disabled != "true" {
+		return errors.New("SANCTIONS_LIST_FILE is required on NETWORK=main (set SANCTIONS_DISABLED=true to run without sanctions screening)")
+	}
+	return nil
+}
+
+// minAdminAPITokenBytes matches the TS overlay's shared-secret floor (overlay/src/secrets.ts).
+const minAdminAPITokenBytes = 32
+
+// checkAdminAPIToken refuses a set ADMIN_API_TOKEN that is short or holds whitespace or control characters: the
+// bearer bypasses the signed gate, so a guessable one opens it, and a mounted secret with a trailing newline never
+// matches the caller's copy. Unset is fine (no bearer is accepted).
+func checkAdminAPIToken(tok string) error {
+	if tok == "" {
+		return nil
+	}
+	if len(tok) < minAdminAPITokenBytes {
+		return fmt.Errorf("ADMIN_API_TOKEN must be at least %d bytes when set", minAdminAPITokenBytes)
+	}
+	for _, r := range tok {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return errors.New("ADMIN_API_TOKEN must not contain whitespace or control characters")
+		}
+	}
+	return nil
+}
+
+// sanctionsWarning is the startup warning for a node that screens nobody ("" when a list is configured). loadConfig
+// lets that through on main only with SANCTIONS_DISABLED=true.
+func sanctionsWarning(cfg wiring.Config) string {
+	if cfg.SanctionsListFile != "" {
+		return ""
+	}
+	if cfg.Network == "main" {
+		return "mandala overlay-go: WARNING: SANCTIONS_DISABLED=true on NETWORK=main — sanctions screening is OFF and no identity is ever refused as sanctioned. Set SANCTIONS_LIST_FILE."
+	}
+	return "mandala overlay-go: SANCTIONS_LIST_FILE is not set — sanctions screening is off on this test node."
 }
 
 // portPattern admits a decimal port with no sign, spaces or leading zeros, so the accepted string is canonical.

@@ -105,6 +105,34 @@ func ctlAccess(tokenID string, state AssetAdminState, parties []string) error {
 	return nil
 }
 
+// ctlStateKeys are the values layer D tests against the token's lists: its inputs' outpoints (frozen, evicted) and
+// its parties as ctlTokenParties lists them (blocked, allowed), deduplicated; an input whose owner is unresolved is
+// left out here and refused by ctlTokenParties.
+func ctlStateKeys(tokenID string, tokenInputs []brc162.Input, p ctlParties) (outpoints, identities []string) {
+	for _, in := range tokenInputs {
+		outpoints = append(outpoints, in.Outpoint)
+	}
+	seen := map[string]bool{}
+	add := func(key string) {
+		key = strings.ToLower(key)
+		if !p.exempt[key] && !seen[key] {
+			seen[key] = true
+			identities = append(identities, key)
+		}
+	}
+	for _, o := range p.owners {
+		if o.TokenID == tokenID {
+			add(o.IdentityKey)
+		}
+	}
+	for _, in := range tokenInputs {
+		if owner, ok := p.inputOwners[in.Index]; ok {
+			add(owner)
+		}
+	}
+	return outpoints, identities
+}
+
 func ctlTokenControls(ctx context.Context, tokenID string, isAdmin bool, p ctlParties, store StateStore) error {
 	var tokenInputs []brc162.Input
 	for _, in := range p.inputs {
@@ -112,7 +140,8 @@ func ctlTokenControls(ctx context.Context, tokenID string, isAdmin bool, p ctlPa
 			tokenInputs = append(tokenInputs, in)
 		}
 	}
-	state, err := ReadAssetState(ctx, store, tokenID)
+	outpoints, identities := ctlStateKeys(tokenID, tokenInputs, p)
+	state, err := ReadAssetState(ctx, store, tokenID, outpoints, identities)
 	if err != nil {
 		return err
 	}
