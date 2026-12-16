@@ -91,7 +91,8 @@ type Reservation struct {
 	AssetID          string
 	PairIndex        int
 	FeeScript        string
-	KeyID            string
+	FeePrefix        string // BRC-207 derivation prefix of the fee output
+	FeeSuffix        string // BRC-207 derivation suffix of the fee output
 	FeeAmount        string
 	Status           Status
 	NeedsRecheck     bool
@@ -124,7 +125,8 @@ type Candidate struct {
 type CommitPair struct {
 	Outpoint  string
 	FeeScript string
-	KeyID     string
+	FeePrefix string
+	FeeSuffix string
 	FeeAmount string
 }
 
@@ -283,7 +285,7 @@ func b2i(b bool) int {
 }
 
 const reservationCols = `outpoint, satoshis, fuel_script, fuel_beef, derivation_prefix, derivation_suffix,
-  request_id, requester, asset_id, pair_index, fee_script, key_id, fee_amount,
+  request_id, requester, asset_id, pair_index, fee_script, fee_prefix, fee_suffix, fee_amount,
   status, needs_recheck, txid, expires_at, settled_at, created_at, updated_at`
 
 func scanReservations(rows *sql.Rows) ([]Reservation, error) {
@@ -291,16 +293,17 @@ func scanReservations(rows *sql.Rows) ([]Reservation, error) {
 	var out []Reservation
 	for rows.Next() {
 		var (
-			r                                 Reservation
-			sats                              int64
-			reqID, requester, assetID         sql.NullString
-			feeScript, keyID, feeAmount, txid sql.NullString
-			status                            string
-			needsRecheck                      int64
-			settledAt                         sql.NullInt64
+			r                          Reservation
+			sats                       int64
+			reqID, requester, assetID  sql.NullString
+			feeScript, feeAmount, txid sql.NullString
+			feePrefix, feeSuffix       sql.NullString
+			status                     string
+			needsRecheck               int64
+			settledAt                  sql.NullInt64
 		)
 		if err := rows.Scan(&r.Outpoint, &sats, &r.FuelScript, &r.FuelBeef, &r.DerivationPrefix, &r.DerivationSuffix,
-			&reqID, &requester, &assetID, &r.PairIndex, &feeScript, &keyID, &feeAmount,
+			&reqID, &requester, &assetID, &r.PairIndex, &feeScript, &feePrefix, &feeSuffix, &feeAmount,
 			&status, &needsRecheck, &txid, &r.ExpiresAt, &settledAt, &r.CreatedAt, &r.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("store: scan reservation: %w", err)
 		}
@@ -309,7 +312,8 @@ func scanReservations(rows *sql.Rows) ([]Reservation, error) {
 		}
 		r.Satoshis = uint64(sats)
 		r.RequestID, r.Requester, r.AssetID = reqID.String, requester.String, assetID.String
-		r.FeeScript, r.KeyID, r.FeeAmount, r.Txid = feeScript.String, keyID.String, feeAmount.String, txid.String
+		r.FeeScript, r.FeeAmount, r.Txid = feeScript.String, feeAmount.String, txid.String
+		r.FeePrefix, r.FeeSuffix = feePrefix.String, feeSuffix.String
 		r.Status = Status(status)
 		r.NeedsRecheck = needsRecheck != 0
 		if settledAt.Valid {
@@ -521,10 +525,10 @@ func (s *Store) Commit(ctx context.Context, requestID string, pairs []CommitPair
 	// Same global lock order as Consume (sorted outpoints): no Postgres deadlock.
 	sorted := append([]CommitPair(nil), pairs...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Outpoint < sorted[j].Outpoint })
-	stmt := s.q(`UPDATE fuel_reservations SET status='reserved', fee_script=?, key_id=?, fee_amount=?, expires_at=?, updated_at=?
+	stmt := s.q(`UPDATE fuel_reservations SET status='reserved', fee_script=?, fee_prefix=?, fee_suffix=?, fee_amount=?, expires_at=?, updated_at=?
   WHERE outpoint=? AND request_id=? AND status='reserving'`)
 	for _, p := range sorted {
-		res, err := tx.ExecContext(ctx, stmt, p.FeeScript, p.KeyID, p.FeeAmount, now+ttl, now, p.Outpoint, requestID)
+		res, err := tx.ExecContext(ctx, stmt, p.FeeScript, p.FeePrefix, p.FeeSuffix, p.FeeAmount, now+ttl, now, p.Outpoint, requestID)
 		if err != nil {
 			return 0, fmt.Errorf("store: commit %s: %w", p.Outpoint, err)
 		}

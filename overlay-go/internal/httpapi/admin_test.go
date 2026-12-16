@@ -54,8 +54,8 @@ func TestRegistry_ListsTheKYCRows(t *testing.T) {
 		{IdentityKey: "02bb", Status: "revoked", Txid: tb, OutputIndex: 0, AdmitSeq: 2},
 		{IdentityKey: "02aa", Status: "admitted", Txid: ta, OutputIndex: 1, AdmitSeq: 1},
 	}}
-	app := newServer(&stubSubmitter{}, &stubLookuper{}, store, nil)
-	resp := doRequest(t, app, httptest.NewRequest(http.MethodGet, "/admin/registry", nil))
+	app := newServer(&stubSubmitter{}, &stubLookuper{}, store, nil, withTestAdmin())
+	resp := doRequest(t, app, adminGet("/admin/registry"))
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d", resp.StatusCode)
 	}
@@ -67,21 +67,21 @@ func TestRegistry_ListsTheKYCRows(t *testing.T) {
 }
 
 func TestRegistry_EmptyIsAnArray(t *testing.T) {
-	app := newServer(&stubSubmitter{}, &stubLookuper{}, &stubAdminStore{}, nil)
-	resp := doRequest(t, app, httptest.NewRequest(http.MethodGet, "/admin/registry", nil))
+	app := newServer(&stubSubmitter{}, &stubLookuper{}, &stubAdminStore{}, nil, withTestAdmin())
+	resp := doRequest(t, app, adminGet("/admin/registry"))
 	if got := strings.TrimSpace(string(readRawBody(t, resp))); resp.StatusCode != 200 || got != "[]" {
 		t.Fatalf("%d %s, want 200 []", resp.StatusCode, got)
 	}
 }
 
 func TestRegistry_StoreFaultAndNilStoreAre500(t *testing.T) {
-	app := newServer(&stubSubmitter{}, &stubLookuper{}, &stubAdminStore{err: errors.New("boom")}, nil)
-	resp := doRequest(t, app, httptest.NewRequest(http.MethodGet, "/admin/registry", nil))
+	app := newServer(&stubSubmitter{}, &stubLookuper{}, &stubAdminStore{err: errors.New("boom")}, nil, withTestAdmin())
+	resp := doRequest(t, app, adminGet("/admin/registry"))
 	if body := decodeJSON(t, resp); resp.StatusCode != 500 || body["error"] != "boom" {
 		t.Fatalf("store fault: %d %v", resp.StatusCode, body)
 	}
-	app = newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil)
-	resp = doRequest(t, app, httptest.NewRequest(http.MethodGet, "/admin/registry", nil))
+	app = newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, withTestAdmin())
+	resp = doRequest(t, app, adminGet("/admin/registry"))
 	if body := decodeJSON(t, resp); resp.StatusCode != 500 || body["error"] != "store unavailable" {
 		t.Fatalf("nil store: %d %v", resp.StatusCode, body)
 	}
@@ -158,13 +158,6 @@ func TestAdminAuth_RegistryCorrectTokenIs200(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer secret")
 	if resp := doRequest(t, app, req); resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
-	}
-}
-
-func TestAdminAuth_RegistryOpenWhenTokenUnset(t *testing.T) {
-	app := newServer(&stubSubmitter{}, &stubLookuper{}, &stubAdminStore{}, nil)
-	if resp := doRequest(t, app, httptest.NewRequest(http.MethodGet, "/admin/registry", nil)); resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200 when ADMIN_API_TOKEN is unset", resp.StatusCode)
 	}
 }
 
@@ -246,8 +239,8 @@ func TestParseBearerToken(t *testing.T) {
 }
 
 func TestIsAdminAuthorized(t *testing.T) {
-	if !IsAdminAuthorized("", "") || !IsAdminAuthorized("Bearer wrong", "") {
-		t.Fatal("unset token: want always authorized")
+	if IsAdminAuthorized("", "") || IsAdminAuthorized("Bearer wrong", "") || IsAdminAuthorized("Bearer ", "") {
+		t.Fatal("unset token: no bearer is ever authorized (fail closed)")
 	}
 	if IsAdminAuthorized("", "secret") || IsAdminAuthorized("Bearer wrong", "secret") || IsAdminAuthorized("Bearer short", "a-much-longer-secret-token") {
 		t.Fatal("a missing, wrong or different-length token must be unauthorized")
@@ -265,5 +258,14 @@ func TestParseAdminCORSOrigins(t *testing.T) {
 	got2 := ParseAdminCORSOrigins("", "http://localhost:8081/some/path")
 	if want2 := []string{"http://localhost:8081", "http://127.0.0.1:5173", "http://localhost:5173"}; strings.Join(got2, ",") != strings.Join(want2, ",") {
 		t.Fatalf("got %v, want %v", got2, want2)
+	}
+	got3 := ParseAdminCORSOrigins("", "http://127.0.0.1:8081")
+	if want3 := []string{"http://127.0.0.1:8081", "http://127.0.0.1:5173", "http://localhost:5173"}; strings.Join(got3, ",") != strings.Join(want3, ",") {
+		t.Fatalf("got %v, want %v", got3, want3)
+	}
+	// A deployed overlay's default admits only its own origin: the Vite dev origins are never added to it.
+	got4 := ParseAdminCORSOrigins("", "https://overlay.example/x")
+	if want4 := []string{"https://overlay.example"}; strings.Join(got4, ",") != strings.Join(want4, ",") {
+		t.Fatalf("got %v, want %v", got4, want4)
 	}
 }

@@ -168,6 +168,9 @@ func (l *TokenLookupService) OutputAdmittedByTopic(ctx context.Context, p *engin
 	if err != nil {
 		return err
 	}
+	if handled, err := l.admitBatched(ctx, p, a, env); handled {
+		return err
+	}
 	return lookupEveryStep(
 		func() error { return l.recordAction(ctx, a, env) },
 		func() error { return l.indexDeploy(ctx, a) },

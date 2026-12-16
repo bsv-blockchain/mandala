@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { Hash, PrivateKey, Utils } from '@bsv/sdk'
+import { Hash, PrivateKey, ProtoWallet, Utils } from '@bsv/sdk'
 import { configureMandala } from './constants.js'
 import {
   ADMISSION_PREFIX,
@@ -111,33 +111,36 @@ describe('verifyAdmission', () => {
 
 const mockFetch = vi.fn()
 vi.stubGlobal('fetch', mockFetch)
+/** The issuer wallet every fetchAdmission call signs with (S4: the route is issuer-gated). */
+const W = new ProtoWallet(PrivateKey.fromHex('66'.repeat(32)))
 
 describe('fetchAdmission', () => {
   const signature = sign(`${ADMISSION_PREFIX}${T}:${TXID}:0,2,3`)
 
   beforeEach(() => {
     mockFetch.mockReset()
-    configureMandala({ overlayUrl: 'http://test-overlay', adminApiToken: '' })
+    configureMandala({ overlayUrl: 'https://test-overlay', overlayIdentityKey: PrivateKey.fromHex('0a'.repeat(32)).toPublicKey().toString() })
   })
 
-  it('GETs /admin/admission/:txid with adminAuthHeaders()', async () => {
+  it('GETs /admin/admission/:txid signed by opts.wallet (identity-bearing route)', async () => {
     mockFetch.mockResolvedValueOnce({
       status: 200,
       ok: true,
       json: async () => ({ txid: TXID, admissions: { [T]: { outputsToAdmit: [0, 2, 3], admissionSignature: signature } }, admissionIdentityKey: KEY, at: 123 })
     })
-    await fetchAdmission('http://test-overlay', TXID)
-    expect(mockFetch).toHaveBeenCalledWith('http://test-overlay/admin/admission/' + TXID, { headers: {} })
+    const wallet = new ProtoWallet(PrivateKey.fromHex('66'.repeat(32)))
+    await fetchAdmission('https://test-overlay', TXID, { wallet })
+    const [url, init] = mockFetch.mock.calls[0]
+    expect(url).toBe('https://test-overlay/admin/admission/' + TXID)
+    expect(init.headers['X-Mandala-Identity']).toBe(PrivateKey.fromHex('66'.repeat(32)).toPublicKey().toString())
+    expect(init.headers['X-Mandala-Signature']).toMatch(/^30[0-9a-f]+$/)
+    expect(init.headers.Authorization).toBeUndefined()
   })
 
-  it('sends the admin bearer token once configured', async () => {
-    configureMandala({ adminApiToken: 'tok' })
-    mockFetch.mockResolvedValueOnce({ status: 404, ok: false, json: async () => ({}) })
-    await fetchAdmission('http://test-overlay', TXID)
-    expect(mockFetch).toHaveBeenCalledWith(
-      'http://test-overlay/admin/admission/' + TXID,
-      { headers: { Authorization: 'Bearer tok' } }
-    )
+  it('a wallet that cannot sign collapses to unavailable without fetching (never throws)', async () => {
+    const wallet = { getPublicKey: vi.fn().mockRejectedValue(new Error('locked')), createSignature: vi.fn() }
+    expect(await fetchAdmission('https://test-overlay', TXID, { wallet: wallet as any })).toEqual({ kind: 'unavailable', code: 'ERR_UNAVAILABLE', retryable: true })
+    expect(mockFetch).not.toHaveBeenCalled()
   })
 
   it('200 → admitted, carrying signature/signerKey under the AdmissionCheck field names', async () => {
@@ -146,7 +149,7 @@ describe('fetchAdmission', () => {
       ok: true,
       json: async () => ({ txid: TXID, admissions: { [T]: { outputsToAdmit: [0, 2, 3], admissionSignature: signature } }, admissionIdentityKey: KEY, at: 123 })
     })
-    const entry = await fetchAdmission('http://test-overlay', TXID)
+    const entry = await fetchAdmission('https://test-overlay', TXID, { wallet: W })
     expect(entry).toEqual({
       kind: 'admitted',
       txid: TXID,
@@ -164,7 +167,7 @@ describe('fetchAdmission', () => {
       ok: false,
       json: async () => ({ status: 'error', code: 'ERR_EVICTED', retryable: false, description: 'evicted' })
     })
-    expect(await fetchAdmission('http://test-overlay', TXID)).toEqual({ kind: 'evicted' })
+    expect(await fetchAdmission('https://test-overlay', TXID, { wallet: W })).toEqual({ kind: 'evicted' })
   })
 
   it('400 with a final code → refused, forwarding spendTxid when present', async () => {
@@ -173,7 +176,7 @@ describe('fetchAdmission', () => {
       ok: false,
       json: async () => ({ status: 'error', code: 'ERR_INPUT_SPENT', retryable: false, description: 'spent', spendTxid: OTHER_TXID })
     })
-    expect(await fetchAdmission('http://test-overlay', TXID)).toEqual({ kind: 'refused', code: 'ERR_INPUT_SPENT', spendTxid: OTHER_TXID })
+    expect(await fetchAdmission('https://test-overlay', TXID, { wallet: W })).toEqual({ kind: 'refused', code: 'ERR_INPUT_SPENT', spendTxid: OTHER_TXID })
   })
 
   it('400 with a final code and no spendTxid → refused without the field', async () => {
@@ -182,24 +185,24 @@ describe('fetchAdmission', () => {
       ok: false,
       json: async () => ({ status: 'error', code: 'ERR_CONSERVATION', retryable: false, description: 'nope' })
     })
-    const entry = await fetchAdmission('http://test-overlay', TXID)
+    const entry = await fetchAdmission('https://test-overlay', TXID, { wallet: W })
     expect(entry).toEqual({ kind: 'refused', code: 'ERR_CONSERVATION' })
     expect(entry != null && 'spendTxid' in entry).toBe(false)
   })
 
   it('404 → undefined (unknown txid)', async () => {
     mockFetch.mockResolvedValueOnce({ status: 404, ok: false, json: async () => ({ status: 'error', message: 'no admission on record for ' + TXID }) })
-    expect(await fetchAdmission('http://test-overlay', TXID)).toBeUndefined()
+    expect(await fetchAdmission('https://test-overlay', TXID, { wallet: W })).toBeUndefined()
   })
 
   it('anything else (e.g. 500 / unstructured body) → unavailable, retryable', async () => {
     mockFetch.mockResolvedValueOnce({ status: 500, ok: false, json: async () => { throw new Error('not json') } })
-    expect(await fetchAdmission('http://test-overlay', TXID)).toEqual({ kind: 'unavailable', code: 'ERR_UNAVAILABLE', retryable: true })
+    expect(await fetchAdmission('https://test-overlay', TXID, { wallet: W })).toEqual({ kind: 'unavailable', code: 'ERR_UNAVAILABLE', retryable: true })
   })
 
   it('a network/fetch throw → unavailable, retryable (never throws)', async () => {
     mockFetch.mockRejectedValueOnce(new Error('network down'))
-    await expect(fetchAdmission('http://test-overlay', TXID)).resolves.toEqual({ kind: 'unavailable', code: 'ERR_UNAVAILABLE', retryable: true })
+    await expect(fetchAdmission('https://test-overlay', TXID, { wallet: W })).resolves.toEqual({ kind: 'unavailable', code: 'ERR_UNAVAILABLE', retryable: true })
   })
 
   // §9.1/§9.5 — a 200 without σ_I is not a verdict; it must never surface as
@@ -212,7 +215,7 @@ describe('fetchAdmission', () => {
     ['an empty signature', { txid: TXID, admissions: { [T]: { outputsToAdmit: [0], admissionSignature: '' } }, admissionIdentityKey: KEY }]
   ])('200 with %s → unavailable, never admitted and never a throw', async (_label, body) => {
     mockFetch.mockResolvedValueOnce({ status: 200, ok: true, json: async () => body })
-    await expect(fetchAdmission('http://test-overlay', TXID)).resolves.toEqual({
+    await expect(fetchAdmission('https://test-overlay', TXID, { wallet: W })).resolves.toEqual({
       kind: 'unavailable', code: 'ERR_UNAVAILABLE', retryable: true
     })
   })
@@ -221,24 +224,42 @@ describe('fetchAdmission', () => {
     mockFetch.mockResolvedValueOnce({
       status: 200, ok: true, json: async () => ({ txid: TXID, outputsToAdmit: [0, 2, 3] })
     })
-    const entry = await fetchAdmission('http://test-overlay', TXID)
+    const entry = await fetchAdmission('https://test-overlay', TXID, { wallet: W })
     expect(verifyFetchedAdmission(entry, KEY)).toBe(false)
   })
 
   it('sends the payloadHash query when one is supplied (§9.3)', async () => {
     mockFetch.mockResolvedValueOnce({ status: 404, ok: false, json: async () => ({}) })
     const ph = payloadHash([1, 2, 3])
-    await fetchAdmission('http://test-overlay', TXID, { payloadHash: ph })
-    expect(mockFetch).toHaveBeenCalledWith(
-      `http://test-overlay/admin/admission/${TXID}?payloadHash=${ph}`,
-      { headers: {} }
-    )
+    await fetchAdmission('https://test-overlay', TXID, { wallet: W, payloadHash: ph })
+    expect(mockFetch.mock.calls[0][0]).toBe(`https://test-overlay/admin/admission/${TXID}?payloadHash=${ph}`)
   })
 
   it('omits the query when no payloadHash is given (back-compatible call shape)', async () => {
     mockFetch.mockResolvedValueOnce({ status: 404, ok: false, json: async () => ({}) })
-    await fetchAdmission('http://test-overlay', TXID, {})
-    expect(mockFetch).toHaveBeenCalledWith('http://test-overlay/admin/admission/' + TXID, { headers: {} })
+    await fetchAdmission('https://test-overlay', TXID, { wallet: W })
+    expect(mockFetch.mock.calls[0][0]).toBe('https://test-overlay/admin/admission/' + TXID)
+  })
+
+  it.each([401, 403])('a %s is a final unauthorized result, not a retryable outage', async status => {
+    mockFetch.mockResolvedValueOnce({ status, ok: false, json: async () => ({ error: 'unauthorized' }) })
+    expect(await fetchAdmission('https://test-overlay', TXID, { wallet: W })).toEqual({ kind: 'unauthorized', status, retryable: false })
+  })
+
+  it('a clock-skew 401 carries its code', async () => {
+    mockFetch.mockResolvedValueOnce({ status: 401, ok: false, json: async () => ({ error: 'unauthorized', code: 'ERR_ADMIN_CLOCK_SKEW' }) })
+    expect(await fetchAdmission('https://test-overlay', TXID, { wallet: W })).toEqual({ kind: 'unauthorized', status: 401, code: 'ERR_ADMIN_CLOCK_SKEW', retryable: false })
+  })
+
+  it('needs no URL global (React Native safe)', async () => {
+    vi.stubGlobal('URL', undefined)
+    mockFetch.mockResolvedValueOnce({ status: 404, ok: false, json: async () => ({}) })
+    try {
+      expect(await fetchAdmission('https://test-overlay', TXID, { wallet: W })).toBeUndefined()
+    } finally {
+      vi.unstubAllGlobals()
+      vi.stubGlobal('fetch', mockFetch)
+    }
   })
 })
 
@@ -340,21 +361,21 @@ describe('fetchAdmission default topic (^tm_color_<64hex>_0$ | ^tm_mandala$)', (
 
   beforeEach(() => {
     mockFetch.mockReset()
-    configureMandala({ overlayUrl: 'http://test-overlay', adminApiToken: '' })
+    configureMandala({ overlayUrl: 'https://test-overlay', overlayIdentityKey: PrivateKey.fromHex('0a'.repeat(32)).toPublicKey().toString() })
   })
 
   it('picks the tm_color_<id>_0 entry', async () => {
     mockFetch.mockResolvedValueOnce(body({ tm_mandala_kyc: one, [COLOR_T]: one }))
-    expect((await fetchAdmission('http://test-overlay', TXID)) as any).toMatchObject({ kind: 'admitted', topic: COLOR_T })
+    expect((await fetchAdmission('https://test-overlay', TXID, { wallet: W })) as any).toMatchObject({ kind: 'admitted', topic: COLOR_T })
   })
 
   it('picks tm_mandala when no color topic is present', async () => {
     mockFetch.mockResolvedValueOnce(body({ tm_mandala_kyc: one, tm_mandala: one }))
-    expect((await fetchAdmission('http://test-overlay', TXID)) as any).toMatchObject({ kind: 'admitted', topic: 'tm_mandala' })
+    expect((await fetchAdmission('https://test-overlay', TXID, { wallet: W })) as any).toMatchObject({ kind: 'admitted', topic: 'tm_mandala' })
   })
 
   it('ignores a legacy tm_<64hex> topic and a non-_0 color topic', async () => {
     mockFetch.mockResolvedValueOnce(body({ [LEGACY_T]: one, [`tm_color_${'c'.repeat(64)}_1`]: one }))
-    expect(await fetchAdmission('http://test-overlay', TXID)).toEqual({ kind: 'unavailable', code: 'ERR_UNAVAILABLE', retryable: true })
+    expect(await fetchAdmission('https://test-overlay', TXID, { wallet: W })).toEqual({ kind: 'unavailable', code: 'ERR_UNAVAILABLE', retryable: true })
   })
 })

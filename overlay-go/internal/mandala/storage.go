@@ -52,7 +52,9 @@ type Store struct {
 	tokenRegistry *mongo.Collection // mandalaTokenRegistry
 	kyc           *mongo.Collection // mandalaRegistry
 	admissions    *mongo.Collection // mandalaAdmissions
-	pending       *mongo.Collection // mandalaPendingEvictions
+
+	fresh   *freshJournals    // owner batches RecordOwners inserted whole, for the token lookups (lookup_batch.go)
+	pending *mongo.Collection // mandalaPendingEvictions
 }
 
 var (
@@ -92,6 +94,7 @@ func NewStore(db *mongo.Database) (*Store, error) {
 		tokenRegistry: db.Collection(TokenRegistryCollection),
 		kyc:           db.Collection(KYCRegistryCollection),
 		admissions:    db.Collection(AdmissionsCollection),
+		fresh:         newFreshJournals(freshJournalsSize),
 		pending:       db.Collection(PendingEvictionsCollection),
 	}
 	// A fresh options builder per unique index: IndexView.CreateMany calls SetName on the builder it
@@ -208,7 +211,12 @@ func (s *Store) RecordOwners(ctx context.Context, rows []OwnerRecord) error {
 			SetUpdate(bson.D{{Key: "$setOnInsert", Value: r}}).
 			SetUpsert(true))
 	}
-	_, err := s.owners.BulkWrite(ctx, models, options.BulkWrite().SetOrdered(false))
+	res, err := s.owners.BulkWrite(ctx, models, options.BulkWrite().SetOrdered(false))
+	var upserted int64
+	if res != nil && err == nil {
+		upserted = res.UpsertedCount
+	}
+	s.fresh.handOver(rows, upserted)
 	if err != nil && storeOnlyDuplicateKeys(err) {
 		return nil // a concurrent writer inserted the same rows first: first write wins
 	}

@@ -253,8 +253,8 @@ func (f *Fake) StillSpendable(_ context.Context, outpoint string) (bool, error) 
 }
 
 // FeePubKeyHash derives the issuer-side fee key exactly as WalletSource does.
-func (f *Fake) FeePubKeyHash(ctx context.Context, keyID string, requester *ec.PublicKey) ([]byte, error) {
-	return feePubKeyHash(ctx, f.pw, keyID, requester)
+func (f *Fake) FeePubKeyHash(ctx context.Context, assetID, prefix, suffix string, requester *ec.PublicKey) ([]byte, error) {
+	return feePubKeyHash(ctx, f.pw, assetID, prefix, suffix, requester)
 }
 
 // Unlocker is the same toolbox-change unlocker WalletSource returns.

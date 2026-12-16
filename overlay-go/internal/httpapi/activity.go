@@ -1,7 +1,7 @@
 package httpapi
 
 // GET /admin/activity (Appendix B §3e) on BRC-162: the overlay-wide activity feed. The grouping, paging and
-// classification live in internal/activity; this file is the route glue. Gated by ADMIN_API_TOKEN (adminGatedPath).
+// classification live in internal/activity; this file is the route glue. Gated by AdminAuthMiddleware (adminGatedPath).
 
 import (
 	"context"
@@ -33,8 +33,8 @@ func WithActivity(linkage ActivityLinkage, findRawTxs FindRawTxsFunc) ServerOpti
 	}
 }
 
-func registerActivityRoute(f *fiber.App, linkage ActivityLinkage, findRawTxs FindRawTxsFunc, adminToken string) {
-	f.Get("/admin/activity", AdminAuthMiddleware(adminToken), activityHandler(linkage, findRawTxs))
+func registerActivityRoute(f *fiber.App, linkage ActivityLinkage, findRawTxs FindRawTxsFunc, adminGate fiber.Handler) {
+	f.Get("/admin/activity", adminGate, activityHandler(linkage, findRawTxs))
 }
 
 func activityHandler(linkage ActivityLinkage, findRawTxs FindRawTxsFunc) fiber.Handler {

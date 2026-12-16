@@ -178,6 +178,15 @@ describe('adminCors middleware', () => {
     expect(headers['Access-Control-Allow-Headers']).toMatch(/Authorization/)
   })
 
+  it('lets the console signed-request headers through the preflight (it sends them on every admin read)', () => {
+    const mw = adminCors(['https://console.example'])
+    const { res, headers } = fakeRes()
+    mw(fakeReq({ origin: 'https://console.example' }, 'OPTIONS'), res, vi.fn())
+    for (const h of ['X-Mandala-Identity', 'X-Mandala-Timestamp', 'X-Mandala-Nonce', 'X-Mandala-Signature']) {
+      expect(headers['Access-Control-Allow-Headers']).toContain(h)
+    }
+  })
+
   it('never sets Access-Control-Allow-Private-Network (public-routes-only header)', () => {
     const mw = adminCors(['https://console.example'])
     const next = vi.fn()

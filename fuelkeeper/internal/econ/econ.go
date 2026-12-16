@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
-
-	"github.com/sirdeggen/mandala/fuelkeeper/internal/token"
 )
 
 var ErrTooLarge = errors.New("too_large")
@@ -38,19 +36,24 @@ func CoveredBytes(p Params) uint64 {
 }
 
 // FeePerPair = ceil(feeRatePerKb * coveredBytes / 1000), token base units.
-func FeePerPair(p Params, feeRatePerKb int64) (int64, error) {
-	if feeRatePerKb < 1 || feeRatePerKb > token.MaxSafeAmount {
+// BRC-162 amounts are uint64, so the only upper bound is 64-bit overflow of
+// the product; the result is at least 1 (a value output).
+func FeePerPair(p Params, feeRatePerKb uint64) (uint64, error) {
+	if feeRatePerKb < 1 {
 		return 0, fmt.Errorf("econ: feeRatePerKb %d out of range", feeRatePerKb)
 	}
-	prod, err := mul(uint64(feeRatePerKb), CoveredBytes(p))
+	prod, err := mul(feeRatePerKb, CoveredBytes(p))
 	if err != nil {
 		return 0, err
 	}
-	f := ceilDiv(prod, 1000)
-	if f < 1 || f > uint64(token.MaxSafeAmount) {
+	f := prod / 1000
+	if prod%1000 != 0 {
+		f++ // ceilDiv would overflow for prod near 2^64
+	}
+	if f < 1 {
 		return 0, fmt.Errorf("econ: fee per pair %d out of range", f)
 	}
-	return int64(f), nil
+	return f, nil
 }
 
 // EstSize upper-bounds wallet-toolbox's own size estimate for the inputs the

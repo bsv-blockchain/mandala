@@ -16,6 +16,15 @@ type Readiness func() (status, message string)
 // ownerIndexCheckName keeps the TS overlay-express check name.
 const ownerIndexCheckName = "mandala-owner-index"
 
+// sanctionsListCheckName names the SANCTIONS_LIST_FILE load-state check.
+const sanctionsListCheckName = "mandala-sanctions-list"
+
+// namedReadiness is one /health/ready check; a nil Readiness is skipped.
+type namedReadiness struct {
+	name  string
+	check Readiness
+}
+
 type readyCheck struct {
 	Name    string `json:"name"`
 	Status  string `json:"status"`
@@ -32,9 +41,16 @@ func WithReadiness(r Readiness) ServerOption {
 	return func(o *serverOptions) { o.readiness = r }
 }
 
+// WithSanctionsReadiness adds the mandala-sanctions-list check to /health/ready. Like the owner index it degrades
+// readiness but never fails it: a broken list refuses only token submits (reads, lookups and KYC submits still work),
+// and every replica reads the same file, so failing readiness would take the whole overlay out of rotation.
+func WithSanctionsReadiness(r Readiness) ServerOption {
+	return func(o *serverOptions) { o.sanctionsReadiness = r }
+}
+
 // registerHealthRoutes wires /health, /health/live (the process is up) and /health/ready (Mongo ping, then the
-// owner-index check, which degrades but never fails readiness).
-func registerHealthRoutes(f *fiber.App, ping Pinger, readiness Readiness) {
+// owner-index and sanctions-list checks, which degrade but never fail readiness).
+func registerHealthRoutes(f *fiber.App, ping Pinger, readiness []namedReadiness) {
 	f.Get("/health", healthOKHandler)
 	f.Get("/health/live", healthOKHandler)
 	f.Get("/health/ready", healthReadyHandler(ping, readiness))
@@ -44,7 +60,7 @@ func healthOKHandler(c *fiber.Ctx) error {
 	return c.Status(fiber.StatusOK).JSON(fiber.Map{"status": "ok"})
 }
 
-func healthReadyHandler(ping Pinger, readiness Readiness) fiber.Handler {
+func healthReadyHandler(ping Pinger, readiness []namedReadiness) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		if ping != nil {
 			ctx, cancel := context.WithTimeout(c.UserContext(), 2*time.Second)
@@ -53,13 +69,17 @@ func healthReadyHandler(ping Pinger, readiness Readiness) fiber.Handler {
 				return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"status": "error"})
 			}
 		}
-		if readiness != nil {
-			if status, message := readiness(); status == "degraded" {
-				return c.Status(fiber.StatusOK).JSON(readyBody{
-					Status: "degraded",
-					Checks: []readyCheck{{Name: ownerIndexCheckName, Status: "degraded", Message: message}},
-				})
+		var degraded []readyCheck
+		for _, r := range readiness {
+			if r.check == nil {
+				continue
 			}
+			if status, message := r.check(); status == "degraded" {
+				degraded = append(degraded, readyCheck{Name: r.name, Status: "degraded", Message: message})
+			}
+		}
+		if len(degraded) > 0 {
+			return c.Status(fiber.StatusOK).JSON(readyBody{Status: "degraded", Checks: degraded})
 		}
 		return c.Status(fiber.StatusOK).JSON(readyBody{Status: "ok"})
 	}

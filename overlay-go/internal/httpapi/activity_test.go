@@ -97,19 +97,19 @@ func actGet(t *testing.T, f *fiber.App, path string, headers map[string]string) 
 
 func TestActivityRouteValidatesTokenID(t *testing.T) {
 	fx, _, _, _, _ := actTwoTokens(t)
-	f := newServer(nil, nil, nil, nil, WithActivity(fx, fx.findRawTxs))
+	f := newServer(nil, nil, nil, nil, WithActivity(fx, fx.findRawTxs), withTestAdmin())
 	hex := strings.Repeat("ab", 32)
 	for _, q := range []string{"?tokenId=", "?tokenId=abc", "?tokenId=" + hex + ".0", "?tokenId=" + strings.ToUpper(hex) + "_0", "?tokenId=" + hex + "_1"} {
-		code, body := actGet(t, f, "/admin/activity"+q, nil)
+		code, body := actGet(t, f, "/admin/activity"+q, testAdminHdr)
 		tokRequireJSON(t, code, body, 400, `{"error":"invalid tokenId"}`)
 	}
-	code, body := actGet(t, f, "/admin/activity?before=yesterday", nil)
+	code, body := actGet(t, f, "/admin/activity?before=yesterday", testAdminHdr)
 	tokRequireJSON(t, code, body, 400, `{"error":"invalid before: must be an RFC3339 timestamp"}`)
 }
 
 func TestActivityRouteFiltersByTokenID(t *testing.T) {
 	fx, depA, issA, _, issB := actTwoTokens(t)
-	f := newServer(nil, nil, nil, nil, WithActivity(fx, fx.findRawTxs))
+	f := newServer(nil, nil, nil, nil, WithActivity(fx, fx.findRawTxs), withTestAdmin())
 	decode := func(body []byte) activity.Page {
 		var p activity.Page
 		if err := json.Unmarshal(body, &p); err != nil {
@@ -117,11 +117,11 @@ func TestActivityRouteFiltersByTokenID(t *testing.T) {
 		}
 		return p
 	}
-	code, body := actGet(t, f, "/admin/activity", nil)
+	code, body := actGet(t, f, "/admin/activity", testAdminHdr)
 	if p := decode(body); code != 200 || len(p.Entries) != 2 || p.Entries[0].Txid != issB.Txid || p.Entries[1].Txid != issA.Txid {
 		t.Fatalf("unfiltered: %d %s", code, body)
 	}
-	code, body = actGet(t, f, "/admin/activity?tokenId="+depA.Txid+"_0", nil)
+	code, body = actGet(t, f, "/admin/activity?tokenId="+depA.Txid+"_0", testAdminHdr)
 	p := decode(body)
 	if code != 200 || len(p.Entries) != 1 || p.Entries[0].Txid != issA.Txid || p.Entries[0].Kind != "issue" || p.Entries[0].TokenID != depA.Txid+"_0" {
 		t.Fatalf("?tokenId=A: %d %s", code, body)

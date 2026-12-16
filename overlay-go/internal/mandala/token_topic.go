@@ -18,7 +18,7 @@ import (
 type TokenTopicDeps struct {
 	Verifier         LinkageVerifier
 	TrustedIssuers   []string
-	MembershipExempt []string // the overlay identity key in production
+	MembershipExempt []string // extra non-issuer exemptions; production wiring sets none
 	Store            StateStore
 	Engine           EngineOutputReader
 	Screening        ScreeningProvider

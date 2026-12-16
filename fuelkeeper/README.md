@@ -43,6 +43,30 @@ shared secret between the overlay and the keeper, compared in constant time
 to `FK_API_KEY`. It is not a bearer token of any identity; treat it like a
 password and rotate it on both sides together.
 
+## Token format (1Color)
+
+The keeper uses the BRC-162 1Color token format and the BRC-207 wallet
+module rules, the same as `lib/` and `overlay-go/`:
+
+- Asset ids are `<txid>_0`. The script carries the 32-byte txid.
+- Fee amounts are uint64. There is no 2^53 cap.
+- Each fee output is a 1Color value output (`<id> <amount> OP_2DROP` +
+  P2PKH). It locks to the issuer key under the BRC-207 protocol
+  `[2, "p color <assetTag> <hex(prefix)> <hex(suffix)>"]`, keyID `color`,
+  counterparty = the requester. The keeper picks a new random prefix and
+  suffix (base64 of 16 bytes) for each pair. `POST /draft` returns them in
+  each pair (`protocolID`, `keyID`, `derivationPrefix`, `derivationSuffix`).
+- `POST /settle` puts each fee output in the issuer wallet basket
+  `p color <txid>v0`. Its customInstructions are the BRC-207 custody receipt
+  `{version, assetId, derivationPrefix, derivationSuffix, senderIdentityKey}`.
+
+The schema replaces `key_id` with `fee_prefix` and `fee_suffix`.
+`CREATE TABLE IF NOT EXISTS` does not change an old table, so delete any
+pre-1Color `fuelkeeper.sqlite` (or drop the tables) before you start.
+
+The overlay on `master` has no `/fuel/*` routes, and no client on `master`
+builds a fuel pair. The keeper is not wired into a live flow today.
+
 ## Required environment
 
 | Var | Purpose |
@@ -51,7 +75,7 @@ password and rotate it on both sides together.
 | `FK_API_KEY` | The `X-Fuel-Key` shared secret; at least 32 characters. |
 | `FK_NETWORK` | BSV network: `main`, `test`, `ttn` or `tstn`. The sweeper's chain check only runs on `main` and `test` (see below). |
 | `FK_STORAGE_CONFIG` | Path to the infra yaml handed to `infra.NewServer` (see below). |
-| `FUEL_ASSET_IDS` | Comma-separated operator allowlist of `<64-hex-txid>.<vout>` asset ids. May be empty (allows nothing). |
+| `FUEL_ASSET_IDS` | Comma-separated operator allowlist of 1Color token ids `<64 lowercase hex deploy txid>_0`. May be empty (allows nothing). |
 
 ## Optional environment (defaults)
 
@@ -72,7 +96,7 @@ password and rotate it on both sides together.
 | `FUEL_DAILY_PAIRS` | `20` |
 | `FUEL_PAIRS_PER_MIN` | `60` |
 | `FK_OVERLAY_URL` | `""` (unset disables sweeper rule 4) |
-| `FK_OVERLAY_ADMIN_TOKEN` | `""` |
+| `FK_OVERLAY_ADMIN_TOKEN` | `""`; required when `FK_OVERLAY_URL` is set (boot fails otherwise). Must equal the overlay's `ADMIN_API_TOKEN`: overlay-go refuses `/admin/admission` without it |
 | `FK_POOL_BASKET` | `fuel` |
 | `FK_RESERVE_BASKET` | `reserve` |
 | `FK_POOL_TARGET` | `100` |
