@@ -11,6 +11,8 @@ package enginestore
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -786,6 +788,146 @@ func TestUnmarkSpentBySpendTxid(t *testing.T) {
 	}
 }
 
+// SpendersOf names every transaction that spent one of txid's outputs, on any topic, once each, sorted: by its spend
+// mark, or by consumedBy once the mark is gone (an eviction of the spender that failed part-way). A live output names
+// nobody, and a spend no transaction is recorded for is an error (its spender is unknowable).
+// OutputTopics lists, sorted and once each, every topic holding an output of the txid (the eviction's lock keys).
+func TestOutputTopics(t *testing.T) {
+	ctx := context.Background()
+	st := mustNew(t, testDB(t))
+	tx := newTx(0x41, 2)
+	if got, err := st.OutputTopics(ctx, tx.TxID().String()); err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("no outputs: %#v %v, want []string{}", got, err)
+	}
+	for _, tp := range []string{"tm_other", topic} {
+		if err := st.InsertOutputs(ctx, tp, tx.TxID(), []uint32{0, 1}, nil, beefFor(t, tx), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{"tm_other", topic}
+	slices.Sort(want)
+	if got, err := st.OutputTopics(ctx, tx.TxID().String()); err != nil || !slices.Equal(got, want) {
+		t.Fatalf("OutputTopics = %v %v, want %v", got, err, want)
+	}
+}
+
+func TestSpendersOf(t *testing.T) {
+	ctx := context.Background()
+	st := mustNew(t, testDB(t))
+	const other = "tm_other"
+
+	parent := newTx(0x31, 3)
+	parentID := parent.TxID()
+	for _, tp := range []string{topic, other} {
+		if err := st.InsertOutputs(ctx, tp, parentID, []uint32{0, 1, 2}, nil, beefFor(t, parent), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := st.SpendersOf(ctx, parentID.String()); err != nil || len(got) != 0 {
+		t.Fatalf("SpendersOf all-live = %v, %v; want none", got, err)
+	}
+
+	spendA, spendB := newTx(0x32, 1).TxID(), newTx(0x33, 1).TxID()
+	if err := st.MarkUTXOsAsSpent(ctx, []*transaction.Outpoint{op(parentID, 0)}, topic, spendA); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkUTXOsAsSpent(ctx, []*transaction.Outpoint{op(parentID, 0)}, other, spendA); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkUTXOsAsSpent(ctx, []*transaction.Outpoint{op(parentID, 1)}, other, spendB); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{spendA.String(), spendB.String()}
+	slices.Sort(want)
+	if got, err := st.SpendersOf(ctx, parentID.String()); err != nil || !slices.Equal(got, want) {
+		t.Fatalf("SpendersOf = %v, %v; want %v", got, err, want)
+	}
+
+	// spendB's mark is released, but the output it admitted still records the coin it consumed.
+	if err := st.UpdateConsumedBy(ctx, op(parentID, 1), other, []*transaction.Outpoint{op(spendB, 0)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UnmarkSpentBySpendTxid(ctx, spendB.String()); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.SpendersOf(ctx, parentID.String()); err != nil || !slices.Equal(got, want) {
+		t.Fatalf("SpendersOf after spendB's mark is released = %v, %v; want %v", got, err, want)
+	}
+
+	if err := st.MarkUTXOsAsSpent(ctx, []*transaction.Outpoint{op(parentID, 2)}, topic, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.SpendersOf(ctx, parentID.String()); err == nil {
+		t.Fatalf("SpendersOf with an unattributed spend = %v, want an error", got)
+	}
+}
+
+// MerkleProofs lists the distinct (root, height) of txid's stored validated or immutable proofs, on any topic; an
+// unmined output, an unknown txid and a proof the chain later disowned (invalidated) list nothing.
+func TestMerkleProofs(t *testing.T) {
+	ctx := context.Background()
+	st := mustNew(t, testDB(t))
+
+	unmined := newTx(0x41, 1)
+	mined := newTx(0x42, 2)
+	root := addProof(t, mined, 100)
+	if err := st.InsertOutputs(ctx, topic, unmined.TxID(), []uint32{0}, nil, beefFor(t, unmined), nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, tp := range []string{topic, "tm_other"} {
+		if err := st.InsertOutputs(ctx, tp, mined.TxID(), []uint32{0, 1}, nil, beefFor(t, mined), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		txid string
+		want []StoredProof
+	}{
+		{unmined.TxID().String(), nil},
+		{mined.TxID().String(), []StoredProof{{MerkleRoot: root.String(), BlockHeight: 100}}},
+		{newTx(0x43, 1).TxID().String(), nil},
+	} {
+		if got, err := st.MerkleProofs(ctx, c.txid); err != nil || !slices.Equal(got, c.want) {
+			t.Fatalf("MerkleProofs(%s) = %v, %v; want %v", c.txid, got, err, c.want)
+		}
+	}
+	// A proof the chain later disowned is not evidence.
+	for _, tp := range []string{topic, "tm_other"} {
+		if err := st.ReconcileMerkleRoot(ctx, tp, 100, newTx(0x44, 1).TxID()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := st.MerkleProofs(ctx, mined.TxID().String()); err != nil || len(got) != 0 {
+		t.Fatalf("MerkleProofs after invalidation = %v, %v; want none", got, err)
+	}
+}
+
+// HasEngineFootprint: the engine applied txid on some topic, or txid marks some output spent. A transaction known only
+// from a provisional admission record has none.
+func TestHasEngineFootprint(t *testing.T) {
+	ctx := context.Background()
+	st := mustNew(t, testDB(t))
+
+	parent, applied, marker, none := newTx(0x51, 1), newTx(0x52, 1), newTx(0x53, 1), newTx(0x54, 1)
+	if err := st.InsertOutputs(ctx, topic, parent.TxID(), []uint32{0}, nil, beefFor(t, parent), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertAppliedTransaction(ctx, &overlay.AppliedTransaction{Txid: applied.TxID(), Topic: topic}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkUTXOsAsSpent(ctx, []*transaction.Outpoint{op(parent.TxID(), 0)}, topic, marker.TxID()); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		tx   *transaction.Transaction
+		want bool
+	}{{applied, true}, {marker, true}, {none, false}, {parent, false}} {
+		if got, err := st.HasEngineFootprint(ctx, c.tx.TxID().String()); err != nil || got != c.want {
+			t.Fatalf("HasEngineFootprint(%s) = %v, %v; want %v", c.tx.TxID(), got, err, c.want)
+		}
+	}
+}
+
 // --- terminal-status eviction (FindOutputsByTxid / Delete*ByTxid) ---
 
 func TestFindAndDeleteOutputsByTxid(t *testing.T) {
@@ -926,6 +1068,58 @@ func TestRawTxHexByTxid(t *testing.T) {
 
 	if _, _, err := st.RawTxHexByTxid(ctx, "not-a-txid"); err == nil {
 		t.Fatal("bad txid: want an error, got nil")
+	}
+}
+
+// P8 / review P2-5: the activity route's raw-tx read answers exactly what RawTxHexByTxid answers per txid, and
+// reads one document per txid (one BEEF shipped per txid), however many outputs the transaction has: the txid's
+// engineBeefs document (P5), by _id. The pre-split fallback (rawTxFilter) stays served by the txid index.
+func TestRawTxHexesByTxidReadsOneDocumentPerTxid(t *testing.T) {
+	ctx := context.Background()
+	db := testDB(t)
+	st := mustNew(t, db)
+	a, b, noBeef := newTx(0x51, 20), newTx(0x52, 1), newTx(0x53, 1)
+	if err := st.InsertOutputs(ctx, topic, a.TxID(), []uint32{0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}, nil, beefFor(t, a), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertOutputs(ctx, topic, b.TxID(), []uint32{0}, nil, beefFor(t, b), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertOutputs(ctx, "tm_other", a.TxID(), []uint32{1, 2}, nil, beefFor(t, a), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertOutputs(ctx, topic, noBeef.TxID(), []uint32{0}, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	missing := newTx(0x54, 1).TxID().String()
+	got, err := st.RawTxHexesByTxid(ctx, []string{a.TxID().String(), b.TxID().String(), noBeef.TxID().String(), missing})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{a.TxID().String(): a.Hex(), b.TxID().String(): b.Hex()}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("hexes = %v, want %v", got, want)
+	}
+	if got, err := st.RawTxHexesByTxid(ctx, nil); err != nil || len(got) != 0 {
+		t.Fatalf("no txids = %v, %v", got, err)
+	}
+	if _, err := st.RawTxHexesByTxid(ctx, []string{"not-a-txid"}); err == nil {
+		t.Fatal("bad txid: want an error, got nil")
+	}
+	legacy := testmongo.FindCmd("engineOutputs", rawTxFilter(a.TxID().String()), nil, 0, 1)
+	testmongo.RequireIndexServed(t, "RawTxHexesByTxid (pre-split fallback)", testmongo.WinningPlan(t, db, legacy), "txid_1")
+	cmd := testmongo.FindCmd("engineBeefs", bson.D{{Key: "_id", Value: a.TxID().String()}}, nil, 0, 1)
+	var stats struct {
+		ExecutionStats struct {
+			NReturned         int64 `bson:"nReturned"`
+			TotalDocsExamined int64 `bson:"totalDocsExamined"`
+		} `bson:"executionStats"`
+	}
+	if err := db.RunCommand(ctx, bson.D{{Key: "explain", Value: cmd}, {Key: "verbosity", Value: "executionStats"}}).Decode(&stats); err != nil {
+		t.Fatal(err)
+	}
+	if e := stats.ExecutionStats; e.NReturned != 1 || e.TotalDocsExamined != 1 {
+		t.Fatalf("read of a 20-output tx: returned %d, examined %d; want one document", e.NReturned, e.TotalDocsExamined)
 	}
 }
 

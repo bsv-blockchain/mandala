@@ -11,6 +11,7 @@
 import { WalletInterface } from '@bsv/sdk'
 import { TREASURY_BASKET } from './constants.js'
 import { resolveAssetState } from './adminState.js'
+import { listAllOutputs } from './walletPaging.js'
 
 export async function reconcileBans (
   wallet: WalletInterface,
@@ -21,7 +22,7 @@ export async function reconcileBans (
   // What we currently hold, once — evicted matching is by outpoint string.
   const held = new Set<string>()
   try {
-    const res = await wallet.listOutputs({ basket: TREASURY_BASKET, limit: 1000 })
+    const res = await listAllOutputs(wallet, { basket: TREASURY_BASKET })
     for (const o of res.outputs) held.add(o.outpoint as string)
   } catch { return relinquished }
 

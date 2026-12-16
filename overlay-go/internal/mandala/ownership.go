@@ -1,7 +1,7 @@
 package mandala
 
 // Layer B (D §4.2, §4.2a; TS ownership.ts, F/ts-layers §2): who owns each token output and each
-// spent token input. An output's owner is proven by its envelope linkage. An input's owner is its
+// spent token input. An output's owner is the counterparty its envelope linkage declares. An input's owner is its
 // stored owner row; a missing or disagreeing row is repaired inline from the append-only owner
 // journal when the engine still holds the exact source output (unspent, or spent by the transaction
 // under validation itself, V-16), and anything unrepairable is the retryable ERR_UNAVAILABLE, never
@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"strings"
 	"time"
@@ -20,7 +21,8 @@ import (
 	"github.com/sirdeggen/mandala/overlay-go/internal/brc162"
 )
 
-// VerifiedOwner is the owner of one token output, proven by its linkage.
+// VerifiedOwner is the owner of one token output: the counterparty its linkage declares (the check proves the
+// submitter knows the linkage for the output key, not that the counterparty controls it).
 type VerifiedOwner struct {
 	Index       uint32
 	TokenID     string
@@ -314,15 +316,22 @@ func ResolveInputOwners(ctx context.Context, inputs []brc162.Input, env *Envelop
 // TakeBackRepair undoes a repaired row exactly as the lookup's spend does: a value row debits its
 // owner only when this call removed it; any other role takes the authority row.
 func TakeBackRepair(ctx context.Context, s RepairUndoStore, txid string, vout uint32, role brc162.Role) error {
+	_, err := takeBack(ctx, s, txid, vout, role)
+	return err
+}
+
+// takeBack is TakeBackRepair, also reporting whether this call removed a row.
+func takeBack(ctx context.Context, s RepairUndoStore, txid string, vout uint32, role brc162.Role) (bool, error) {
 	if role != brc162.RoleValue {
-		_, err := s.TakeAuthority(ctx, txid, vout)
-		return err
+		a, err := s.TakeAuthority(ctx, txid, vout)
+		return a != nil, err
 	}
 	row, err := s.TakeToken(ctx, txid, vout)
-	if err != nil || row == nil {
-		return err
+	if row == nil {
+		return false, err
 	}
-	return s.AdjustBalance(ctx, row.IdentityKey, row.Amount.Neg())
+	// Debit whenever the row came back, even with a supply-counter fault (err): the row is gone either way.
+	return true, errors.Join(err, s.AdjustBalance(ctx, row.IdentityKey, row.Amount.Neg()))
 }
 
 // JournalOwners writes one journal row per verified owner (D §4.2a rule 1) with one shared

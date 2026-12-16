@@ -112,3 +112,24 @@ func TestStartBootUnionJournalOnlyNarrowedAndReadFault(t *testing.T) {
 		t.Fatalf("a failed boot registered %v", got)
 	}
 }
+
+// P4: a store written before the supply counter gets it built from the rows at boot, before the listener.
+func TestStartBuildsTheSupplyCountersOfAnOlderStore(t *testing.T) {
+	cfg := v3Config("mandala3_test_wiring_supply")
+	app := buildV3App(t, cfg)
+	ctx := context.Background()
+	tok := strings.Repeat("5", 64) + "_0"
+	row := mandala.TokenRecord{Txid: strings.Repeat("6", 64), OutputIndex: 1, TokenID: tok, Amount: amt(42), IdentityKey: mandalatest.Holder.Identity, CreatedAt: time.Now()}
+	if _, err := app.Mongo.Collection(mandala.TokensCollection).InsertOne(ctx, row); err != nil { // written with no counter
+		t.Fatal(err)
+	}
+	if v, err := app.Store.CirculatingSupply(ctx, tok); err != nil || v.Sign() != 0 {
+		t.Fatalf("before boot: %v, %v (the row has no counter yet)", v, err)
+	}
+	if err := app.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if v, err := app.Store.CirculatingSupply(ctx, tok); err != nil || v.Int64() != 42 {
+		t.Fatalf("after boot: %v, %v; want 42", v, err)
+	}
+}

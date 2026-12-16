@@ -9,23 +9,54 @@ import (
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	sdk "github.com/bsv-blockchain/go-sdk/wallet"
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/entity"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/storage"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wallet"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
 )
 
-// listLimit is the toolbox ListOutputs maximum page size.
-const listLimit = uint32(10000)
+// The in-process GORM provider, adapted, is the production ProvenReader.
+var _ ProvenReader = ProviderReader{}
 
-// The in-process GORM provider is the production OutputsReader.
-var _ OutputsReader = (*storage.Provider)(nil)
+// ProvenReader is the storage view WalletSource reads fuel through: the
+// row-level OutputsReader, the pool query and the per-transaction BEEF
+// builder of the same in-process provider.
+type ProvenReader interface {
+	OutputsReader
+	// PoolOutputs returns userID's spendable change outputs in basket whose
+	// transaction is completed (proven), as the storage entities.
+	PoolOutputs(ctx context.Context, userID int, basket string) ([]*entity.Output, error)
+	GetBeefForTransaction(ctx context.Context, txID string, options wdk.StorageGetBeefOptions) (*transaction.Beef, error)
+}
+
+// ProviderReader adapts the toolbox GORM provider to ProvenReader. The pool
+// query goes through the outputs entity, filtering on the basket name in
+// SQL: the provider's wdk.TableOutput conversion (FindOutputsAuth) never
+// carries the basket (go-wallet-toolbox v0.186.3), so basket membership
+// cannot be read off those rows.
+type ProviderReader struct{ *storage.Provider }
+
+// PoolOutputs implements ProvenReader.
+func (p ProviderReader) PoolOutputs(ctx context.Context, userID int, basket string) ([]*entity.Output, error) {
+	rows, err := p.OutputsEntity().Read().
+		UserID().Equals(userID).
+		BasketName().Equals(basket).
+		Spendable().Equals(true).
+		Change().Equals(true).
+		TxStatus().In(wdk.TxStatusCompleted).
+		Find(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("pool outputs: %w", err)
+	}
+	return rows, nil
+}
 
 // WalletSource is the production Source. Wallet operations go through the
 // toolbox wallet (HTTP storage); row-level reads go through reader, which
 // must see the same storage the wallet writes to.
 type WalletSource struct {
 	w      *wallet.Wallet
-	reader OutputsReader
+	reader ProvenReader
 	kd     *sdk.KeyDeriver
 	auth   wdk.AuthID
 	logger *slog.Logger
@@ -37,7 +68,7 @@ var _ Source = (*WalletSource)(nil)
 // the key deriver of the wallet's own identity key and userID that identity's
 // storage user (provider.FindOrInsertUser): Provider.FindOutputsAuth rejects
 // an AuthID without a UserID. A nil logger means slog.Default().
-func NewWalletSource(w *wallet.Wallet, reader OutputsReader, kd *sdk.KeyDeriver, userID int, logger *slog.Logger) *WalletSource {
+func NewWalletSource(w *wallet.Wallet, reader ProvenReader, kd *sdk.KeyDeriver, userID int, logger *slog.Logger) *WalletSource {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -54,105 +85,138 @@ func NewWalletSource(w *wallet.Wallet, reader OutputsReader, kd *sdk.KeyDeriver,
 // IdentityKeyHex is the wallet's identity public key (compressed DER hex).
 func (s *WalletSource) IdentityKeyHex() string { return s.kd.IdentityKeyHex() }
 
-// ListProven intersects the basket listing (which carries BEEF) with the
-// storage rows that are self-owned change, spendable, unspent, worth at least
-// minSats and belong to a completed (proven) tx.
+// ListProven returns up to max usable fuel rows of basket, highest OutputID
+// first. It reads the storage rows directly (self-owned change, spendable,
+// unspent, in basket, worth at least minSats, of a completed tx) and then
+// builds BEEF from storage one source transaction at a time, only until it
+// has max rows with proof material: a draft that needs 4k rows reads 4k
+// transactions, not the whole basket with entire transactions.
 func (s *WalletSource) ListProven(ctx context.Context, basket string, max int, minSats uint64) ([]Row, error) {
 	if max <= 0 {
 		return nil, nil
 	}
-	limit := listLimit
-	list, err := s.w.ListOutputs(ctx, sdk.ListOutputsArgs{Basket: basket, Include: sdk.OutputIncludeEntireTransactions, Limit: &limit}, originator)
+	cands, err := s.provenCandidates(ctx, basket, minSats)
+	if err != nil || len(cands) == 0 {
+		return nil, err
+	}
+	out, skipped, err := selectProven(cands, max, func(txid string) ([]byte, error) {
+		b, err := s.reader.GetBeefForTransaction(ctx, txid, wdk.StorageGetBeefOptions{IgnoreServices: true, IgnoreNewProven: true})
+		if err != nil {
+			return nil, err
+		}
+		return proofBeef(b, txid), nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("list fuel: %w", err)
 	}
-	inBasket := make(map[string]sdk.Output, len(list.Outputs))
-	for _, o := range list.Outputs {
-		inBasket[o.Outpoint.String()] = o // "<txid>.<vout>" (go-sdk 1.5.1)
-	}
-	if len(inBasket) == 0 {
-		return nil, nil
-	}
-	spendable, change := true, true
-	rows, err := s.reader.FindOutputsAuth(ctx, s.auth, wdk.FindOutputsArgs{
-		Spendable: &spendable,
-		Change:    &change,
-		TxStatus:  []wdk.TxStatus{wdk.TxStatusCompleted},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("find proven outputs: %w", err)
-	}
-	var beef *transaction.Beef
-	if len(list.BEEF) > 0 {
-		beef, err = transaction.NewBeefFromBytes(list.BEEF)
-		if err != nil {
-			return nil, fmt.Errorf("basket beef: %w", err)
-		}
-	}
-	out, skipped := selectProven(rows, inBasket, beef, s.IdentityKeyHex(), minSats)
 	if skipped > 0 {
-		s.logger.WarnContext(ctx, "fuel rows skipped: no proof material in basket BEEF",
+		s.logger.WarnContext(ctx, "fuel rows skipped: no proof material in storage BEEF",
 			slog.String("basket", basket),
 			slog.Int("skipped", skipped),
-			slog.Int("basket_size", len(inBasket)),
 			slog.Int("usable", len(out)),
 		)
-	}
-	if len(out) > max {
-		out = out[:max]
 	}
 	return out, nil
 }
 
-// selectProven keeps the storage rows usable as fuel, sorted OutputID desc:
-// in the basket listing, spendable, unspent, change, positive value of at
-// least minSats, with a BRC-29 derivation, not locked by a foreign sender (the
-// unlocker assumes a self→self lock) and with the tx and its own BUMP present
-// in beef. skipped counts otherwise-eligible rows dropped only for missing
-// proof material (absent, txid-only or unproven BEEF entry); a row under
-// minSats is not otherwise eligible and is not counted.
-func selectProven(rows wdk.TableOutputs, inBasket map[string]sdk.Output, beef *transaction.Beef, self string, minSats uint64) (out []Row, skipped int) {
+// CountProven is the number of rows ListProven would consider (every check
+// but the BEEF read, which a completed tx passes), without reading any BEEF.
+func (s *WalletSource) CountProven(ctx context.Context, basket string, minSats uint64) (int, error) {
+	cands, err := s.provenCandidates(ctx, basket, minSats)
+	return len(cands), err
+}
+
+// provenCandidates is the cheap part of ListProven: the pool rows usable as
+// fuel by every check that needs no BEEF, sorted OutputID desc.
+func (s *WalletSource) provenCandidates(ctx context.Context, basket string, minSats uint64) ([]*entity.Output, error) {
+	rows, err := s.reader.PoolOutputs(ctx, *s.auth.UserID, basket)
+	if err != nil {
+		return nil, fmt.Errorf("find proven outputs: %w", err)
+	}
+	return candidateRows(rows, basket, s.IdentityKeyHex(), minSats), nil
+}
+
+// candidateRows keeps the rows usable as fuel by every check that needs no
+// BEEF, sorted OutputID desc: in the basket, of a completed tx, spendable,
+// unspent, change, positive value of at least minSats, with a BRC-29
+// derivation, and not locked by a foreign sender (the unlocker assumes a
+// self→self lock). The query already filters basket, status, spendable and
+// change; they are checked again so a reader that does not cannot leak rows.
+func candidateRows(rows []*entity.Output, basket, self string, minSats uint64) []*entity.Output {
+	var out []*entity.Output
 	for _, r := range rows {
-		if r.TxID == nil || r.SpentBy != nil || !r.Spendable || !r.Change || r.Satoshis <= 0 || uint64(r.Satoshis) < minSats {
+		if r == nil || r.TxID == nil || r.SpentBy != nil || !r.Spendable || !r.Change || r.Satoshis <= 0 || uint64(r.Satoshis) < minSats {
+			continue
+		}
+		if r.BasketName == nil || *r.BasketName != basket || r.TxStatus != wdk.TxStatusCompleted {
 			continue
 		}
 		if r.SenderIdentityKey != nil && *r.SenderIdentityKey != self {
 			continue
 		}
-		prefix, suffix := deref(r.DerivationPrefix), deref(r.DerivationSuffix)
-		if prefix == "" || suffix == "" {
+		if deref(r.DerivationPrefix) == "" || deref(r.DerivationSuffix) == "" {
 			continue
 		}
-		op := fmt.Sprintf("%s.%d", *r.TxID, r.Vout)
-		if _, ok := inBasket[op]; !ok {
-			continue
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID > out[j].ID })
+	return out
+}
+
+// selectProven walks the candidates in order and returns at most max rows
+// whose source tx beefFor proves (BEEF of the tx with its own BUMP), reading
+// each source tx at most once and none after the max-th usable row. skipped
+// counts candidates whose BEEF carries no proof (an unproven or txid-only
+// entry). A failed BEEF read is returned as an error: a storage outage must
+// not look like an empty pool.
+func selectProven(cands []*entity.Output, max int, beefFor func(txid string) ([]byte, error)) (out []Row, skipped int, err error) {
+	read := map[string][]byte{}
+	for _, r := range cands {
+		if len(out) >= max {
+			break
 		}
-		var srcBeef []byte
-		if beef != nil {
-			if tx := beef.FindTransaction(*r.TxID); tx != nil && tx.MerklePath != nil {
-				if b, err := tx.BEEF(); err == nil {
-					srcBeef = b
-				}
+		srcBeef, ok := read[*r.TxID]
+		if !ok {
+			b, err := beefFor(*r.TxID)
+			if err != nil {
+				return nil, skipped, fmt.Errorf("beef for %s: %w", *r.TxID, err)
 			}
+			read[*r.TxID], srcBeef = b, b
 		}
 		if len(srcBeef) == 0 {
 			skipped++ // no proof material → not usable as fuel (spec §4.3 step 4)
 			continue
 		}
 		out = append(out, Row{
-			Outpoint:         op,
+			Outpoint:         fmt.Sprintf("%s.%d", *r.TxID, r.Vout),
 			Txid:             *r.TxID,
 			Vout:             r.Vout,
 			Satoshis:         uint64(r.Satoshis),
-			OutputID:         r.OutputID,
-			LockingScript:    []byte(r.LockingScript),
-			DerivationPrefix: prefix,
-			DerivationSuffix: suffix,
+			OutputID:         r.ID,
+			LockingScript:    r.LockingScript,
+			DerivationPrefix: *r.DerivationPrefix,
+			DerivationSuffix: *r.DerivationSuffix,
 			Beef:             srcBeef,
 		})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].OutputID > out[j].OutputID })
-	return out, skipped
+	return out, skipped, nil
+}
+
+// proofBeef is the BEEF of txid alone with its own BUMP, or nil when b does
+// not carry txid with a merkle path.
+func proofBeef(b *transaction.Beef, txid string) []byte {
+	if b == nil {
+		return nil
+	}
+	tx := b.FindTransaction(txid)
+	if tx == nil || tx.MerklePath == nil {
+		return nil
+	}
+	out, err := tx.BEEF()
+	if err != nil {
+		return nil
+	}
+	return out
 }
 
 // Detach relinquishes the output from whatever basket holds it. The storage
@@ -189,9 +253,9 @@ func (s *WalletSource) StillSpendable(ctx context.Context, outpoint string) (boo
 	return rows[0].Spendable && rows[0].SpentBy == nil, nil
 }
 
-// FeePubKeyHash derives the issuer-side fee key via the wallet (spec §1.2).
-func (s *WalletSource) FeePubKeyHash(ctx context.Context, keyID string, requester *ec.PublicKey) ([]byte, error) {
-	return feePubKeyHash(ctx, s.w, keyID, requester)
+// FeePubKeyHash derives the keeper-side fee key via the wallet (spec §1.2).
+func (s *WalletSource) FeePubKeyHash(ctx context.Context, assetID, prefix, suffix string, requester *ec.PublicKey) ([]byte, error) {
+	return feePubKeyHash(ctx, s.w, assetID, prefix, suffix, requester)
 }
 
 // Unlocker signs a toolbox change output (self→self BRC-29) with FuelSigHash.

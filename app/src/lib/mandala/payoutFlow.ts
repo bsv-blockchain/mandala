@@ -17,6 +17,12 @@ export type PayoutOutcome =
   | { kind: 'delivered', txid: string }
   /** Admitted; the MessageBox send failed. Journaled, the drain redelivers. */
   | { kind: 'delivery-pending', txid: string }
+  /**
+   * Admitted, but the journal entry could not be stored and the wallet did not
+   * broadcast it (AcceptedNotDurableError): committed, and nothing retries the
+   * broadcast — the operator must broadcast `txid` by hand.
+   */
+  | { kind: 'admitted-not-durable', txid: string, message: string }
   /** Admitted without an attestation covering the recipient output: committed, no receipt can be built yet. */
   | { kind: 'committed-no-receipt', txid?: string, message: string }
   /** The overlay may have committed it (transport fault, 5xx, unverifiable 200). Held for reconcile. */
@@ -43,6 +49,10 @@ const messageOf = (e: unknown): string => {
 export function payoutFailed (e: unknown): PayoutOutcome {
   const message = messageOf(e)
   if (field(e, 'name') === 'BusyError' || field(e, 'code') === 'BUSY') return { kind: 'busy', message }
+  // Before the generic committed check: nothing will complete this one by itself.
+  if (field(e, 'name') === 'AcceptedNotDurableError' && typeof field(e, 'txid') === 'string') {
+    return { kind: 'admitted-not-durable', txid: field(e, 'txid') as string, message }
+  }
   // ReceiptUnavailableError: committed (do not retry), carries no `outcome`.
   if (field(e, 'committed') === true) {
     const txid = field(e, 'txid')
@@ -80,6 +90,8 @@ export function describePayoutOutcome (o: PayoutOutcome): OutcomeView {
       return { tone: 'success', title: 'Paid out and delivered', detail: `Admitted by the overlay and the receipt was delivered to the recipient · ${short(o.txid)}` }
     case 'delivery-pending':
       return { tone: 'warning', title: 'Paid out — delivery pending', detail: `Admitted by the overlay (${short(o.txid)}), but the receipt could not be delivered yet. It is saved and will be re-sent automatically. Do not pay again.` }
+    case 'admitted-not-durable':
+      return { tone: 'error', title: 'Paid out — not broadcast, not saved', detail: `The overlay admitted the payout (txid ${o.txid}), but this browser could not save its recovery record and the wallet did not broadcast it. It is committed: do not pay again. Free browser storage, then broadcast this txid. ${o.message}` }
     case 'committed-no-receipt':
       return { tone: 'warning', title: 'Paid out — receipt held', detail: `The overlay admitted the payout${o.txid != null ? ` (${short(o.txid)})` : ''} but returned no attestation for the recipient output. It is committed: do not pay again. The receipt is completed automatically once the admission can be confirmed.` }
     case 'unknown':

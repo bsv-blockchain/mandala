@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -281,7 +282,11 @@ func TestUnhostedTopicLeavesNothingAndTheSameBytesAdmitOnceHosted(t *testing.T) 
 	dep, topic := f.deploy(t, "USD")
 	iss := mandalatest.Issue(t, dep, 0, mandalatest.Issuer, mandalatest.Holder, 100)
 
-	// A second process on the same database that has not registered the token (no Start, no Ensure).
+	// A second process on the same database that has not registered the token (no Start, no Ensure) and finds no
+	// registry record for it either (a replica re-checks Mongo once before it answers unknown-topic).
+	if err := f.app.Store.DeleteRegistryRecord(ctx, dep.Txid+"_0"); err != nil {
+		t.Fatal(err)
+	}
 	g := openFlowApp(t, flowConfig(node))
 	status, body := g.post(t, iss, topic)
 	if status != http.StatusBadRequest || body["code"] != CodeShape || body["retryable"] != false || body["description"] != "unknown-topic: "+topic {
@@ -306,4 +311,44 @@ func TestUnhostedTopicLeavesNothingAndTheSameBytesAdmitOnceHosted(t *testing.T) 
 		t.Fatalf("outputs = %v, want [0 1] (new authority + value)", got)
 	}
 	requireSigma(t, e, mandalatest.Overlay.Identity, topic, iss.Txid, []uint32{0, 1}, mandala.MandalaTopic)
+}
+
+// S11: a refusal that reads live state is answered but never recorded as the payload's verdict. A child submitted
+// before its parent is admitted sees no admitted inputs (ERR_CONSERVATION for a holder transfer, ERR_AUTHORITY for an
+// authority spend); once the parent is admitted, the same child bytes are admitted, not replayed as refused.
+func TestChildBeforeParentRefusalIsNotPersisted(t *testing.T) {
+	cases := []struct {
+		name  string
+		child func(t *testing.T, parent *mandalatest.Built) *mandalatest.Built
+		code  string
+	}{
+		{"holder transfer", func(t *testing.T, parent *mandalatest.Built) *mandalatest.Built {
+			return mandalatest.Transfer(t, parent, 1, mandalatest.Receiver, 40)
+		}, CodeConservation},
+		{"authority spend", func(t *testing.T, parent *mandalatest.Built) *mandalatest.Built {
+			return mandalatest.Issue(t, parent, 0, mandalatest.Issuer, mandalatest.Holder, 5)
+		}, CodeAuthority},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFlowApp(t, fmt.Sprintf("mandala3_test_submit_flow_child_first_%d", i))
+			ctx := context.Background()
+			dep, topic := f.deploy(t, "USD")
+			parent := mandalatest.Issue(t, dep, 0, mandalatest.Issuer, mandalatest.Holder, 100)
+			child := tc.child(t, parent)
+
+			status, body := f.post(t, child, topic)
+			if status != http.StatusBadRequest || body["code"] != tc.code {
+				t.Fatalf("child before parent: %d %v, want 400 %s", status, body, tc.code)
+			}
+			if rec, err := f.app.Store.GetAdmission(ctx, child.Txid); err != nil || (rec != nil && rec.RefusedCode != "") {
+				t.Fatalf("child refusal persisted: %+v (%v)", rec, err)
+			}
+			f.mustPost(t, parent, topic)
+			e := entryOf(t, f.mustPost(t, child, topic), topic)
+			if len(outputsOf(t, e)) == 0 {
+				t.Fatalf("child after parent admitted nothing: %v", e)
+			}
+		})
+	}
 }

@@ -2,6 +2,7 @@ package mandala
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -71,17 +72,19 @@ func TestNewStoreCreatesEveryIndex(t *testing.T) {
 	ctx := context.Background()
 	_, db := newTestStore(t)
 	want := map[string][]string{
-		OwnersCollection:        {"txid_1_outputIndex_1_topic_1 unique"},
-		TokensCollection:        {"identityKey_1", "tokenId_1", "txid_1_outputIndex_1 unique"},
-		AuthoritiesCollection:   {"topic_1_tokenId_1", "txid_1_outputIndex_1 unique"},
-		LinkageCollection:       {"createdAt_-1", "identityKey_1", "txid_1_outputIndex_1 unique"},
-		BalancesCollection:      {"identityKey_1 unique"},
-		MetadataCollection:      {"tokenId_1 unique"},
-		AssetStatesCollection:   {"tokenId_1 unique"},
-		AdminHistoryCollection:  {"tokenId_1_admitSeq_-1", "tokenId_1_height_1_offset_1_admitSeq_1", "tokenId_1_txid_1_outputIndex_1 unique", "txid_1"},
-		TokenRegistryCollection: {"createdAt_1", "tokenId_1 unique"},
-		KYCRegistryCollection:   {"identityKey_1 unique", "status_1"},
-		AdmissionsCollection:    {"txid_1 unique"},
+		OwnersCollection:            {"topic_1", "txid_1_outputIndex_1_topic_1 unique"},
+		TokensCollection:            {"identityKey_1", "tokenId_1_txid_1_outputIndex_1", "txid_1_outputIndex_1 unique"},
+		AuthoritiesCollection:       {"topic_1_tokenId_1", "txid_1_outputIndex_1 unique"},
+		LinkageCollection:           {"createdAt_-1", "identityKey_1", "txid_1_outputIndex_1 unique"},
+		BalancesCollection:          {"identityKey_1 unique"},
+		MetadataCollection:          {"tokenId_1 unique"},
+		AssetStatesCollection:       {"tokenId_1 unique"},
+		AssetStateEntriesCollection: {"tokenId_1_kind_1_key_1 unique"},
+		AdminHistoryCollection:      {"tokenId_1_admitSeq_-1", "tokenId_1_height_1_offset_1_admitSeq_1", "tokenId_1_txid_1_outputIndex_1 unique", "txid_1"},
+		TokenRegistryCollection:     {"createdAt_1", "tokenId_1 unique"},
+		KYCRegistryCollection:       {"identityKey_1 unique", "prior.txid_1", "status_1", "txid_1"},
+		AdmissionsCollection:        {"restore.spentOutpoints_1", "txid_1 unique"},
+		PendingEvictionsCollection:  {"nextCheckAt_1", "txid_1 unique"},
 	}
 	for coll, wantIdx := range want {
 		cur, err := db.Collection(coll).Indexes().List(ctx)
@@ -667,7 +670,7 @@ func TestRebuildBalancesHealsTheBalanceIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res, err := s.RebuildBalances(ctx)
+	res, err := s.RebuildBalances(ctx, nil)
 	if err != nil || res.Changed != 5 || res.Unsafe == nil || len(res.Unsafe) != 0 {
 		t.Fatalf("rebuild = %+v, %v; want 5 changed (A, B, C, E, F) and no unsafe key", res, err)
 	}
@@ -694,7 +697,7 @@ func TestRebuildBalancesHealsTheBalanceIndex(t *testing.T) {
 		t.Fatalf("an unchanged balance was rewritten: stored as %v %v", v.Type, v)
 	}
 
-	again, err := s.RebuildBalances(ctx)
+	again, err := s.RebuildBalances(ctx, nil)
 	if err != nil || again.Changed != 0 || again.Unsafe == nil || len(again.Unsafe) != 0 {
 		t.Fatalf("a second run = %+v, %v; want nothing changed", again, err)
 	}
@@ -729,7 +732,7 @@ func TestRebuildBalancesReportsAnUnsafeSumWithoutFailing(t *testing.T) {
 	}
 
 	for run := 1; run <= 2; run++ {
-		res, err := s.RebuildBalances(ctx)
+		res, err := s.RebuildBalances(ctx, nil)
 		wantChanged := 1 // B
 		if run == 2 {
 			wantChanged = 0
@@ -746,6 +749,86 @@ func TestRebuildBalancesReportsAnUnsafeSumWithoutFailing(t *testing.T) {
 		if b, err := s.GetBalance(ctx, stKeyB); b.Cmp(amt(10)) != 0 || err != nil {
 			t.Fatalf("run %d: B's balance %s, %v; want 10", run, b, err)
 		}
+	}
+}
+
+// Finding P1: the balance repair scans outside any section and quiesces the overlay only to rewrite identities whose
+// drift survives two re-reads; nothing is written outside the quiesce, and a run with nothing drifted never quiesces.
+func TestRebuildBalancesWritesOnlyInsideTheQuiesce(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newTestStore(t)
+	tok := stHex(0xaa) + "_0"
+	keyC := "02" + strings.Repeat("c3", 32)
+	for _, r := range []TokenRecord{stToken(stHex(1), 0, tok, amt(10), stKeyA), stToken(stHex(2), 0, tok, amt(4), keyC)} {
+		if ok, err := s.StoreTokenIfAbsent(ctx, r); err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+	}
+	if err := s.AdjustBalance(ctx, stKeyA, amt(99)); err != nil { // A drifted
+		t.Fatal(err)
+	}
+	if err := s.AdjustBalance(ctx, keyC, amt(4)); err != nil { // C right
+		t.Fatal(err)
+	}
+	quiesces := 0
+	quiesce := func(ctx context.Context, fn func(context.Context) error) error {
+		quiesces++
+		if b, _ := s.GetBalance(ctx, stKeyA); b.Cmp(amt(99)) != 0 {
+			t.Errorf("A's balance %d written before the quiesce", b)
+		}
+		return fn(ctx)
+	}
+	res, err := s.RebuildBalances(ctx, quiesce)
+	if err != nil || res.Changed != 1 || len(res.Unsafe) != 0 || quiesces != 1 {
+		t.Fatalf("repair = %+v, %v after %d quiesce(s); want A changed in 1", res, err, quiesces)
+	}
+	if b, _ := s.GetBalance(ctx, stKeyA); b.Cmp(amt(10)) != 0 {
+		t.Fatalf("A's balance %d, want 10", b)
+	}
+	if res, err := s.RebuildBalances(ctx, quiesce); err != nil || res.Changed != 0 || quiesces != 1 {
+		t.Fatalf("clean rerun = %+v, %v after %d quiesce(s); want no quiesce", res, err, quiesces)
+	}
+	boom := errors.New("busy")
+	if err := s.AdjustBalance(ctx, stKeyA, amt(1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RebuildBalances(ctx, func(context.Context, func(context.Context) error) error { return boom }); !errors.Is(err, boom) {
+		t.Fatalf("a quiesce that cannot start: err = %v, want it propagated", err)
+	}
+}
+
+// A writer between its row write and its $inc reads as drift in the scan; it has settled by the re-read, so the
+// identity is not rewritten and the overlay is not quiesced. An unsafe sum is reported from the re-read, unquiesced.
+func TestRebuildBalancesLeavesASettledDriftAndReportsUnsafeUnquiesced(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newTestStore(t)
+	tokX, tokY := stHex(0xaa)+"_0", stHex(0xbb)+"_0"
+	top, err := amount.FromBig(amount.MaxStorable())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.StoreTokenIfAbsent(ctx, stToken(stHex(1), 0, tokX, amt(10), stKeyA)); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	for _, r := range []TokenRecord{stToken(stHex(2), 0, tokX, top, stKeyB), stToken(stHex(2), 1, tokY, top, stKeyB)} {
+		if ok, err := s.StoreTokenIfAbsent(ctx, r); err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+	}
+	quiesces := 0
+	res, err := s.rebuildBalances(ctx, func(ctx context.Context, fn func(context.Context) error) error {
+		quiesces++
+		return fn(ctx)
+	}, func() {
+		if err := s.AdjustBalance(ctx, stKeyA, amt(10)); err != nil { // the in-flight credit lands
+			t.Error(err)
+		}
+	})
+	if err != nil || res.Changed != 0 || strings.Join(res.Unsafe, ",") != stKeyB || quiesces != 0 {
+		t.Fatalf("repair = %+v, %v after %d quiesce(s); want nothing changed, B unsafe, no quiesce", res, err, quiesces)
+	}
+	if b, _ := s.GetBalance(ctx, stKeyA); b.Cmp(amt(10)) != 0 {
+		t.Fatalf("A's balance %d, want 10", b)
 	}
 }
 
@@ -885,8 +968,8 @@ func TestAssetStateDefaultPutAndIfAbsent(t *testing.T) {
 	if got.AccessMode != "allowlist" || got.FeeRatePerKb != nil || len(got.FrozenOutpoints) != 1 || got.FrozenOutpoints[0].Amount.Cmp(amt(10)) != 0 || got.LastAdmitSeq != 9 {
 		t.Fatalf("put replaces: %+v", got)
 	}
-	if v := stRaw(t, db, AssetStatesCollection, bson.D{{Key: "tokenId", Value: tok}}, "blockedIdentities"); v.Type != bson.TypeArray {
-		t.Fatalf("a nil list must be written as [], got %v", v.Type)
+	if v := stRaw(t, db, AssetStatesCollection, bson.D{{Key: "tokenId", Value: tok}}, "blockedIdentities"); v.Type != 0 {
+		t.Fatalf("the lists live in %s, not in the state document: got %v", AssetStateEntriesCollection, v.Type)
 	}
 	if got.BlockedIdentities == nil || got.EvictedOutpoints == nil {
 		t.Fatalf("lists must read non-nil: %+v", got)
@@ -1182,7 +1265,7 @@ func TestStoreAmountsAboveUint64Exact(t *testing.T) {
 	if v := stRaw(t, db, BalancesCollection, bson.D{{Key: "identityKey", Value: stKeyA}}, "balance"); v.Type != bson.TypeDecimal128 {
 		t.Fatalf("balance stored as %v, want decimal128", v.Type)
 	}
-	res, err := s.RebuildBalances(ctx)
+	res, err := s.RebuildBalances(ctx, nil)
 	if err != nil || res.Changed != 0 || len(res.Unsafe) != 0 {
 		t.Fatalf("rebuild %+v %v", res, err)
 	}
@@ -1208,10 +1291,14 @@ func TestGetTokenRowRefusesOldDoubleAmount(t *testing.T) {
 	if row, err := s.GetTokenRow(ctx, stHex(1), 0); err == nil {
 		t.Fatalf("old double read as %+v", row)
 	}
-	if _, err := s.CirculatingSupply(ctx, tok); err == nil {
-		t.Fatal("supply read an old double")
+	// The supply counter is built from the rows (boot runs EnsureSupplyCounters), so that build refuses the store.
+	if _, err := s.RebuildSupply(ctx); err == nil {
+		t.Fatal("the supply rebuild read an old double row")
 	}
-	if _, err := s.RebuildBalances(ctx); err == nil {
+	if _, err := s.EnsureSupplyCounters(ctx); err == nil {
+		t.Fatal("the boot's supply build read an old double row")
+	}
+	if _, err := s.RebuildBalances(ctx, nil); err == nil {
 		t.Fatal("rebuild read an old double row")
 	}
 	if _, err := db.Collection(BalancesCollection).InsertOne(ctx, bson.D{{Key: "identityKey", Value: stKeyB}, {Key: "balance", Value: int32(12)}}); err != nil {

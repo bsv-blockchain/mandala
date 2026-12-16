@@ -6,9 +6,12 @@ package httpapi
 // (404 token not hosted). All of them are public with wildcard CORS (none is an adminGatedPath).
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
+	"log"
 	"math"
-	"math/big"
 	"net/url"
 	"sort"
 	"strconv"
@@ -16,7 +19,6 @@ import (
 
 	"github.com/gofiber/fiber/v2"
 
-	"github.com/sirdeggen/mandala/overlay-go/internal/amount"
 	"github.com/sirdeggen/mandala/overlay-go/internal/mandala"
 )
 
@@ -29,36 +31,78 @@ func WithTokenHosting(h TokenHosting) ServerOption {
 	return func(o *serverOptions) { o.tokenHosting = h }
 }
 
+// TokenPending reports whether a hosted token still waits for its first owner-index refold since boot (finding F2):
+// its stored state may be one a crash left stale, so its reads answer a retryable 503 meanwhile.
+type TokenPending func(tokenID string) bool
+
+// TokenDiscovery registers a token this replica does not host yet if Mongo knows it (wiring.TokenTopics.Discover) and
+// reports whether it is hosted afterwards: the unknown-topic miss of a replica that has not polled since the deploy. An
+// error is a Mongo fault: the route answers a retryable 503, never unknown-topic or 404.
+type TokenDiscovery func(ctx context.Context, tokenID string) (bool, error)
+
+func discoveryFailed(tokenID string) string {
+	return fmt.Sprintf("token %s could not be looked up; retry", tokenID)
+}
+
+// WithTokenDiscovery re-checks Mongo once before /lookup, /submit or a :tokenId route answers that a token is not
+// hosted. Unset, the in-memory registration is final.
+func WithTokenDiscovery(d TokenDiscovery) ServerOption {
+	return func(o *serverOptions) { o.tokenDiscovery = d }
+}
+
+// WithTokenPending holds the reads of a pending token (its lookups and :tokenId routes). Unset, nothing is held.
+func WithTokenPending(p TokenPending) ServerOption {
+	return func(o *serverOptions) { o.tokenPending = p }
+}
+
+func pendingMessage(tokenID string) string {
+	return fmt.Sprintf("token %s is still being checked after a restart; retry", tokenID)
+}
+
 const authorityTxNotFound = "admin tx not in overlay storage"
 
-func registerTokenRoutes(f *fiber.App, store AdminStore, hosting TokenHosting, beefWhere OutputBeefWhereFunc) {
+func registerTokenRoutes(f *fiber.App, store AdminStore, hosting TokenHosting, pending TokenPending, discover TokenDiscovery, beefWhere OutputBeefWhereFunc) {
 	f.Get("/admin/tokens", tokenListHandler(store, hosting))
 	// Before /:tokenId, so the literal "beef" segment is never read as a token id.
 	f.Get("/admin/authorities/beef/:txid", authoritiesBeefHandler(beefWhere))
-	f.Get("/admin/authorities/:tokenId", hostedToken(store, hosting, authoritiesHandler))
-	f.Get("/admin/asset-state/:tokenId", hostedToken(store, hosting, tokenAssetStateHandler))
-	f.Get("/admin/admin-history/:tokenId", hostedToken(store, hosting, tokenAdminHistoryHandler))
-	f.Get("/admin/admin-history-page/:tokenId", hostedToken(store, hosting, tokenAdminHistoryPageHandler))
-	f.Get("/admin/admin-summary/:tokenId", hostedToken(store, hosting, tokenAdminSummaryHandler))
+	f.Get("/admin/authorities/:tokenId", hostedToken(store, hosting, pending, discover, authoritiesHandler))
+	f.Get("/admin/asset-state/:tokenId", hostedToken(store, hosting, pending, discover, tokenAssetStateHandler))
+	f.Get("/admin/admin-history/:tokenId", hostedToken(store, hosting, pending, discover, tokenAdminHistoryHandler))
+	f.Get("/admin/admin-history-page/:tokenId", hostedToken(store, hosting, pending, discover, tokenAdminHistoryPageHandler))
+	f.Get("/admin/admin-summary/:tokenId", hostedToken(store, hosting, pending, discover, tokenAdminSummaryHandler))
 }
 
 func tokenRouteFailure(c *fiber.Ctx, err error) error {
-	return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+	return adminErrorResponse(c, err)
 }
 
 // tokenRoute is a :tokenId route body: tokenID is canonical and hosted, store is non-nil.
 type tokenRoute func(c *fiber.Ctx, store AdminStore, tokenID string) error
 
 // hostedToken runs the checks every :tokenId route shares, in order: malformed → 400 {"error":"invalid tokenId"};
-// not hosted → 404 {"error":"token not hosted"}; then the route.
-func hostedToken(store AdminStore, hosting TokenHosting, route tokenRoute) fiber.Handler {
+// not hosted (after one Mongo re-check, when discover is set; a fault in it → 503) → 404 {"error":"token not hosted"};
+// pending its first
+// refold since boot → 503 {"error":"…; retry"}; then the route.
+func hostedToken(store AdminStore, hosting TokenHosting, pending TokenPending, discover TokenDiscovery, route tokenRoute) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		id, err := url.PathUnescape(c.Params("tokenId"))
 		if err != nil || !mandala.IsTokenID(id) {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid tokenId"})
 		}
 		if hosting == nil || !hosting(id) {
-			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "token not hosted"})
+			found := false
+			if discover != nil {
+				if found, err = discover(c.UserContext(), id); err != nil {
+					log.Printf("httpapi: token topic re-check of %s failed: %v", id, err)
+					return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": discoveryFailed(id)})
+				}
+			}
+			if !found {
+				return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "token not hosted"})
+			}
+		}
+		if pending != nil && pending(id) {
+			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": pendingMessage(id)})
 		}
 		if store == nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "store unavailable"})
@@ -241,15 +285,29 @@ func splitTokenOutpoint(op string) (string, uint32, bool) {
 
 // ---- GET /admin/admin-history/:tokenId, /admin/admin-history-page/:tokenId, /admin/admin-summary/:tokenId ------
 
+// tokenAdminHistoryHandler serves every history row in fold order (the console's CSV export). Each row is encoded into
+// a buffered body as the store's cursor yields it, so the history is never held as a decoded slice; the encoded body
+// is still buffered in full (it is not streamed) and is the same JSON array c.JSON would write. A read fault before
+// the end is a 500, since nothing is sent until the walk completes.
 func tokenAdminHistoryHandler(c *fiber.Ctx, store AdminStore, tokenID string) error {
-	rows, err := store.FindAdminHistory(c.UserContext(), tokenID, 0, 0) // fold order, all rows
+	var body bytes.Buffer
+	body.WriteByte('[')
+	n := 0
+	err := store.EachAdminHistory(c.UserContext(), tokenID, func(e mandala.AdminHistoryEntry) error {
+		if n > 0 {
+			body.WriteByte(',')
+		}
+		n++
+		b, err := json.Marshal(e)
+		body.Write(b)
+		return err
+	})
 	if err != nil {
 		return tokenRouteFailure(c, err)
 	}
-	if rows == nil {
-		rows = []mandala.AdminHistoryEntry{}
-	}
-	return c.Status(fiber.StatusOK).JSON(rows)
+	body.WriteByte(']')
+	c.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
+	return c.Status(fiber.StatusOK).Send(body.Bytes())
 }
 
 // tokenAdminHistoryPageHandler pages newest first by admitSeq with TS's clamps (tokenRoutes.ts:100-109).
@@ -294,51 +352,10 @@ func jsClampedInt(raw string, def, min, max int64) int64 {
 	return int64(t)
 }
 
-// adminSummary: the totals are token amounts, so they are exact decimal strings in JSON; actionCount is a
-// count and stays a number (contract §0, §6).
-type adminSummary struct {
-	TotalIssued   amount.Amount `json:"totalIssued"`
-	TotalRedeemed amount.Amount `json:"totalRedeemed"`
-	ActionCount   int64         `json:"actionCount"`
-}
-
-// summarizeAdminHistory is TS summarizeHistory: one row per (txid, outputIndex) (re-admits append duplicates),
-// Σ positive delta issued, Σ |negative delta| redeemed, distinct actions counted. The sums are exact; a total
-// past the storage range (only reachable through repeated issue/redeem cycles near 10^34-1) is an error, never
-// a clamp.
-func summarizeAdminHistory(rows []mandala.AdminHistoryEntry) (adminSummary, error) {
-	seen := make(map[string]bool, len(rows))
-	issued, redeemed := new(big.Int), new(big.Int)
-	for _, r := range rows {
-		key := r.Txid + ":" + strconv.FormatUint(uint64(r.OutputIndex), 10)
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		switch d := r.Delta.Big(); d.Sign() {
-		case 1:
-			issued.Add(issued, d)
-		case -1:
-			redeemed.Sub(redeemed, d)
-		}
-	}
-	totalIssued, err := amount.FromBig(issued)
-	if err != nil {
-		return adminSummary{}, fmt.Errorf("admin summary: total issued: %w", err)
-	}
-	totalRedeemed, err := amount.FromBig(redeemed)
-	if err != nil {
-		return adminSummary{}, fmt.Errorf("admin summary: total redeemed: %w", err)
-	}
-	return adminSummary{TotalIssued: totalIssued, TotalRedeemed: totalRedeemed, ActionCount: int64(len(seen))}, nil
-}
-
+// tokenAdminSummaryHandler serves the whole-history totals, aggregated in Mongo (mandala.Store.SummarizeAdminHistory):
+// no history row leaves the database.
 func tokenAdminSummaryHandler(c *fiber.Ctx, store AdminStore, tokenID string) error {
-	rows, err := store.FindAdminHistory(c.UserContext(), tokenID, 0, 0)
-	if err != nil {
-		return tokenRouteFailure(c, err)
-	}
-	summary, err := summarizeAdminHistory(rows)
+	summary, err := store.SummarizeAdminHistory(c.UserContext(), tokenID)
 	if err != nil {
 		return tokenRouteFailure(c, err)
 	}

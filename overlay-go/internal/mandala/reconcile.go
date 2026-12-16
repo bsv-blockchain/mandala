@@ -38,6 +38,9 @@ type ReconcileDeps struct {
 	Topic     string
 	BatchSize int                                  // 0 -> DefaultReconcileBatch; < 0 -> error
 	OnRepair  func(outpoint string, inserted bool) // nil -> LogOwnerRepair("reconcileOwnerIndex")
+	// Shared runs one page (its listing and its repairs) inside the topic's shared section, which keeps an eviction on
+	// the topic from deleting an output between its read and its repair. nil runs the pages inline.
+	Shared Section
 }
 
 var errReconcileBatchSize = errors.New("reconcileOwnerIndex: batchSize must be a positive integer")
@@ -58,7 +61,7 @@ type reconcileToken struct {
 }
 
 // ReconcileOwnerIndex is D §4.2a rule 5, a port of reconcile.ts (F/ts-layers §11): it pages the engine's unspent
-// admitted outputs of d.Topic in keyset order and reconciles each one — ok when the row agrees or the engine no longer
+// admitted outputs of d.Topic in keyset order, one d.Shared section per page, and reconciles each one — ok when the row agrees or the engine no longer
 // reads the output; repaired from an agreeing owner-journal row (taken back when the engine spent the coin meanwhile);
 // otherwise unrepairable. Every engine or store fault propagates and the caller reruns; repairs are idempotent upserts.
 func ReconcileOwnerIndex(ctx context.Context, d ReconcileDeps) (ReconcileResult, error) {
@@ -73,36 +76,48 @@ func ReconcileOwnerIndex(ctx context.Context, d ReconcileDeps) (ReconcileResult,
 	if onRepair == nil {
 		onRepair = LogOwnerRepair("reconcileOwnerIndex")
 	}
+	shared := d.Shared
+	if shared == nil {
+		shared = func(ctx context.Context, fn func(context.Context) error) error { return fn(ctx) }
+	}
 	result := ReconcileResult{Unrepairable: []string{}}
 	var cursor *transaction.Outpoint
-	for {
-		page, err := d.Engine.ListUnspentAdmittedOutputs(ctx, d.Topic, cursor, limit)
+	for done := false; !done; {
+		err := shared(ctx, func(ctx context.Context) error {
+			page, err := d.Engine.ListUnspentAdmittedOutputs(ctx, d.Topic, cursor, limit)
+			if err != nil {
+				return err
+			}
+			// A page that ends where the last one did would be read forever.
+			if cursor != nil && len(page) > 0 && page[len(page)-1] == *cursor {
+				return fmt.Errorf("reconcileOwnerIndex: the engine listing did not advance past %s", reconcileLabel(*cursor))
+			}
+			for _, op := range page {
+				result.Scanned++
+				outcome, err := reconcileOne(ctx, d, op, onRepair)
+				if err != nil {
+					return err
+				}
+				switch outcome {
+				case reconcileRepaired:
+					result.Repaired++
+				case reconcileUnrepairable:
+					result.Unrepairable = append(result.Unrepairable, reconcileLabel(op))
+				}
+			}
+			if len(page) < limit {
+				done = true
+				return nil
+			}
+			last := page[len(page)-1]
+			cursor = &last
+			return nil
+		})
 		if err != nil {
 			return ReconcileResult{}, err
 		}
-		// A page that ends where the last one did would be read forever.
-		if cursor != nil && len(page) > 0 && page[len(page)-1] == *cursor {
-			return ReconcileResult{}, fmt.Errorf("reconcileOwnerIndex: the engine listing did not advance past %s", reconcileLabel(*cursor))
-		}
-		for _, op := range page {
-			result.Scanned++
-			outcome, err := reconcileOne(ctx, d, op, onRepair)
-			if err != nil {
-				return ReconcileResult{}, err
-			}
-			switch outcome {
-			case reconcileRepaired:
-				result.Repaired++
-			case reconcileUnrepairable:
-				result.Unrepairable = append(result.Unrepairable, reconcileLabel(op))
-			}
-		}
-		if len(page) < limit {
-			return result, nil
-		}
-		last := page[len(page)-1]
-		cursor = &last
 	}
+	return result, nil
 }
 
 func reconcileLabel(op transaction.Outpoint) string {
@@ -200,7 +215,7 @@ func reconcileRowAgrees(ctx context.Context, s ReconcileStore, txid string, vout
 
 // SweepStore is the slice of the store the sweep lists and takes back.
 type SweepStore interface {
-	ListTokenRowsByTokenID(ctx context.Context, tokenID string, limit, skip int64) ([]TokenRecord, error)
+	ListTokenRowsByTokenID(ctx context.Context, tokenID string, limit int64, after *Outpoint) ([]TokenRecord, error)
 	ListAuthorities(ctx context.Context, topic, tokenID string) ([]AuthorityRecord, error)
 	RepairUndoStore
 }
@@ -217,7 +232,10 @@ type SweepDeps struct {
 	Spends    SpendChecker        // required: who marked a dead row's coin spent on its topic ("" = no document, or an evicted spender)
 	Applied   AppliedTopicsReader // required: whether that spender is committed on the row's topic
 	TokenIDs  []string            // the registered tokens (TokenTopics.Registered); no other token's rows are read or taken
-	BatchSize int                 // page size of the engine listing and the value rows: 0 -> DefaultReconcileBatch; < 0 -> error
+	BatchSize int                 // page size of the listings and of the takes per section: 0 -> DefaultReconcileBatch; < 0 -> error
+	// Exclusive runs fn inside tokenID's exclusive section (no submit or eviction on tm_color_<tokenID> beside it).
+	// nil runs fn inline: the caller already holds every token's section.
+	Exclusive func(ctx context.Context, tokenID string, fn func(context.Context) error) error
 }
 
 var (
@@ -243,9 +261,12 @@ var (
 // recoverable state into a locked coin. The check is per topic, not "applied anywhere": a two-token transaction
 // applied on tm_A whose tm_B commit faulted holds tm_B's coins uncommitted. Such rows are kept.
 //
-// Every row is listed before the first take, so the caller must hold the maintenance gate's exclusive section: no
-// submit or eviction may change the engine or the rows meanwhile. It returns the number of rows taken (before a fault,
-// if any); every engine or store fault propagates and the caller reruns.
+// Every row of a token is listed outside its section, so the listings run beside live submits (value rows by keyset,
+// so rows moving before the cursor shift nothing). The takes run inside d.Exclusive, at most BatchSize per section,
+// and each row's coin is read again there first: a coin a submit made live (or spent through an uncommitted
+// transaction) after the listing keeps its row. A row that dies after the listing waits for the next run. It returns
+// the number of rows this run removed (before a fault, if any); every engine or store fault, and a section that cannot
+// start, propagates and the caller reruns.
 func SweepOwnerIndex(ctx context.Context, d SweepDeps) (int, error) {
 	limit := d.BatchSize
 	if limit == 0 {
@@ -257,6 +278,10 @@ func SweepOwnerIndex(ctx context.Context, d SweepDeps) (int, error) {
 	if d.Spends == nil || d.Applied == nil {
 		return 0, errSweepDeps
 	}
+	exclusive := d.Exclusive
+	if exclusive == nil {
+		exclusive = func(ctx context.Context, _ string, fn func(context.Context) error) error { return fn(ctx) }
+	}
 	taken := 0
 	for _, tokenID := range d.TokenIDs {
 		topic, err := TokenTopic(tokenID)
@@ -267,7 +292,7 @@ func SweepOwnerIndex(ctx context.Context, d SweepDeps) (int, error) {
 		if err != nil {
 			return taken, err
 		}
-		values, err := sweepValueRows(ctx, d.Store, tokenID, limit, live)
+		dead, err := sweepValueRows(ctx, d.Store, tokenID, limit, live)
 		if err != nil {
 			return taken, err
 		}
@@ -277,24 +302,45 @@ func SweepOwnerIndex(ctx context.Context, d SweepDeps) (int, error) {
 		}
 		for _, r := range authorities {
 			if !live[sweepKey(r.Txid, r.OutputIndex)] {
-				values = append(values, sweepRow{Outpoint: Outpoint{Txid: r.Txid, OutputIndex: r.OutputIndex}, role: brc162.RoleAuthority})
+				dead = append(dead, sweepRow{Outpoint: Outpoint{Txid: r.Txid, OutputIndex: r.OutputIndex}, role: brc162.RoleAuthority})
 			}
 		}
-		for _, r := range values {
-			pending, err := sweepUncommittedSpend(ctx, d, topic, r.Txid, r.OutputIndex)
+		for len(dead) > 0 {
+			batch := dead[:min(limit, len(dead))]
+			dead = dead[len(batch):]
+			err := exclusive(ctx, tokenID, func(ctx context.Context) error {
+				for _, r := range batch {
+					took, err := sweepTake(ctx, d, topic, r)
+					if err != nil {
+						return err
+					}
+					if took {
+						taken++
+					}
+				}
+				return nil
+			})
 			if err != nil {
 				return taken, err
 			}
-			if pending {
-				continue
-			}
-			if err := TakeBackRepair(ctx, d.Store, r.Txid, r.OutputIndex, r.role); err != nil {
-				return taken, err
-			}
-			taken++
 		}
 	}
 	return taken, nil
+}
+
+// sweepTake takes back r unless its coin is unspent admitted on topic now, or marked spent there by an uncommitted
+// transaction, and reports whether it removed a row (one a spend took after the listing is not counted). The caller
+// holds the token's section.
+func sweepTake(ctx context.Context, d SweepDeps, topic string, r sweepRow) (bool, error) {
+	_, _, live, err := d.Engine.FindAdmittedOutput(ctx, r.Txid, r.OutputIndex, topic)
+	if err != nil || live {
+		return false, err
+	}
+	pending, err := sweepUncommittedSpend(ctx, d, topic, r.Txid, r.OutputIndex)
+	if err != nil || pending {
+		return false, err
+	}
+	return takeBack(ctx, d.Store, r.Txid, r.OutputIndex, r.role)
 }
 
 // sweepRow is one unlisted row: its outpoint and the role TakeBackRepair takes it by.
@@ -345,12 +391,14 @@ func sweepUnspent(ctx context.Context, e EngineOutputReader, topic string, limit
 	}
 }
 
-// sweepValueRows pages every value row of the token and keeps the outpoints that are not live. Nothing is taken while
-// it pages, so the skip offsets stay valid.
+// sweepValueRows pages every value row of the token by keyset (the last row of a page is the next cursor) and keeps
+// the outpoints that are not live. The listing runs beside live submits (finding F8): a row taken or added before the
+// cursor shifts nothing, where a skip offset would step over a row.
 func sweepValueRows(ctx context.Context, s SweepStore, tokenID string, limit int, live map[string]bool) ([]sweepRow, error) {
 	var dead []sweepRow
-	for skip := int64(0); ; {
-		page, err := s.ListTokenRowsByTokenID(ctx, tokenID, int64(limit), skip)
+	var after *Outpoint
+	for {
+		page, err := s.ListTokenRowsByTokenID(ctx, tokenID, int64(limit), after)
 		if err != nil {
 			return nil, err
 		}
@@ -362,6 +410,7 @@ func sweepValueRows(ctx context.Context, s SweepStore, tokenID string, limit int
 		if len(page) < limit {
 			return dead, nil
 		}
-		skip += int64(len(page))
+		last := page[len(page)-1]
+		after = &Outpoint{Txid: last.Txid, OutputIndex: last.OutputIndex}
 	}
 }

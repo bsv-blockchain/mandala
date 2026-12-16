@@ -179,14 +179,23 @@ func (r *hookStubRecorder) snapshot() (gets, records int, refusals []mandala.Ref
 
 type hookFailingGate struct{}
 
-func (hookFailingGate) Enter(context.Context) (func(), error) { return nil, errors.New("gate closed") }
+func (hookFailingGate) Enter(context.Context, []string) (func(), error) {
+	return nil, errors.New("gate closed")
+}
+
+// locksGate is a SubmitGate straight over maintenance.Locks (wiring.SubmitGate without the boot check).
+type locksGate struct{ *maintenance.Locks }
+
+func (g locksGate) Enter(ctx context.Context, topics []string) (func(), error) {
+	return g.Shared(ctx, topics)
+}
 
 // hookCountingGate counts Enter calls. release is a no-op.
 type hookCountingGate struct {
 	n atomic.Int32
 }
 
-func (g *hookCountingGate) Enter(context.Context) (func(), error) {
+func (g *hookCountingGate) Enter(context.Context, []string) (func(), error) {
 	g.n.Add(1)
 	return func() {}, nil
 }
@@ -491,13 +500,13 @@ func TestDeployHookOutcomes(t *testing.T) {
 		{name: "allowlisted out: Ensure false; the pre-check refuses", admit: []uint32{0}, ensureResult: false,
 			wantStatus: 400, wantCode: "ERR_SHAPE", wantDesc: "unknown-topic: " + tm, wantPrecheck: 1, wantEnsure: []string{dep.Txid + "_0"}},
 		{name: "Ensure fails: 503", admit: []uint32{0}, ensureErr: errors.New("boom"),
-			wantStatus: 503, wantCode: "ERR_UNAVAILABLE", wantDesc: "token topic registration failed: boom", wantPrecheck: 1, wantEnsure: []string{dep.Txid + "_0"}},
+			wantStatus: 503, wantCode: "ERR_UNAVAILABLE", wantDesc: "token topic registration failed", wantPrecheck: 1, wantEnsure: []string{dep.Txid + "_0"}},
 		{name: "final registry refusal: answered and persisted by tm_mandala", preErr: authority,
 			wantStatus: 400, wantCode: "ERR_AUTHORITY", wantDesc: authority.Reason, wantPrecheck: 1, wantRefusal: true},
 		{name: "retryable registry refusal: answered, never persisted", preErr: untrusted,
 			wantStatus: 409, wantCode: "ERR_UNTRUSTED", wantDesc: untrusted.Reason, wantPrecheck: 1},
 		{name: "registry dependency fault: 503, never persisted", preErr: errors.New("registry storage down"),
-			wantStatus: 503, wantCode: "ERR_UNAVAILABLE", wantDesc: "registry storage down", wantPrecheck: 1},
+			wantStatus: 503, wantCode: "ERR_UNAVAILABLE", wantDesc: "service unavailable; retry", wantPrecheck: 1},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -784,24 +793,31 @@ func TestDoubleClickedDeployOverHTTP(t *testing.T) {
 	}
 }
 
+// Finding P1: a submit holds back only for maintenance on a topic it names. While tm_probe is held exclusively a submit
+// naming tm_probe waits, and one naming only tm_other runs.
 func TestSubmitGateHoldsSubmitsWhileAnExclusiveSectionRuns(t *testing.T) {
-	g := maintenance.NewGate(5 * time.Second)
-	sub := newHookStubSubmitter("tm_probe")
+	g := maintenance.NewLocks(5 * time.Second)
+	sub := newHookStubSubmitter("tm_probe", "tm_other")
 	sub.entered = make(chan struct{}, 1)
-	f := newServer(sub, nil, nil, nil, WithSubmitGate(g))
+	f := newServer(sub, nil, nil, nil, WithSubmitGate(locksGate{g}))
 	dep := mandalatest.Deploy(t, mandalatest.Issuer, "USD")
 	hdr, body := hookTopics(t, "tm_probe"), mandalatest.SubmitBody(dep)
 
 	inside, leave := make(chan struct{}), make(chan struct{})
 	exDone := make(chan error, 1)
 	go func() {
-		exDone <- g.Exclusive(context.Background(), func(context.Context) error {
+		exDone <- g.WithExclusive(context.Background(), []string{"tm_probe"}, func(context.Context) error {
 			close(inside)
 			<-leave
 			return nil
 		})
 	}()
 	<-inside
+
+	if code, _, err := hookDo(f, hookTopics(t, "tm_other"), body); err != nil || code != 200 {
+		t.Fatalf("a submit on another topic during the exclusive section: %d %v", code, err)
+	}
+	<-sub.entered
 
 	type result struct {
 		code int
@@ -814,7 +830,7 @@ func TestSubmitGateHoldsSubmitsWhileAnExclusiveSectionRuns(t *testing.T) {
 	}()
 	select {
 	case <-sub.entered:
-		t.Fatal("Submit ran while the exclusive section held the gate")
+		t.Fatal("Submit ran while the exclusive section held its topic")
 	case <-time.After(300 * time.Millisecond):
 	}
 	close(leave)
@@ -832,11 +848,11 @@ func TestSubmitGateHoldsSubmitsWhileAnExclusiveSectionRuns(t *testing.T) {
 }
 
 func TestSubmitGateExclusiveWaitsForAnInFlightSubmit(t *testing.T) {
-	g := maintenance.NewGate(5 * time.Second)
+	g := maintenance.NewLocks(5 * time.Second)
 	sub := newHookStubSubmitter("tm_probe")
 	sub.entered = make(chan struct{}, 1)
 	sub.unblock = make(chan struct{})
-	f := newServer(sub, nil, nil, nil, WithSubmitGate(g))
+	f := newServer(sub, nil, nil, nil, WithSubmitGate(locksGate{g}))
 	dep := mandalatest.Deploy(t, mandalatest.Issuer, "USD")
 	hdr, body := hookTopics(t, "tm_probe"), mandalatest.SubmitBody(dep)
 
@@ -858,7 +874,7 @@ func TestSubmitGateExclusiveWaitsForAnInFlightSubmit(t *testing.T) {
 	ran := make(chan struct{})
 	exDone := make(chan error, 1)
 	go func() {
-		exDone <- g.Exclusive(context.Background(), func(context.Context) error {
+		exDone <- g.WithExclusive(context.Background(), []string{"tm_probe"}, func(context.Context) error {
 			close(ran)
 			return nil
 		})
@@ -868,7 +884,7 @@ func TestSubmitGateExclusiveWaitsForAnInFlightSubmit(t *testing.T) {
 		t.Fatal("the exclusive section started beside an in-flight submit")
 	case <-time.After(300 * time.Millisecond):
 	}
-	if !g.Busy() {
+	if !g.Busy("tm_probe") {
 		t.Fatal("a waiting exclusive section must report Busy")
 	}
 	close(sub.unblock)
@@ -890,7 +906,7 @@ func TestSubmitGateEnterFailureIs503(t *testing.T) {
 	f := newServer(sub, nil, nil, nil, WithSubmitGate(hookFailingGate{}))
 	dep := mandalatest.Deploy(t, mandalatest.Issuer, "USD")
 	code, body := hookSubmit(t, f, dep, "tm_probe")
-	hookRequireError(t, code, body, 503, "ERR_UNAVAILABLE", "maintenance gate unavailable: gate closed")
+	hookRequireError(t, code, body, 503, "ERR_UNAVAILABLE", "maintenance gate unavailable")
 	if !hookDecodeError(t, body).Retryable {
 		t.Fatal("a gate failure must be retryable")
 	}
@@ -905,7 +921,7 @@ func TestNewHoldsTheSubmitGateForTheWholeRequest(t *testing.T) {
 	inside, leave := make(chan struct{}), make(chan struct{})
 	exDone := make(chan error, 1)
 	go func() {
-		exDone <- app.Gate.Exclusive(context.Background(), func(context.Context) error {
+		exDone <- app.Locks.WithExclusive(context.Background(), []string{"tm_x"}, func(context.Context) error {
 			close(inside)
 			<-leave
 			return nil
@@ -919,12 +935,12 @@ func TestNewHoldsTheSubmitGateForTheWholeRequest(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		code, _, err := hookDo(f, "", []byte{}) // no X-Topics: the core answers 400, but only after the gate
+		code, _, err := hookDo(f, `["tm_x"]`, []byte{}) // unhosted: the core answers 400, but only after the gate
 		done <- result{code, err}
 	}()
 	select {
 	case r := <-done:
-		t.Fatalf("the request finished (%d) while the exclusive section held app.Gate", r.code)
+		t.Fatalf("the request finished (%d) while the exclusive section held tm_x", r.code)
 	case <-time.After(300 * time.Millisecond):
 	}
 	close(leave)
