@@ -25,7 +25,7 @@ import (
 // The counter and its row are two writes, like the balances: the insert or delete that wins is the one that adjusts,
 // so concurrency never counts a row twice, but a crash or fault between the two leaves drift. RebuildSupply heals it:
 // boot runs it once for a store that predates the counter (EnsureSupplyCounters), and every owner-index maintenance
-// run (wiring.OwnerIndexMaintenance, beside RebuildBalances in the gate's exclusive section) runs it again.
+// run (wiring.OwnerIndexMaintenance, after RebuildBalances) runs RebuildSupplyIn, one token's exclusive section at a time.
 const SupplyCollection = "mandalaSupply"
 
 const (
@@ -133,57 +133,101 @@ var supplyPoison, _ = bson.ParseDecimal128("NaN")
 // to its rows is not rewritten. A sum beyond the storage range never fails the run: the token's counter is poisoned
 // (supplyPoison) and listed in Unsafe. A row whose amount does not decode fails the run.
 //
-// It reads every row and then writes, so the caller must hold the maintenance gate's exclusive section: no row writer
-// may run beside it (boot, before the listener, or owner-index maintenance).
+// It reads every row and then writes, so the caller must exclude every row writer: boot, before the listener. The
+// owner-index maintenance runs RebuildSupplyIn instead, which locks one token at a time.
 func (s *Store) RebuildSupply(ctx context.Context) (SupplyRebuild, error) {
+	return s.RebuildSupplyIn(ctx, nil)
+}
+
+// RebuildSupplyIn is RebuildSupply beside live submits (finding P1). The scan of every row and counter runs with no
+// lock and only nominates the tokens whose counter differs from their rows; each of those is then summed again and
+// rewritten inside exclusive(tokenID), its topic's exclusive section, where no writer of its rows or counter runs. A
+// token that a writer merely had in flight during the scan reads equal on the re-sum and is left as it is. A nil
+// exclusive rewrites from the scan with no lock: the caller excludes every writer.
+func (s *Store) RebuildSupplyIn(ctx context.Context, exclusive func(tokenID string) Section) (SupplyRebuild, error) {
 	res := SupplyRebuild{Unsafe: []string{}}
-	want := map[string]*big.Int{}
-	cur, err := s.tokens.Find(ctx, bson.D{}, options.Find().SetProjection(bson.D{{Key: "_id", Value: 0}, {Key: "tokenId", Value: 1}, {Key: "amount", Value: 1}}))
+	want, have, err := s.supplySums(ctx, bson.D{})
 	if err != nil {
 		return res, err
 	}
-	if err := sumByToken(ctx, cur, "amount", want); err != nil {
-		return res, err
-	}
-	have := map[string]*big.Int{}
-	cur, err = s.supply.Find(ctx, bson.D{}, options.Find().SetProjection(bson.D{{Key: "_id", Value: 0}, {Key: "tokenId", Value: 1}, {Key: "supply", Value: 1}}))
-	if err != nil {
-		return res, err
-	}
-	// A shard that does not decode (a rounded $inc) reads as a mismatch, so the token is rewritten.
-	if err := sumByToken(ctx, cur, "supply", have); err != nil && !errors.Is(err, errUndecodable) {
-		return res, err
-	}
-	ids := make([]string, 0, len(want)+len(have))
+	ids := make([]string, 0, len(want))
 	for id := range want {
 		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		if exclusive == nil {
+			if err := s.rewriteSupply(ctx, id, want[id], have, &res); err != nil {
+				return res, err
+			}
+			continue
+		}
+		if _, err := amount.FromBig(want[id]); err == nil {
+			if h, ok := have[id]; ok && h != nil && h.Cmp(want[id]) == 0 {
+				continue // in step at the scan: no lock taken
+			}
+		}
+		if err := exclusive(id)(ctx, func(ctx context.Context) error {
+			w, h, err := s.supplySums(ctx, bson.D{{Key: "tokenId", Value: id}})
+			if err != nil {
+				return err
+			}
+			return s.rewriteSupply(ctx, id, w[id], h, &res)
+		}); err != nil {
+			return res, err
+		}
+	}
+	slices.Sort(res.Unsafe)
+	return res, nil
+}
+
+// supplySums sums the rows (want) and the counter shards (have) of the tokens filter selects. Every token with a
+// counter and no rows is in want with 0. A shard that does not decode (a rounded $inc) leaves its token's have nil, a
+// mismatch, so the token is rewritten.
+func (s *Store) supplySums(ctx context.Context, filter bson.D) (want, have map[string]*big.Int, err error) {
+	want, have = map[string]*big.Int{}, map[string]*big.Int{}
+	cur, err := s.tokens.Find(ctx, filter, options.Find().SetProjection(bson.D{{Key: "_id", Value: 0}, {Key: "tokenId", Value: 1}, {Key: "amount", Value: 1}}))
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := sumByToken(ctx, cur, "amount", want); err != nil {
+		return nil, nil, err
+	}
+	cur, err = s.supply.Find(ctx, filter, options.Find().SetProjection(bson.D{{Key: "_id", Value: 0}, {Key: "tokenId", Value: 1}, {Key: "supply", Value: 1}}))
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := sumByToken(ctx, cur, "supply", have); err != nil && !errors.Is(err, errUndecodable) {
+		return nil, nil, err
 	}
 	for id := range have {
 		if _, ok := want[id]; !ok {
 			want[id] = new(big.Int)
-			ids = append(ids, id)
 		}
 	}
-	slices.Sort(ids)
-	for _, id := range ids {
-		var counter any
-		if sum, err := amount.FromBig(want[id]); err != nil {
-			res.Unsafe = append(res.Unsafe, id)
-			counter = supplyPoison
-		} else if h, ok := have[id]; ok && h != nil && h.Cmp(want[id]) == 0 {
-			continue
-		} else {
-			counter = sum
-			res.Changed++
-		}
-		if err := storeUpsertSet(ctx, s.supply, bson.D{{Key: "tokenId", Value: id}, {Key: "shard", Value: 0}}, bson.D{{Key: "supply", Value: counter}}); err != nil {
-			return res, err
-		}
-		if _, err := s.supply.DeleteMany(ctx, bson.D{{Key: "tokenId", Value: id}, {Key: "shard", Value: bson.D{{Key: "$ne", Value: 0}}}}); err != nil {
-			return res, err
-		}
+	return want, have, nil
+}
+
+// rewriteSupply writes id's counter from its row sum want, unless have already holds it, and records the outcome.
+func (s *Store) rewriteSupply(ctx context.Context, id string, want *big.Int, have map[string]*big.Int, res *SupplyRebuild) error {
+	if want == nil {
+		want = new(big.Int)
 	}
-	return res, nil
+	var counter any
+	if sum, err := amount.FromBig(want); err != nil {
+		res.Unsafe = append(res.Unsafe, id)
+		counter = supplyPoison
+	} else if h, ok := have[id]; ok && h != nil && h.Cmp(want) == 0 {
+		return nil
+	} else {
+		counter = sum
+		res.Changed++
+	}
+	if err := storeUpsertSet(ctx, s.supply, bson.D{{Key: "tokenId", Value: id}, {Key: "shard", Value: 0}}, bson.D{{Key: "supply", Value: counter}}); err != nil {
+		return err
+	}
+	_, err := s.supply.DeleteMany(ctx, bson.D{{Key: "tokenId", Value: id}, {Key: "shard", Value: bson.D{{Key: "$ne", Value: 0}}}})
+	return err
 }
 
 var errUndecodable = errors.New("undecodable amount")

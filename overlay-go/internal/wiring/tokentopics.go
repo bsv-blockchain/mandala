@@ -38,8 +38,8 @@ var errNilTokenTopic = errors.New("factory returned a nil topic manager or looku
 // advertisements or GASP. Registration is in memory; Boot rebuilds it at every start.
 //
 // Ensure has exactly two call sites (Global Constraints): App.Start's boot union and the /submit deploy
-// hook. A submit calls it while holding the gate's shared slot (lock order: shared slot -> registrar
-// mutex); an exclusive maintenance section never calls it.
+// hook. A submit calls it while holding its topics' shared slots (lock order: maintenance.Locks ->
+// registrar mutex); an exclusive maintenance section never calls it.
 type TokenTopics struct {
 	mu         sync.Mutex
 	eng        EngineRegistry

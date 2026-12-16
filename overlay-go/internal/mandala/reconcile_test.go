@@ -264,6 +264,53 @@ func TestReconcilePagingAndProgressGuard(t *testing.T) {
 	}
 }
 
+// Finding P1: each page (its listing and its repairs) runs inside one Shared section, so an eviction on the topic can
+// run between pages but never beside a repair; a section that cannot start fails the pass.
+func TestReconcileHoldsTheTopicSectionPerPage(t *testing.T) {
+	ctx := context.Background()
+	tokA, topicA := reconcileHex("a")+"_0", TokenTopicOfTxid(reconcileHex("a"))
+	eng, st := newKeysetEngine(topicA), newMemStore()
+	for i := 1; i <= 5; i++ {
+		txid := reconcileHex(fmt.Sprintf("%x", i))
+		eng.add(t, txid, 0, reconcileScript(t, tokA, 1))
+		st.putToken(TokenRecord{Txid: txid, OutputIndex: 0, TokenID: tokA, Amount: amt(1), IdentityKey: mandalatest.Holder.Identity})
+	}
+	inside, sections := false, 0
+	shared := func(ctx context.Context, fn func(context.Context) error) error {
+		sections++
+		inside = true
+		defer func() { inside = false }()
+		return fn(ctx)
+	}
+	listed := 0
+	probe := &listProbe{keysetEngine: eng, onList: func() {
+		listed++
+		if !inside {
+			t.Error("a page was listed outside the section")
+		}
+	}}
+	res, err := ReconcileOwnerIndex(ctx, ReconcileDeps{Store: st, Engine: probe, Topic: topicA, BatchSize: 2, Shared: shared})
+	if err != nil || res.Scanned != 5 || sections != 3 || listed != 3 {
+		t.Fatalf("%+v (%v) in %d section(s), %d listing(s); want 5 scanned in 3 and 3", res, err, sections, listed)
+	}
+	boom := errors.New("busy")
+	if _, err := ReconcileOwnerIndex(ctx, ReconcileDeps{Store: st, Engine: eng, Topic: topicA,
+		Shared: func(context.Context, func(context.Context) error) error { return boom }}); !errors.Is(err, boom) {
+		t.Fatalf("a section that cannot start: err = %v, want it propagated", err)
+	}
+}
+
+// listProbe calls onList before every listing.
+type listProbe struct {
+	*keysetEngine
+	onList func()
+}
+
+func (p *listProbe) ListUnspentAdmittedOutputs(ctx context.Context, topic string, after *transaction.Outpoint, limit int) ([]transaction.Outpoint, error) {
+	p.onList()
+	return p.keysetEngine.ListUnspentAdmittedOutputs(ctx, topic, after, limit)
+}
+
 // Every engine or store fault propagates; the caller reruns (repairs are idempotent).
 func TestReconcileFaultsPropagate(t *testing.T) {
 	ctx := context.Background()
@@ -563,6 +610,99 @@ func TestSweepOwnerIndexFaultsAndGuards(t *testing.T) {
 	}
 	if st.balance(mandalatest.Holder.Identity) != 0 || len(st.tokens) != 1 || len(st.authorities) != 1 {
 		t.Fatal("a refused sweep took rows")
+	}
+}
+
+// Finding P1: the sweep lists outside the token's section and enters it once per batch of dead rows, re-reading each
+// row's coin inside it: a coin a submit made live meanwhile keeps its row. Each token gets its own sections.
+func TestSweepOwnerIndexTakesInsideOneSectionPerBatchAndRechecks(t *testing.T) {
+	ctx := context.Background()
+	tokA, topicA := reconcileHex("a")+"_0", TokenTopicOfTxid(reconcileHex("a"))
+	tokB, topicB := reconcileHex("b")+"_0", TokenTopicOfTxid(reconcileHex("b"))
+	holder := mandalatest.Holder.Identity
+	engA, engB := newKeysetEngine(topicA), newKeysetEngine(topicB)
+	st := newMemStore()
+	for _, i := range []string{"1", "2", "3"} {
+		st.putToken(TokenRecord{Txid: reconcileHex(i), OutputIndex: 0, TokenID: tokA, Amount: amt(1), IdentityKey: holder})
+	}
+	st.putToken(TokenRecord{Txid: reconcileHex("4"), OutputIndex: 0, TokenID: tokB, Amount: amt(1), IdentityKey: holder})
+	if err := st.AdjustBalance(ctx, holder, amt(4)); err != nil {
+		t.Fatal(err)
+	}
+	var sections []string
+	exclusive := func(ctx context.Context, tokenID string, fn func(context.Context) error) error {
+		sections = append(sections, tokenID)
+		if tokenID == tokA && len(sections) == 1 {
+			// A submit lands between the listing and the section: 1.0's coin is live now.
+			engA.add(t, reconcileHex("1"), 0, reconcileScript(t, tokA, 1))
+		}
+		return fn(ctx)
+	}
+	taken, err := SweepOwnerIndex(ctx, SweepDeps{Store: st, Engine: topicEngines{topicA: engA, topicB: engB}, Spends: sweepSpends{}, Applied: sweepSpends{},
+		TokenIDs: []string{tokA, tokB}, BatchSize: 2, Exclusive: exclusive})
+	if err != nil || taken != 3 {
+		t.Fatalf("sweep = %d (%v), want 3 (2.0, 3.0, 4.0)", taken, err)
+	}
+	if want := []string{tokA, tokA, tokB}; !slices.Equal(sections, want) {
+		t.Fatalf("sections = %v, want %v (one per batch of two, per token)", sections, want)
+	}
+	if row, _ := st.GetTokenRow(ctx, reconcileHex("1"), 0); row == nil {
+		t.Fatal("the row of a coin that became live before the section was taken")
+	}
+	if got := st.balance(holder); got != 1 {
+		t.Fatalf("balance = %d, want 1", got)
+	}
+	boom := errors.New("busy")
+	if _, err := SweepOwnerIndex(ctx, SweepDeps{Store: st, Engine: engA, Spends: sweepSpends{}, Applied: sweepSpends{}, TokenIDs: []string{tokA},
+		Exclusive: func(context.Context, string, func(context.Context) error) error { return boom }}); err != nil {
+		t.Fatalf("nothing dead left: the section must not be entered, got %v", err)
+	}
+	st.putToken(TokenRecord{Txid: reconcileHex("5"), OutputIndex: 0, TokenID: tokA, Amount: amt(1), IdentityKey: holder})
+	if _, err := SweepOwnerIndex(ctx, SweepDeps{Store: st, Engine: engA, Spends: sweepSpends{}, Applied: sweepSpends{}, TokenIDs: []string{tokA},
+		Exclusive: func(context.Context, string, func(context.Context) error) error { return boom }}); !errors.Is(err, boom) {
+		t.Fatalf("a section that cannot start: err = %v, want it propagated", err)
+	}
+}
+
+// movingStore takes row 1.0 (a spend through the lookup) right after the first page of the value-row listing.
+type movingStore struct {
+	*memStore
+	pages int
+}
+
+func (m *movingStore) ListTokenRowsByTokenID(ctx context.Context, tokenID string, limit int64, after *Outpoint) ([]TokenRecord, error) {
+	page, err := m.memStore.ListTokenRowsByTokenID(ctx, tokenID, limit, after)
+	if m.pages++; m.pages == 1 {
+		if _, err := m.TakeToken(ctx, reconcileHex("1"), 0); err != nil {
+			return nil, err
+		}
+	}
+	return page, err
+}
+
+// Finding F8: the listing runs beside live submits, so it pages by keyset (a row taken before the cursor must not
+// shift a dead row out of the listing), and the count is of rows actually removed (one already gone is not counted).
+func TestSweepOwnerIndexPagesByKeysetAndCountsOnlyRemovals(t *testing.T) {
+	ctx := context.Background()
+	tokA, topicA := reconcileHex("a")+"_0", TokenTopicOfTxid(reconcileHex("a"))
+	holder := mandalatest.Holder.Identity
+	st := &movingStore{memStore: newMemStore()}
+	for _, i := range []string{"1", "2", "3", "4"} {
+		st.putToken(TokenRecord{Txid: reconcileHex(i), OutputIndex: 0, TokenID: tokA, Amount: amt(1), IdentityKey: holder})
+	}
+	if err := st.AdjustBalance(ctx, holder, amt(4)); err != nil {
+		t.Fatal(err)
+	}
+	taken, err := SweepOwnerIndex(ctx, SweepDeps{Store: st, Engine: newKeysetEngine(topicA), Spends: sweepSpends{}, Applied: sweepSpends{},
+		TokenIDs: []string{tokA}, BatchSize: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if left, _ := st.ListTokenRowsByTokenID(ctx, tokA, 0, nil); len(left) != 0 {
+		t.Fatalf("rows left %v: a dead row was shifted out of the listing", left)
+	}
+	if taken != 3 {
+		t.Fatalf("taken = %d, want 3 (1.0 was gone before its take)", taken)
 	}
 }
 

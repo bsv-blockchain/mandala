@@ -78,8 +78,8 @@ Derived state. The storage-range check reads a per-token supply counter (`mandal
 by every value-row insert and delete) minus the rows of the token's reissued outpoints, never every holder's row.
 Boot builds the counter from the rows once for a store that predates it, before the listener
 (`Store.EnsureSupplyCounters`; this assumes one overlay process per database), and every owner-index maintenance run
-recomputes it beside the balances under the exclusive maintenance gate (`Store.RebuildSupply`), healing drift left by a
-crash between a row write and its counter write.
+recomputes it after the balances (`Store.RebuildSupplyIn`), healing drift left by a crash between a row write and its
+counter write.
 The asset state's four lists (blocked, allowed, frozen, evicted) are stored one entry per document in
 `mandalaAssetStateEntries`, not as arrays in `mandalaAssetStates`, so no list is bounded by the 16 MB document limit and
 a submit reads only the entries it tests; `NewStore` moves the arrays of an older store into entries once.
@@ -87,7 +87,7 @@ a submit reads only the entries it tests; `NewStore` moves the arrays of an olde
 
 | Route | Access | Notes |
 |---|---|---|
-| `POST /submit` | public | Rate limited per client; holds a maintenance-gate slot; pairing rule and deploy hook; typed verdicts; an unhosted topic answers 400 `unknown-topic: <name>`. |
+| `POST /submit` | public | Rate limited per client. Holds a shared slot on each topic it names (see Maintenance below); pairing rule and deploy hook; typed verdicts; an unhosted topic answers 400 `unknown-topic: <name>`. A topic held by maintenance or an eviction past the wait bound, or a token whose first refold after a restart has not run yet, answers 503 `ERR_UNAVAILABLE` (retryable). |
 | `POST /lookup` | public | Rate limited per client. Outputs only, each item with its `txid` (read from the AtomicBEEF header). `ls_color_<assetId>` takes the Mandala keys (`metadataTokenId`, `authoritiesTokenId`, `tokenId`, `txid` + `outputIndex`) and the `color-spendability` / `color-admission` queries (`version` 1, 1-1000 unique lowercase `<txid>.<vout>` outpoints). An invalid or unsupported query, or an unknown service (`unknown-topic`), answers 400 (final); any other lookup error, a store fault or an engine fault while hydrating the answer on any lookup service, answers 503 `ERR_UNAVAILABLE` (retryable). |
 | `GET /admin/tokens?limit&skip` | public | The registry list with a `hosted` flag (`limit` 1–100, `skip` 0–100000). |
 | `GET /admin/authorities/:tokenId`, `/admin/asset-state/:tokenId`, `/admin/admin-history/:tokenId`, `/admin/admin-history-page/:tokenId?limit&offset`, `/admin/admin-summary/:tokenId` | public | 400 `invalid tokenId`; 404 `token not hosted`. |
@@ -95,7 +95,42 @@ a submit reads only the entries it tests; `NewStore` moves the arrays of an olde
 | `GET /admin/registry/beef/:txid?vout=` | public | KYC registry outputs. |
 | `GET /admin/registry`, `/admin/activity?tokenId&limit&before`, `/admin/admission/:txid?payloadHash=` | issuer-signed request, or the `ADMIN_API_TOKEN` bearer when set | Fail closed: 401 `{"error":"unauthorized"}` otherwise, 503 if the nonce store is down. Headers `X-Mandala-Identity` (a `MANDALA_ISSUER_KEYS` key), `X-Mandala-Timestamp` (ms, within ±120 s), `X-Mandala-Nonce` (single use), `X-Mandala-Signature` (hex DER, BRC-100 `createSignature` over `mandala-admin-v1\n<origin>\n<METHOD>\n<path?query as sent>\n<timestamp>\n<nonce>`, where origin is `HOSTING_URL`'s scheme://host[:port], lower case, no default port; protocol `[2,'mandala admin request']`, keyID = nonce, counterparty = the overlay identity key). A timestamp outside the window answers 401 with `"code":"ERR_ADMIN_CLOCK_SKEW"`. The nonce claim has a 3 s deadline (503 after). Issuer membership and the window are checked before any EC work; the remaining per-request signature check is for the per-IP rate limiter in front of these routes to bound. Narrowed CORS (preflight `Access-Control-Max-Age: 600`), also on case and trailing-slash variants of the path. |
 | `POST /arc-ingest` | Arcade callback token | Mounted only with Arcade and a non-empty token. Never evicts directly: `REJECTED`/`INVALID`/`MALFORMED` is queued (200) and `DOUBLE_SPEND_ATTEMPTED`/`MINED_IN_STALE_BLOCK`/`*ORPHAN*` queued for a re-check (202; an orphan `extraInfo` makes a callback doubtful only when it carries no merkle path); a failed queue write answers 503. The eviction worker evicts only after two `REJECTED` reads of `GET $ARCADE_URL/tx/{txid}` at least `EVICTION_SETTLE_DELAY` apart, with the admitted descendants, and never a closure holding a stored merkle proof the chain tracker still accepts or a descendant Arcade reports mined; a descendant Arcade reports `SEEN` defers it. A terminal status for an already-evicted txid re-runs its eviction steps (the repair). See runbook, "Go eviction". A `MINED` report for an evicted txid logs an `ALERT`; nothing un-evicts automatically. |
-| `GET /health`, `/health/live`, `/health/ready` | public | Readiness includes the `mandala-owner-index` check. |
+| `GET /health`, `/health/live`, `/health/ready` | public | Liveness is the process alone. Readiness includes the `mandala-owner-index` check, degraded until the first maintenance run after boot ends. |
+
+### Maintenance and boot
+
+Locks are per topic (`internal/maintenance.Locks`), not one gate for the whole overlay. A submit holds a shared slot
+on every topic it names. An eviction (the eviction worker's included) holds exclusively the topics its closure can
+write, computed before locking and checked again under the lock; a closure member with no restore snapshot whose
+transaction is no longer stored runs inside the overlay-wide quiesce instead. The owner-index maintenance (at boot, then every 30 minutes) never stops the whole
+overlay:
+
+- the refold folds each token's history outside any lock and holds that token's topic only to check that the history
+  did not move and write the state. A token whose history has not changed since its last refold is skipped;
+- the sweep lists outside any lock and takes dead rows in batches, holding the token's topic per batch;
+- the reconcile holds its topic shared, one page at a time;
+- the balance rebuild scans without a lock and rewrites only identities whose drift survives two re-reads, inside a
+  brief overlay-wide quiesce. Any token's submit can credit any identity, so only a quiesce can make that rewrite
+  exact. A run with no real drift never quiesces;
+- the supply rebuild scans without a lock and rewrites a token's counter only if it still differs from the token's rows
+  when summed again inside that token's topic, held exclusively.
+
+Every lock wait gives up after 60 s (then a retryable 503), and a held section is cut off after 5 minutes. A section
+ending hands off to the submits queued behind it, so back-to-back batches do not starve them. What a hung submit (one
+whose broadcast never returns) holds up:
+
+- its own topics: maintenance and evictions of them wait up to 60 s and fail, to be retried;
+- other topics, through a call that names one of its topics and waits there: an eviction or a submit takes its topics
+  in order and keeps those it has while it waits for the next;
+- every topic, briefly, when the balance rebuild needs its quiesce: each try holds new submits back for at most 1 s,
+  then lets them in; after 3 tries 2 s apart the rebuild gives up until the next run.
+
+Maintenance of one token otherwise never holds submits on another.
+
+At boot `App.Start` registers the token topics (registry and journal reads) before the listener starts, so a known
+token never answers `unknown-topic`. The first maintenance run starts in the background. Until a token with admin
+history has been refolded, a submit naming it, its `ls_color_<assetId>` lookups and its `:tokenId` reads answer a
+retryable 503 (its stored state may be one a crash left stale).
 
 A 5xx answer carries a fixed description (for example `admission record lookup failed`, `lookup unavailable: <service>`, `{"error":"internal error"}` on the admin routes); the underlying Mongo or driver error goes to the server log only. A `/submit` 503 still names its class: `transaction broadcast rejected: <Arcade code>: <Arcade text>`, `transaction broadcast outcome unknown; retry the same transaction` (inputs stay marked spent; the resubmit or Arcade's callback settles it), `invalid BEEF: …`, `transaction failed SPV verification`, or go-sdk's script/merkle-path text. 4xx verdict descriptions are unchanged. A panic answers 500 `ERR_UNAVAILABLE` and logs its stack.
 
@@ -493,7 +528,7 @@ overlay-go/
   internal/mandala/          — Mandala policy: topics, envelope, layers B–D, managers, lookups (incl. color-*),
                                 §6.6 store, attested v1 / σI v3 admission record, fold/refold, reconciler, KYC registry
   internal/mandalatest/      — importable test kit: parties, BEEF/envelope builders, deploy/issue/transfer flows
-  internal/maintenance/      — the shared/exclusive maintenance gate
+  internal/maintenance/      — per-topic shared/exclusive locks and the quiesce
   internal/enginestore/      — in-repo engine.Storage Mongo implementation (BEEF once per txid, opt-in retention)
   internal/wiring/           — Build: engine, TokenTopics registrar, boot union, eviction, owner-index maintenance
   internal/httpapi/          — Fiber server: /submit (host rules, typed verdicts), /lookup, admin and token routes

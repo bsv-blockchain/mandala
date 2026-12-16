@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/sirdeggen/mandala/overlay-go/internal/maintenance"
 	"log"
 	"os"
 	"slices"
@@ -996,5 +997,39 @@ func TestWorkerRerunsTheEvictionOfAnEvictedTransaction(t *testing.T) {
 	}
 	if p := pendingOf(t, app, a.Txid); p != nil {
 		t.Fatalf("entry left after the repair: %+v", p)
+	}
+}
+
+// The worker's evictions take the per-topic locks: its closure's topic exclusively, and nothing a submit on another
+// token holds.
+func TestWorkerEvictsUnderThePerTopicLocks(t *testing.T) {
+	app := evictionApp(t, "mandala3_test_worker_locks")
+	ctx := context.Background()
+	a, _, topic := chain(t, app, false)
+	_, other := hostDeploy(t, app, "EUR")
+	locks := maintenance.NewLocks(5 * time.Second)
+	submit, err := locks.Shared(ctx, []string{other}) // in flight on another token for the whole eviction
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer submit()
+	var held []string
+	arc, clock := newFakeArcade(), &testClock{t: workerT0}
+	w := newEvictionWorker(app.Store, app.EngineStore, evictDeps{es: app.EngineStore, store: app.Store, locks: locks,
+		locked: func(keys []string) {
+			held = keys
+			if !locks.Busy(topic) {
+				t.Error("the closure's topic is not held exclusively")
+			}
+		}}, arc.query, workerCfg, clock.now, func(string, ...any) {})
+	if err := w.Enqueue(ctx, a.Txid, "REJECTED"); err != nil {
+		t.Fatal(err)
+	}
+	settleRejected(ctx, w, arc, clock, a.Txid)
+	if evictedAt(t, app, a.Txid) == "" {
+		t.Fatal("not evicted")
+	}
+	if !slices.Contains(held, topic) || slices.Contains(held, other) {
+		t.Fatalf("locked %v, want %s and not %s", held, topic, other)
 	}
 }

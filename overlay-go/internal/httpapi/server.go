@@ -38,9 +38,15 @@ func New(app *wiring.App, extra ...ServerOption) *fiber.App {
 		WithAdmissionStore(app.Store, app.AppliedAdmissionProof),
 		WithBroadcastCompensation(app.PrepareSubmitCompensation),
 		WithDeployHook(app.Tokens, registryPrecheck(app.Registry)),
-		WithSubmitGate(app.Gate),
+		WithSubmitGate(app.SubmitGate),
 		WithActivity(app.Store, app.FindRawTxs),
 		WithTokenHosting(app.Tokens.Hosted),
+	}
+	if app.OwnerIndex != nil {
+		opts = append(opts, WithTokenPending(func(tokenID string) bool {
+			topic, err := mandala.TokenTopic(tokenID)
+			return err == nil && app.OwnerIndex.Pending(topic)
+		}))
 	}
 	// S4: the console's wallet-signed admin requests. Without a verifier the gated routes accept only the
 	// ADMIN_API_TOKEN bearer, or nothing (fail closed).
@@ -101,6 +107,7 @@ type serverOptions struct {
 	activityLinkage     ActivityLinkage // WithActivity (Task 24)
 	activityFindRawTxs  FindRawTxsFunc  // WithActivity (Task 24)
 	tokenHosting        TokenHosting    // WithTokenHosting (Task 24)
+	tokenPending        TokenPending    // WithTokenPending
 	limits              *Limits         // WithLimits; nil = DefaultLimits()
 }
 
@@ -168,7 +175,8 @@ func WithDeployHook(reg TokenRegistrar, precheck DeployPrecheck) ServerOption {
 	}
 }
 
-// WithSubmitGate holds one shared slot of g for every POST /submit (step 0). Unset, submits are not gated.
+// WithSubmitGate holds g's shared slots on the named topics for every POST /submit (step 0). Unset, submits are not
+// gated.
 func WithSubmitGate(g SubmitGate) ServerOption {
 	return func(o *serverOptions) { o.submitGate = g }
 }
@@ -238,11 +246,11 @@ func newServer(submitter Submitter, lookuper Lookuper, store AdminStore, ping Pi
 		recorder:  o.admissionRecorder,
 		proof:     o.appliedProof,
 	})
-	registerLookupRoutes(f, lookuper)
+	registerLookupRoutes(f, lookuper, o.tokenPending)
 	adminGate := AdminAuthMiddleware(o.adminAPIToken, o.adminVerifier)
 	registerAdminRoutes(f, store, o.outputBeefWhere, adminGate)
 	registerAdmissionRoute(f, o.admissionRecorder, o.appliedProof, o.admissionSigner, adminGate)
-	registerTokenRoutes(f, store, o.tokenHosting, o.outputBeefWhere) // o.outputBeefWhere: the field WithOutputBeefWhere sets
+	registerTokenRoutes(f, store, o.tokenHosting, o.tokenPending, o.outputBeefWhere) // o.outputBeefWhere: the field WithOutputBeefWhere sets
 	if o.activityLinkage != nil {
 		registerActivityRoute(f, o.activityLinkage, o.activityFindRawTxs, adminGate)
 	}
