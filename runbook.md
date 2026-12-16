@@ -1,6 +1,6 @@
 # Mandala demo runbook (agent pickup)
 
-> **Stack decision (2026-10-03):** the overlay is `overlay-go/` (Go, MongoDB only — no SQLite/MySQL/Postgres), started with `cd overlay-go && docker compose up` on `:8081`. The TS `overlay/` notes below describe the earlier live setup and the parity reference only.
+> **Stack decision (2026-10-03):** the overlay is `overlay-go/` (Go, MongoDB only — no SQLite/MySQL/Postgres), started with `cd overlay-go && docker compose up` on `:8081` (set `NODE_NAME`, `MONGO_INITDB_ROOT_*` and `MONGO_OVERLAY_*` in `overlay-go/.env` first: MongoDB runs with authentication and no host port; an older unauthenticated `mongo-data` volume needs its users added in place, see the compose file's header). The TS `overlay/` notes below describe the earlier live setup and the parity reference only.
 
 Last updated: 2026-10-03. TS overlay (`:8080`) runs the **BRC-162 P2 build** (feat/brc162: @bsv/overlay-topics/templates 2.0.0 from vendored tarballs in overlay/vendor) on a **fresh node**: `NODE_NAME=mandala162` → Mongo db `mandala162_lookup_services`, `SQLITE_FILE=/tmp/mandala162-overlay.sqlite`. Started via `.claude/launch.json` `mandala-overlay`; boot log shows `engine migrations`, `owner index refold`, and `owner index tm_mandala: scanned …` lines, then ready. The old-format state (`mandala_lookup_services`, `/tmp/mandala-overlay.sqlite`) is untouched and obsolete. Never point the P2 build at it; there is no boot guard. `overlay/.env` pre-P2 backup: `overlay/.env.bak-premandala162`.
 
@@ -13,6 +13,8 @@ Previous (2026-09-15): TS overlay (`:8080`) rebuilt from `overlay/dist` and rest
 - Maintenance: at boot and every 30 min, the overlay refolds all tokens with `/submit` briefly paused (log: `owner index refold: N token(s) in Xms`, watch it), then reconciles while submits keep flowing. An eviction can answer a retryable 503 if a pass exceeds 60s.
 - v3 admin routes are keyed by tokenId `<txid>_0`: `/admin/authorities/:tokenId`, `/admin/authorities/beef/:txid`, `/admin/asset-state/:tokenId`, `/admin/admin-history[-page]/:tokenId`, `/admin/admin-summary/:tokenId`. An old `txid.vout` id answers 400. `/admin/asset-auth*` is gone.
 - The wallet and the lib can't produce BRC-162 transactions until P4 (lib) and P6 (wallet). P2 is proven by `overlay/src/brc162Flow.test.ts` on the real engine.
+
+**overlay-go engine storage upgrade (P5, per-txid BEEF):** stop the running overlay-go, then start the new build; never run an older and a newer build against one `<NODE_NAME>_lookup_services` at once. No new `NODE_NAME` is needed (old output documents keep their inline BEEF and still read). There is no rollback to an older build after the new one has written: take a Mongo backup before the upgrade and restore that instead. Optional retention: `ENGINE_RETENTION_DEPTH` (off by default, minimum 100, needs `ARCADE_URL`); see `overlay-go/README.md` "Engine storage".
 
 Do **not** print `SERVER_PRIVATE_KEY` (or any other hex private key) in chat.
 
@@ -227,7 +229,7 @@ Codes come only from a genuine topic-manager reject reason, matched by a shared 
 
 **Reject-not-skip** — an un-linked MandalaToken-decodable output rejects the whole submission (was silently skipped before): `"output <idx>: MandalaToken-decodable output with no verified linkage"`, identical on both stacks (TS `overlay/src/tokenLinkageGuard.ts` wrapper around the pinned manager; Go native in `topic_manager.go`). Phantom-coin regression tests exist on both (`overlay/src/tokenLinkageGuard.test.ts` / `wrapperStack.test.ts`; `overlay-go/internal/mandala/topic_manager_test.go`).
 
-**Eviction restore (FIX E) + conflicting spend (FIX L):** eviction now restores inputs from the admission record's snapshot before deleting the evicted outputs (TS `overlay/src/eviction.ts`; Go `wiring/engine.go`'s `evictTx`). Since 2026-09-22 eviction also purges the tx's `mandalaAdminHistory` rows and rebuilds each touched asset state  — before that, an evicted admin action stayed the asset-auth head (2026-09-21 incident). Since 2026-09-23 the rebuild runs BEFORE the delete (assets touched → rebuild each from history excluding the txid → delete rows; TS `assetsTouchedBy`/`rebuildAssetStateExcluding`/`purgeAdminHistory`, Go `FindAssetsTouchedByTxid`/`RebuildStateExcluding`/`DeleteAdminHistoryByTxid`), so a 503 retry after a failed rebuild still finds the rows and converges. Two residual windows, both closed by a retry: an incremental admit for the same asset landing between the rebuild's read and its state write is overwritten (its row stays, so the next rebuild restores it); and a rebuild that succeeds but whose delete fails leaves the rolled-back state live while `PickAssetAuthHead` still names the evicted tx until the callback is re-delivered. The purge runs on repeat callbacks too, so re-POSTing a terminal status to `/arc-ingest` (header `x-callback-token`; the edge strips `Authorization` on mandala-test) is the repair for heads stuck behind an older eviction (on Go the re-POST queues the re-run; the worker runs it within a minute, see below). Without a callback token the two stacks differ (wire contract §11.6). TS refuses to boot when `ARCADE_URL` is set and `ARCADE_CALLBACK_TOKEN` is missing or not 32–16384 bytes, and it also requires an https-origin `HOSTING_URL`. Go logs an error, skips mounting `/arc-ingest` and still starts, so its route answers 404. **Go eviction (S2):** overlay-go's `/arc-ingest` never evicts on a callback. A `REJECTED`/`INVALID`/`MALFORMED` callback is queued in `mandalaPendingEvictions` and answered 200 (`"Terminal status queued for confirmation"`, data `txid`/`txStatus`/`reason`: the §9.12 restore counts are no longer in the body); `DOUBLE_SPEND_ATTEMPTED`, `MINED_IN_STALE_BLOCK` and `*ORPHAN*` callbacks, and synchronous broadcasts answered with one of them, are queued too (202 on the callback, never proof-ingested unless an orphan `extraInfo` comes with a merkle path). A failed queue write answers 503. The eviction worker (every minute) re-reads `GET $ARCADE_URL/tx/{txid}`, classifying by status first: `MINED`/`IMMUTABLE`/a block hash or merkle path (not on `MINED_IN_STALE_BLOCK`) drops the entry; `REJECTED` read twice at least `EVICTION_SETTLE_DELAY` (default 10m) apart decides; `SEEN_*`/`ACCEPTED_BY_NETWORK` and anything else restart the settle clock and back off (1m doubling to 30m), giving up after 48h with an `ALERT eviction:` log. A failed query, busy gate or store error never gives up (past 48h each retry logs `ALERT eviction:`). Entry writes are guarded on a `version` field, so a callback landing mid-pass is never lost. A decision evicts the transaction with every admitted descendant (found through engine spend marks/consumedBy, and the admission records' restore snapshots of transactions the engine took in: an applied record or a spend mark; a provisional record alone is ignored), children first, after recording the closure in the entry, so a failed run is finished on later passes without asking Arcade again (each failure logs `ALERT eviction:`). It is abandoned with an alert, nothing evicted, if any member has a stored merkle proof whose root the chain tracker still accepts, Arcade reports block evidence for a descendant, or the closure exceeds 100 descendants; a descendant Arcade reports `SEEN` defers it (back-off, no give-up). Each member is re-checked for a proof right before it is evicted; one that gained a proof mid-run stops the run there (leaves go first), logs `ALERT wiring:` when members were already evicted, and abandons the entry (`lastError` "stopped part-way"): operator repair. A proof stored inside the one-`evictOnce` window after that re-check is not seen; the `ALERT arc-ingest:` below reports it. A `MINED` callback or merkle path for an evicted txid logs `ALERT arc-ingest:`; nothing un-evicts automatically, that is an operator repair. Abandoned entries stay in `mandalaPendingEvictions` with `exhausted: true` and `lastError`; a new terminal callback revives an undecided one. A terminal status re-POSTed for an already-evicted txid queues its eviction steps to run again (a decided entry with closure `[txid]`, or the revived recorded closure), without asking Arcade: that is the repair for a stuck head on Go. The TS overlay keeps the wider set and evicts on the callback alone. A conflicting spend is refused `ERR_INPUT_SPENT{spendTxid}` (compare-and-swap mark-spent, naming the competing still-admitted tx); a storage CAS conflict itself is `ERR_UNAVAILABLE` (503, retryable), never surfaced as a policy refusal.
+**Eviction restore (FIX E) + conflicting spend (FIX L):** eviction now restores inputs from the admission record's snapshot before deleting the evicted outputs (TS `overlay/src/eviction.ts`; Go `wiring/engine.go`'s `evictTx`). Since 2026-09-22 eviction also purges the tx's `mandalaAdminHistory` rows and rebuilds each touched asset state  — before that, an evicted admin action stayed the asset-auth head (2026-09-21 incident). Since 2026-09-23 the rebuild runs BEFORE the delete (assets touched → rebuild each from history excluding the txid → delete rows; TS `assetsTouchedBy`/`rebuildAssetStateExcluding`/`purgeAdminHistory`, Go `FindAssetsTouchedByTxid`/`RebuildStateExcluding`/`DeleteAdminHistoryByTxid`), so a 503 retry after a failed rebuild still finds the rows and converges. Two residual windows, both closed by a retry: an incremental admit for the same asset landing between the rebuild's read and its state write is overwritten (its row stays, so the next rebuild restores it); and a rebuild that succeeds but whose delete fails leaves the rolled-back state live while `PickAssetAuthHead` still names the evicted tx until the callback is re-delivered. The purge runs on repeat callbacks too, so re-POSTing a terminal status to `/arc-ingest` (header `x-callback-token`; the edge strips `Authorization` on mandala-test) is the repair for heads stuck behind an older eviction (on Go the re-POST queues the re-run; the worker runs it within a minute, see below). Without a callback token the two stacks differ (wire contract §11.6). TS refuses to boot when `ARCADE_URL` is set and `ARCADE_CALLBACK_TOKEN` is missing or not 32–16384 bytes, and it also requires an https-origin `HOSTING_URL`. Go refuses to boot on a set token shorter than 32 bytes, and on `NETWORK=main` without `ARCADE_URL`; with the token unset it logs an error, skips mounting `/arc-ingest` and still starts, so its route answers 404. **Go eviction (S2):** overlay-go's `/arc-ingest` never evicts on a callback. A `REJECTED`/`INVALID`/`MALFORMED` callback is queued in `mandalaPendingEvictions` and answered 200 (`"Terminal status queued for confirmation"`, data `txid`/`txStatus`/`reason`: the §9.12 restore counts are no longer in the body); `DOUBLE_SPEND_ATTEMPTED`, `MINED_IN_STALE_BLOCK` and `*ORPHAN*` callbacks, and synchronous broadcasts answered with one of them, are queued too (202 on the callback, never proof-ingested unless an orphan `extraInfo` comes with a merkle path). A failed queue write answers 503. The eviction worker (every minute) re-reads `GET $ARCADE_URL/tx/{txid}`, classifying by status first: `MINED`/`IMMUTABLE`/a block hash or merkle path (not on `MINED_IN_STALE_BLOCK`) drops the entry; `REJECTED` read twice at least `EVICTION_SETTLE_DELAY` (default 10m) apart decides; `SEEN_*`/`ACCEPTED_BY_NETWORK` and anything else restart the settle clock and back off (1m doubling to 30m), giving up after 48h with an `ALERT eviction:` log. A failed query, busy gate or store error never gives up (past 48h each retry logs `ALERT eviction:`). Entry writes are guarded on a `version` field, so a callback landing mid-pass is never lost. A decision evicts the transaction with every admitted descendant (found through engine spend marks/consumedBy, and the admission records' restore snapshots of transactions the engine took in: an applied record or a spend mark; a provisional record alone is ignored), children first, after recording the closure in the entry, so a failed run is finished on later passes without asking Arcade again (each failure logs `ALERT eviction:`). It is abandoned with an alert, nothing evicted, if any member has a stored merkle proof whose root the chain tracker still accepts, Arcade reports block evidence for a descendant, or the closure exceeds 100 descendants; a descendant Arcade reports `SEEN` defers it (back-off, no give-up). Each member is re-checked for a proof right before it is evicted; one that gained a proof mid-run stops the run there (leaves go first), logs `ALERT wiring:` when members were already evicted, and abandons the entry (`lastError` "stopped part-way"): operator repair. A proof stored inside the one-`evictOnce` window after that re-check is not seen; the `ALERT arc-ingest:` below reports it. A `MINED` callback or merkle path for an evicted txid logs `ALERT arc-ingest:`; nothing un-evicts automatically, that is an operator repair. Abandoned entries stay in `mandalaPendingEvictions` with `exhausted: true` and `lastError`; a new terminal callback revives an undecided one. A terminal status re-POSTed for an already-evicted txid queues its eviction steps to run again (a decided entry with closure `[txid]`, or the revived recorded closure), without asking Arcade: that is the repair for a stuck head on Go. The TS overlay keeps the wider set and evicts on the callback alone. A conflicting spend is refused `ERR_INPUT_SPENT{spendTxid}` (compare-and-swap mark-spent, naming the competing still-admitted tx); a storage CAS conflict itself is `ERR_UNAVAILABLE` (503, retryable), never surfaced as a policy refusal.
 
 **Admission record** — new Mongo collection `mandalaAdmissions` on both stacks (`overlay/src/index.ts`'s `admissionsCol`; Go `overlay-go/internal/mandala/admissions.go`'s `AdmissionsCollection`), carrying the restore snapshot plus `refusedCode`/`refusedDescription`/`refusedSpendTxid`/`evictedAt`. Written synchronously **before** the `/submit` response is sent, so a client that got a 200 is guaranteed the very next `GET /admin/admission/:txid` succeeds.
 
@@ -302,7 +304,7 @@ Network is **main**. Overlay-first, then broadcast (Arcade).
 
 ### Contract amendment v2.1 (2026-09-15, post-review) — overrides the section above where they differ
 
-- Final refusals are persisted per `(txid, payloadHash)` (`sha256` of the exact off-chain payload bytes; empty → `e3b0c442…b855`); a different payload is evaluated fresh. `ERR_INPUT_SPENT` is never persisted.
+- Final refusals are persisted per `(txid, payloadHash)` (`sha256` of the exact off-chain payload bytes; empty → `e3b0c442…b855`); a different payload is evaluated fresh. `ERR_INPUT_SPENT` is never persisted, and neither is a refusal that reads live state (overlay-go: conservation and the delta rules, an authority output without an admitted authority input, the aggregate storage range, a reissue whose target is not frozen or whose amount does not match, a freeze of a reissued outpoint): a child submitted before its parent is admitted is refused (still `retryable: false` on the wire, so resubmit it after the parent is admitted), and the same bytes are admitted once the parent is. A refusal persisted before that rule with `ERR_CONSERVATION`, `ERR_AUTHORITY` or `ERR_SHAPE` is re-evaluated, not replayed.
 - Admission record is written provisionally (`pending:true`, with the restore snapshot) BEFORE the engine broadcasts, finalised after; finalise failure → 503; boot aborts if the `mandalaAdmissions` index cannot be created.
 - `GET /admin/admission/:txid?payloadHash=<hex>` — a persisted refusal is served only on a matching hash; malformed txid → `400 ERR_SHAPE`; empty stored set → 404.
 - Store/provider faults inside any gate → `503 ERR_UNAVAILABLE`, never a final code (fail closed). Guard order both engines: unlinked-token → conflicting-spend → admin-chain → manager; unanchored admin actions reject the whole submission on Go too.
@@ -335,6 +337,11 @@ git tag v0.1.0 && git push origin v0.1.0
 
 Then bump the tags in the flux manifests. The console no longer carries any admin token: it signs `/admin/registry`, `/admin/activity` and `/admin/admission/:txid` with the issuer wallet, and overlay-go refuses anything else. The overlay deployment must set `ADMIN_CORS_ORIGINS=https://mandala-test.bsvblockchain.tech` (the default is only `HOSTING_URL`'s own origin), and the issuer wallet's identity key must be in `MANDALA_ISSUER_KEYS`. Set `ADMIN_API_TOKEN` (from SSM, never a build arg) only if a service caller such as fuelkeeper needs `/admin/admission`; it must equal that caller's `FK_OVERLAY_ADMIN_TOKEN`.
 
+**Required manifest settings (overlay-go, since the HTTP hardening):** the overlay sits behind the cluster ingress, so the manifest must set
+- `TRUSTED_PROXY_HEADER=X-Real-IP` (ingress-nginx overwrites it with the client address) and `TRUSTED_PROXIES=<ingress pods' CIDR>`. Without them the per-client rate limits (`RATE_LIMIT_SUBMIT/LOOKUP/ADMIN_PER_MINUTE`) key on the ingress's address: every client shares one budget and one client can lock out the rest. The overlay logs `WARNING: rate limits key on the TCP peer` at boot and on the first request from a private address.
+- `HTTP_MAX_CONNS_PER_IP` above the ingress's upstream connection count, or `0`: the per-peer cap (default 64) counts TCP connections, so behind the ingress it caps the ingress itself, whatever the proxy header says.
+- On `NETWORK=main`: `ARCADE_URL` and an `ARCADE_CALLBACK_TOKEN` of at least 32 bytes, or the overlay refuses to boot.
+
 Go bump reaches flux only via a new `v*` tag (user-pushed): a dependency or toolchain bump in `overlay-go/` (go-overlay-services v1.3.7, go-sdk v1.7.1, `golang:1.26`) changes nothing deployed until the user pushes a new `v*` tag, the workflow publishes the image, and the flux manifest is bumped to that tag.
 
 ## Token-fee P0 deploy check
@@ -355,9 +362,12 @@ keyed under a foreign `assetId` is a forged prior (spec §12 P5).
 
 ## fuelKeeper local run (P2)
 
+**Parked:** fuelKeeper is not wired into either overlay, and its image is no
+longer published. Run it locally only; see `fuelkeeper/README.md`.
+
 New Go module `fuelkeeper/` (spec `docs/design/2026-09-22-mandala-token-fee-design.md`
 §4, P2 done 2026-09-23). One binary: an in-process go-wallet-toolbox storage
-server, an issuer wallet client over loopback, the pool keeper, the fuel HTTP
+server, the keeper's own fuel wallet client over loopback, the pool keeper, the fuel HTTP
 API (guarded by the `X-Fuel-Key` shared-secret header; `/health` and `/livez`
 excepted), and the sweeper. Not wired into the TS/Go overlays yet (P3) — this
 section is for running fuelKeeper on its own to exercise the
@@ -369,14 +379,17 @@ in-process memory, the pool keeper assumes it is the only one fanning out,
 and the default store is a SQLite file. A restart only delays those
 decisions. In the cluster (P5) the NetworkPolicy must cover `FK_API_PORT`
 (default 8090) as well as the storage port: only the overlay pods may reach
-the API, only the console and the keeper's own pod the storage server.
+the API, and only the keeper's own pod the storage server (the toolbox binds
+it on every interface; it has no bind-address option).
 
 ### Env
 
 Required:
 
 ```bash
-export ISSUER_ROOT_KEY=<32-byte hex — the issuer's wallet root key, SSM in prod>
+export FK_FUEL_ROOT_KEY=<32-byte hex — the keeper's own fuel wallet key, never the issuer's>
+export FK_ISSUER_IDENTITY_KEY=<33-byte compressed hex — the issuer's identity PUBLIC key>
+# ISSUER_ROOT_KEY must not be set: the keeper refuses to start if it is.
 export FK_API_KEY=<random string, at least 32 chars>
 export FK_NETWORK=test
 export FK_STORAGE_CONFIG=./fuelkeeper-infra.yaml   # path to the yaml below
@@ -393,6 +406,9 @@ export FK_DB_DRIVER=sqlite             # or postgres
 export FK_DB_DSN=fuelkeeper.sqlite     # fuelKeeper's own reservation-table DB, separate from the storage DB below (relative: in the image it resolves under /data, the PVC mount)
 export FUEL_D=200                      # must equal the infra yaml's denomination_satoshis
 export FK_FANOUT_OUTPUTS_PER_TX=20     # must equal the infra yaml's fanout_outputs_per_tx — the keeper exits 1 on mismatch at startup
+export FUEL_GLOBAL_DAILY_PAIRS=2000    # pairs per 24 h across all requesters
+# export FUEL_REQUESTER_ALLOWLIST=...  # optional comma list of requester public keys allowed to draft
+# export FK_OVERLAY_URL=...            # required for /settle (it confirms admission with the overlay) and sweeper rule 4
 # export FK_WOC_API_KEY=...            # optional; without it the sweeper's chain check (rule 2) is disabled and needs_recheck rows stay pending (on ttn/tstn it is always off: WhatsOnChain has no index for them)
 ```
 
@@ -459,7 +475,7 @@ cd fuelkeeper && GOTOOLCHAIN=auto go run ./cmd/fuelkeeper
 ```
 
 Check it came up (`/livez` does no I/O; `/health` reads the pool, the
-reservation counts and the issuer balance, the first two cached for 10 s):
+reservation counts and the fuel wallet balance, all cached for 10 s):
 
 ```bash
 curl http://127.0.0.1:8090/livez
@@ -470,10 +486,11 @@ In the container image (`fuelkeeper/Dockerfile`, distroless `nonroot`) the
 working directory is `/data`: mount the PVC there and set `securityContext.fsGroup: 65532`
 (the distroless `nonroot` uid/gid) so the volume is writable.
 
-**The issuer wallet must be funded before the keeper can mint fuel.** Send
-BSV to the issuer wallet's receiving address via the storage server (the
-console / any go-wallet-toolbox client pointed at `FK_STORAGE_URL` with
-`ISSUER_ROOT_KEY`) — `/health`'s `issuerBsvSats` stays at 0 and the pool
+**The fuel wallet must be funded before the keeper can mint fuel.** Send
+BSV to the fuel wallet's receiving address via the storage server (any
+go-wallet-toolbox client pointed at `FK_STORAGE_URL` with
+`FK_FUEL_ROOT_KEY`) — `/health`'s `issuerBsvSats` (the fuel wallet's
+balance; the field kept its name) stays at 0 and the pool
 stays empty until this happens, and every `/draft` call fails
 `ERR_FUEL_UNAVAILABLE` (no proven fuel) until the keeper's first fan-out
 round confirms.

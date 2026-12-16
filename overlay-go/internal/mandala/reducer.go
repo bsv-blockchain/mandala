@@ -2,6 +2,7 @@ package mandala
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -97,8 +98,8 @@ func FoldAction(prev AssetAdminState, d AdminDetails, fc FoldContext) AssetAdmin
 			break
 		}
 		op := strings.ToLower(d.Outpoint)
-		if foldIsFrozen(s.FrozenOutpoints, op) {
-			break
+		if foldIsFrozen(s.FrozenOutpoints, op) || slices.ContainsFunc(s.EvictedOutpoints, func(e string) bool { return strings.ToLower(e) == op }) {
+			break // a re-freeze, or a freeze of an outpoint a reissue already evicted (S17)
 		}
 		ref := FrozenRef{Outpoint: op, Amount: zeroAmount()}
 		if fc.FrozenAmount != nil {

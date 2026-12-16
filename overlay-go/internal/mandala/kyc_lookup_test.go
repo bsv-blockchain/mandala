@@ -115,3 +115,19 @@ func TestKYCLookupTakesTheAuthorityOnSpendAndEviction(t *testing.T) {
 		t.Fatal("empty documentation")
 	}
 }
+
+// S18 review: the manager claims at admission, so an action never claims; after the registry
+// deploy's eviction released the claim, an action of the evicted chain moves nothing.
+func TestKYCLookupActionNeverClaims(t *testing.T) {
+	st, _, ctx := kycStore(t)
+	ls := NewKYCLookupService(st)
+	d := kycDeploy(t, "Mandala registry")
+	id := brc162.DeployTokenID(d.Txid, 0)
+	lkAdmit(t, ls, kycAction(t, d, 0, id, AdminDetails{Kind: "admitIdentity", IdentityKey: mandalatest.Holder.Identity}), KYCTopic, 0)
+	if _, ok, _ := st.KYCRegistryTokenID(ctx); ok {
+		t.Fatal("an action claimed the registry")
+	}
+	if ok, _ := st.KYCAdmitted(ctx, mandalatest.Holder.Identity); ok {
+		t.Fatal("an unclaimed chain's action was folded")
+	}
+}

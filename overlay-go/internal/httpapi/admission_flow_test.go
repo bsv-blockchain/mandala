@@ -310,7 +310,7 @@ func TestSubmit_ProvisionalWriteFailureIs503AndSkipsSubmit(t *testing.T) {
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503", resp.StatusCode)
 	}
-	if body := decodeJSON(t, resp); body["code"] != CodeUnavailable || body["description"] != "provisional admission record write failed: mongo down" {
+	if body := decodeJSON(t, resp); body["code"] != CodeUnavailable || body["description"] != "provisional admission record write failed" {
 		t.Fatalf("body = %v", body)
 	}
 	if stub.gotCtx != nil {
@@ -328,7 +328,7 @@ func TestSubmit_FinalizeWriteFailureIs503(t *testing.T) {
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503 rather than a σI the overlay has no record of", resp.StatusCode)
 	}
-	if body := decodeJSON(t, resp); body["description"] != "admission record write failed: mongo down" {
+	if body := decodeJSON(t, resp); body["description"] != "admission record write failed" {
 		t.Fatalf("body = %v", body)
 	}
 }
@@ -460,7 +460,7 @@ func TestSubmit_DupeGateRaceAnswersFromTheReReadProof(t *testing.T) {
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503", resp.StatusCode)
 	}
-	if body := decodeJSON(t, resp); body["code"] != CodeUnavailable || body["description"] != "applied-transaction lookup failed: mongo down" {
+	if body := decodeJSON(t, resp); body["code"] != CodeUnavailable || body["description"] != "applied-transaction lookup failed" {
 		t.Fatalf("body = %v", body)
 	}
 	if len(rec.recorded) != 0 {
@@ -478,7 +478,7 @@ func TestSubmit_ReplayFinalizeFailureIs503(t *testing.T) {
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503", resp.StatusCode)
 	}
-	if body := decodeJSON(t, resp); body["description"] != "admission record write failed: mongo down" {
+	if body := decodeJSON(t, resp); body["description"] != "admission record write failed" {
 		t.Fatalf("body = %v", body)
 	}
 }
@@ -536,7 +536,7 @@ func TestSubmit_RecordAndProofFaultsAre503(t *testing.T) {
 	stub := &stubSubmitter{}
 	app := newServer(stub, nil, nil, nil, WithAdmissionStore(&stubAdmissionStore{getErr: errors.New("mongo down")}, nil))
 	resp := doRequest(t, app, submitBeefReq(beef))
-	if body := decodeJSON(t, resp); resp.StatusCode != 503 || body["description"] != "admission record lookup failed: mongo down" {
+	if body := decodeJSON(t, resp); resp.StatusCode != 503 || body["description"] != "admission record lookup failed" {
 		t.Fatalf("record fault: %d %v", resp.StatusCode, body)
 	}
 	failing := func(context.Context, string) (map[string][]uint32, error) {
@@ -544,7 +544,7 @@ func TestSubmit_RecordAndProofFaultsAre503(t *testing.T) {
 	}
 	app = newServer(stub, nil, nil, nil, WithAdmissionStore(&stubAdmissionStore{}, failing))
 	resp = doRequest(t, app, submitBeefReq(beef))
-	if body := decodeJSON(t, resp); resp.StatusCode != 503 || body["description"] != "applied-transaction lookup failed: engine store down" {
+	if body := decodeJSON(t, resp); resp.StatusCode != 503 || body["description"] != "applied-transaction lookup failed" {
 		t.Fatalf("proof fault: %d %v", resp.StatusCode, body)
 	}
 	if stub.gotCtx != nil {
@@ -809,5 +809,35 @@ func TestAdmissionEndpoint_UsesNarrowedCORS(t *testing.T) {
 	resp := doRequest(t, app, req)
 	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "" {
 		t.Fatalf("Access-Control-Allow-Origin = %q, want it withheld from a non-console origin", got)
+	}
+}
+
+// S18 review P2-6: a refusal persisted before S11 with a code a Live refusal can carry may be a
+// poisoned child-before-parent verdict, so it is re-evaluated instead of replayed; one persisted
+// since (marked RefusedStateFree) replays.
+func TestSubmit_PreUpgradeLiveCapableRefusalIsReEvaluated(t *testing.T) {
+	beef, txid := submitBeef(t, 0x1b)
+	for _, c := range []struct {
+		code      string
+		stateFree bool
+		replay    bool
+	}{
+		{CodeConservation, false, false},
+		{CodeAuthority, false, false},
+		{CodeShape, false, false},
+		{CodeLinkage, false, true},
+		{CodeConservation, true, true},
+		{CodeShape, true, true},
+	} {
+		rec := &stubAdmissionStore{record: &mandala.AdmissionRecord{
+			Txid: txid, RefusedCode: c.code, RefusedDescription: "r", RefusedPayloadHash: emptyPayloadHash(), RefusedTopic: testTopicA,
+			RefusedStateFree: c.stateFree,
+		}}
+		stub := &stubSubmitter{steak: overlay.Steak{testTopicA: {OutputsToAdmit: []uint32{0}}}}
+		app := newServer(stub, nil, nil, nil, WithAdmissionSigner(testSigner(t)), WithAdmissionStore(rec, proofOf(nil)))
+		resp := doRequest(t, app, submitBeefReq(beef))
+		if replayed := resp.StatusCode == http.StatusBadRequest && stub.gotCtx == nil; replayed != c.replay {
+			t.Fatalf("%s stateFree=%v: status %d, reached Submit %v; want replay=%v", c.code, c.stateFree, resp.StatusCode, stub.gotCtx != nil, c.replay)
+		}
 	}
 }

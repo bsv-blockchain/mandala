@@ -23,6 +23,34 @@ manager. The lookup service is the single writer; the topic manager only reads.
 An action takes effect for transfers submitted **after** the admin tx is
 admitted and indexed (one-submit enforcement lag — see §7).
 
+**One holder per token.** A token's authority stays with the identity that
+deployed it: every authority input and output of a token must be owned by the
+same key, and a transaction creates at most one authority output per token.
+Another key in `MANDALA_ISSUER_KEYS` cannot act on the token, and the authority
+cannot be handed to another key. The KYC registry chain follows the same rule.
+
+**Key rotation is not supported.** There is no action that moves a token's (or
+the registry's) authority to a new key. Adding a key to `MANDALA_ISSUER_KEYS`
+lets it deploy new tokens; it never gains authority over existing ones.
+
+**If an issuer key is compromised**, this is what is actually possible:
+- Removing the key from `MANDALA_ISSUER_KEYS` (and restarting) refuses every
+  spend of its authorities (`ERR_UNTRUSTED`) and every new deploy by it. The
+  attacker can no longer issue, but nobody can act on that key's tokens or
+  registry again: no issue, redeem, pause, freeze, block or reissue.
+- The asset state last folded stays in force. Holders keep transferring under
+  it; a token paused before the removal stays paused for good.
+- If you still control the key, an admin action submitted before the removal
+  (for example `pause`) is the last one. The attacker can race it with their own
+  action on the same authority; whichever is admitted first wins and the other
+  is refused `ERR_INPUT_SPENT`.
+- No other trusted key can take over. Replacing a token means deploying a new
+  one with a new key and moving holders across off-chain.
+- The registry cannot be redeployed while its deploy is admitted. The repair is
+  manual: with the overlay stopped, delete the `registryTokenId` document and the
+  identity rows in `mandalaRegistry`, then deploy a new registry with a trusted
+  key and re-admit the members.
+
 ---
 
 ## 2. Admin controls
@@ -106,7 +134,9 @@ spends a frozen outpoint as an input is rejected — **for all tx types**, inclu
 issuer `recover` and `redeem`. This is intentional: the only valid resolutions
 for a frozen coin are `unfreezeOutput` (restore normal access) or `reissue`
 (evict the frozen coin and mint a replacement). Attempting to spend a frozen coin
-via recover/redeem is blocked.
+via recover/redeem is blocked. A `freezeOutput` of an outpoint a reissue already
+evicted is refused (`ERR_SHAPE`, not persisted), so a reissued coin cannot be
+frozen and reissued a second time.
 
 **Holder experience.** The holder's `AssetAccount` view shows an alert banner
 ("$X.XX of your balance has been frozen") computed by intersecting their wallet
@@ -121,8 +151,9 @@ permanently unspendable via this overlay) and mints an equal-amount FT output to
 the specified recipient identity key. Sends the minted tokens to the recipient
 via the message box.
 
-**What the overlay enforces.** Three guards in addition to the base gates:
-(a) `details.outpoint` must be in `frozenOutpoints`; (b) `details.amount` must
+**What the overlay enforces.** Three guards in addition to the base gates and
+the rule that an outpoint is reissued at most once (a target already in
+`evictedOutpoints` is refused): (a) `details.outpoint` must be in `frozenOutpoints`; (b) `details.amount` must
 equal the stored `FrozenRef.amount` (recorded at freeze time); (c) the reissue tx
 must have zero FT inputs of this asset (`in == 0`), preventing inflation via
 minting on top of moved inputs. The `+amount` authorized issuance satisfies the

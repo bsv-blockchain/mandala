@@ -160,7 +160,9 @@ func arcIngestHandler(h MerkleProofHandler, callbackToken string, queue Eviction
 			return errorResponse(c, fiber.StatusBadRequest, "invalid merklePath: "+err.Error())
 		}
 		if err := h.HandleNewMerkleProof(c.UserContext(), txid, proof); err != nil {
-			return errorResponse(c, fiber.StatusBadRequest, err.Error())
+			// A store fault or a chain tracker that does not know the block yet: retryable, so Arcade re-delivers
+			// instead of dropping the proof. The cause is logged, never sent (S19).
+			return errorResponse(c, fiber.StatusServiceUnavailable, logCause(c, "failed to apply merkle proof", err))
 		}
 
 		return c.Status(fiber.StatusOK).JSON(fiber.Map{

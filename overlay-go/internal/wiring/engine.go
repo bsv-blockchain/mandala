@@ -18,7 +18,6 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/sirdeggen/mandala/overlay-go/internal/arcade"
 	"github.com/sirdeggen/mandala/overlay-go/internal/enginestore"
@@ -55,6 +54,7 @@ type Config struct {
 	// EvictionSettleDelay is the least time between the two REJECTED reads of Arcade an eviction needs
 	// (EVICTION_SETTLE_DELAY; 0 means DefaultEvictionWorkerConfig's 10 minutes).
 	EvictionSettleDelay time.Duration
+	RetentionDepth      uint32 // ENGINE_RETENTION_DEPTH (ParseRetentionDepth); 0 = retention off
 }
 
 // App is the wired application: the engine, the Mandala stores, the registrar, the locks and the host seams httpapi
@@ -77,6 +77,8 @@ type App struct {
 	OwnerIndex *OwnerIndexMaintenance
 	// Sanctions is the SANCTIONS_LIST_FILE screen (nil when none is configured); it answers a readiness check.
 	Sanctions *SanctionsList
+	// Retention prunes settled spent engine outputs on an interval; nil when ENGINE_RETENTION_DEPTH is off.
+	Retention *Retention
 
 	ArcadeEnabled       bool
 	ArcadeCallbackToken string
@@ -188,7 +190,7 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		screening, sanctions = list, list
 	}
 
-	client, err := mongo.Connect(options.Client().ApplyURI(cfg.MongoURL))
+	client, err := mongo.Connect(mongoClientOptions(cfg.MongoURL))
 	if err != nil {
 		return nil, fmt.Errorf("wiring: mongo connect: %w", err)
 	}
@@ -294,6 +296,7 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 				Exclusive: func(ctx context.Context, _ string, fn func(context.Context) error) error { return exclusive(ctx, fn) }})
 		},
 		RebuildBalances: store.RebuildBalances,
+		RebuildSupply:   store.RebuildSupplyIn,
 	})
 	evictD := evictDeps{es: es, store: store, locks: locks, tracker: tracker}
 	evict := evictTx(evictD)
@@ -331,17 +334,26 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		IssuerKeys:                cfg.IssuerKeys,
 		AdminNonces:               adminNonces,
 	}
+	if cfg.RetentionDepth > 0 {
+		if err := es.EnsureRetentionIndex(ctx); err != nil {
+			return fail(err)
+		}
+		app.Retention = NewRetention(cfg.RetentionDepth, tracker.CurrentHeight, func(ctx context.Context, horizon uint32) (int, error) {
+			return es.PruneSettled(ctx, horizon, tracker.IsValidRootForHeight)
+		}, log.Printf)
+	}
 	return app, nil
 }
 
-// Start runs the boot union (TT §6.2.1) and the registry's boot repair (D-21), marks every token with admin history
-// pending, and starts the owner-index maintenance in the background: its first run (refold, sweep, balances,
-// reconcile; O(history) and O(outputs)) begins at once, and the 30-minute interval follows; with Arcade, the eviction
-// worker starts too. It returns without waiting for that run (finding P2): the caller listens at once, readiness reads
-// degraded until the run ends, and a submit naming a pending token, or a read of it (httpapi.WithTokenPending), gets a
-// retryable 503 until that token's refold has run. What Start does before it returns is a read of the registry, the
-// journal topics, the metadata and the history's token ids, so a known token never answers unknown-topic (Review
-// Focus 4). A fault in any of those fails boot; an owner-index fault only degrades readiness.
+// Start runs the boot union (TT §6.2.1) and the registry's boot repair (D-21), builds the supply counters if the store
+// has none (mandala.Store.EnsureSupplyCounters), marks every token with admin history pending, and starts the
+// owner-index maintenance in the background: its first run (refold, sweep, balances, supply, reconcile; O(history) and
+// O(outputs)) begins at once, and the 30-minute interval follows; with Arcade, the eviction worker starts too. It
+// returns without waiting for that run (finding P2): the caller listens at once, readiness reads degraded until the run
+// ends, and a submit naming a pending token, or a read of it (httpapi.WithTokenPending), gets a retryable 503 until that
+// token's refold has run. What Start does before it returns is a read of the registry, the journal topics, the
+// metadata and the history's token ids, plus the supply-counter build, so a known token never answers unknown-topic
+// (Review Focus 4). A fault in any of those fails boot; an owner-index fault only degrades readiness.
 func (a *App) Start(ctx context.Context) error {
 	if _, err := a.Tokens.Boot(ctx, a.Store.AllRegistryTokenIDs, journalTokenIDs(a.Store)); err != nil {
 		return fmt.Errorf("wiring: start: %w", err)
@@ -353,6 +365,13 @@ func (a *App) Start(ctx context.Context) error {
 	if len(restored) > 0 {
 		log.Printf("wiring: restored %d lost token registry record(s): %v", len(restored), restored)
 	}
+	// A store written before the supply counter gets it built from the rows, here, before the caller listens: no submit
+	// can run yet.
+	if built, err := a.Store.EnsureSupplyCounters(ctx); err != nil {
+		return fmt.Errorf("wiring: start: build the supply counters: %w", err)
+	} else if built {
+		log.Printf("wiring: built the token supply counters from the value rows")
+	}
 	withHistory, err := a.Store.TokenIDsWithHistory(ctx)
 	if err != nil {
 		return fmt.Errorf("wiring: start: tokens with admin history: %w", err)
@@ -361,6 +380,9 @@ func (a *App) Start(ctx context.Context) error {
 	a.OwnerIndex.Start(OwnerIndexInterval)
 	if a.Evictions != nil {
 		a.Evictions.Start(EvictionCheckInterval)
+	}
+	if a.Retention != nil {
+		a.Retention.Start(RetentionInterval)
 	}
 	return nil
 }
@@ -389,14 +411,17 @@ func (g *SubmitGate) Enter(ctx context.Context, topics []string) (release func()
 	return g.locks.Shared(ctx, topics)
 }
 
-// Close stops the owner-index maintenance (cancelling a run in flight and waiting for it to end) and the eviction
-// worker. It never disconnects Mongo; the caller owns the client.
+// Close stops the owner-index maintenance (cancelling a run in flight and waiting for it to end), the eviction
+// worker and the retention interval. It never disconnects Mongo; the caller owns the client.
 func (a *App) Close() {
 	if a.OwnerIndex != nil {
 		a.OwnerIndex.Close()
 	}
 	if a.Evictions != nil {
 		a.Evictions.Stop()
+	}
+	if a.Retention != nil {
+		a.Retention.Stop()
 	}
 }
 
@@ -417,18 +442,12 @@ func tokenTopicFactory(deps mandala.TokenTopicDeps, v *mandala.Verifier, store *
 	}
 }
 
-// findRawTxs adapts enginestore.Store.RawTxHexByTxid to the batch shape activity uses; missing txids are absent.
+// findRawTxs is enginestore.Store.RawTxHexesByTxid: one single-document read per txid; missing txids are absent.
 func findRawTxs(es *enginestore.Store) func(context.Context, []string) (map[string]string, error) {
 	return func(ctx context.Context, txids []string) (map[string]string, error) {
-		out := make(map[string]string, len(txids))
-		for _, txid := range txids {
-			hexStr, ok, err := es.RawTxHexByTxid(ctx, txid)
-			if err != nil {
-				return nil, fmt.Errorf("wiring: raw tx %s: %w", txid, err)
-			}
-			if ok {
-				out[txid] = hexStr
-			}
+		out, err := es.RawTxHexesByTxid(ctx, txids)
+		if err != nil {
+			return nil, fmt.Errorf("wiring: raw txs: %w", err)
 		}
 		return out, nil
 	}

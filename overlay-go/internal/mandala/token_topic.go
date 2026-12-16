@@ -98,11 +98,17 @@ func (m *TokenTopicManager) identify(ctx context.Context, beef *transaction.Beef
 	if tx == nil {
 		return fail(fmt.Errorf("%s: transaction %s not found in beef", m.topic, txid))
 	}
+	if err := requireUnminedSubject(tx); err != nil {
+		return fail(err)
+	}
 	txidHex := txid.String()
 	if journal && m.deps.Spends != nil {
 		if err := requireUnspent(ctx, m.deps.Spends, m.topic, tx, txidHex, previousCoins); err != nil {
 			return fail(err)
 		}
+	}
+	if err := RequireDistinctInputs(tx); err != nil {
+		return fail(err)
 	}
 	env, err := DecodeEnvelope(OffChainValuesFrom(ctx))
 	if err != nil {
@@ -162,6 +168,19 @@ func (m *TokenTopicManager) identify(ctx context.Context, beef *transaction.Beef
 	}, nil
 }
 
+// requireUnminedSubject refuses a subject transaction that carries a merkle path (audit finding 1).
+// go-sdk's spv.Verify skips a transaction's input script checks when its merkle path verifies, and
+// in scripts-only mode the chain tracker accepts every root — so a merkle path smuggled in on a
+// submitted transaction would let anyone spend any coin with an invalid signature. A wallet submits
+// an unmined transaction; a mined one reaches the node through merkle-proof ingestion, never this
+// admission path. Ancestry transactions may still carry merkle paths; only the subject is judged.
+func requireUnminedSubject(tx *transaction.Transaction) error {
+	if tx != nil && tx.MerklePath != nil {
+		return rSubjectMerklePath()
+	}
+	return nil
+}
+
 // requireUnspent is the conflicting-spend guard (D-6), shared by every token topic and tm_mandala_kyc
 // (V-17): a previous coin of topic already marked spent by another transaction refuses; the
 // transaction's own mark (an idempotent resubmit) does not.
@@ -183,6 +202,25 @@ func requireUnspent(ctx context.Context, spends SpendChecker, topic string, tx *
 			continue
 		}
 		return rInputSpent(fmt.Sprintf("%s.%d", src, in.SourceTxOutIndex), spender)
+	}
+	return nil
+}
+
+// RequireDistinctInputs refuses a transaction that names one outpoint at two input indexes:
+// layer A de-duplicates input indexes, not outpoints, so the ledger would count its value twice.
+// A property of the bytes alone, so the refusal is final.
+func RequireDistinctInputs(tx *transaction.Transaction) error {
+	seen := make(map[string]bool, len(tx.Inputs))
+	for i, in := range tx.Inputs {
+		src := spendSourceTxid(in)
+		if src == "" {
+			continue
+		}
+		op := fmt.Sprintf("%s.%d", src, in.SourceTxOutIndex)
+		if seen[op] {
+			return rDuplicateInput(uint32(i), op)
+		}
+		seen[op] = true
 	}
 	return nil
 }

@@ -413,6 +413,7 @@ func TestE2ERestartReRegistersFromTheBootUnion(t *testing.T) {
 	first.stop()
 
 	second := e2eBoot(t, e2eNode, nil, false)
+	<-second.app.OwnerIndex.FirstRun() // until its first refold after the restart, B's submits answer a retryable 503
 	want := []string{depA.Txid + "_0", depB.Txid + "_0"}
 	sort.Strings(want)
 	if got := second.app.Tokens.Registered(); !slices.Equal(got, want) {

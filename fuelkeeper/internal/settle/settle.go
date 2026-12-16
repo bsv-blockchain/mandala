@@ -1,6 +1,19 @@
-// Package settle credits the issuer's fee outputs (spec §4.6, POST /settle):
-// every fuel pair a consumed transaction spent is internalized into the
-// keeper wallet's token basket, then its reservation row is marked settled.
+// Package settle credits the fee outputs (spec §4.6, POST /settle): every
+// fuel pair a consumed transaction spent is internalized into the keeper's
+// fuel wallet's token basket, then its reservation row is marked settled.
+//
+// The fee outputs belong to the fuel key, not to the issuer. Each fee output
+// is locked to a BRC-42 key derived from the deriving wallet's PRIVATE key
+// and the requester's public key, and internalizing it needs that same
+// wallet, so a keeper that holds only the issuer's public key cannot credit
+// the issuer directly. Moving the collected fees to the issuer is a
+// separate step.
+//
+// Nothing is credited for a transaction the overlay has not admitted: before
+// internalizing, the settler asks the overlay's admission record (the same
+// lookup sweeper rule 4 uses) and credits only on a 200. A verdict on the tx
+// is a *NotAdmittedError (ErrNotAdmitted), final for an eviction or a final
+// refusal; an answer that says nothing about the tx is ErrAdmissionLookup.
 //
 // Settle is idempotent. A repeat re-internalizes (the toolbox merges a known
 // tx) and leaves already-settled rows as they are; an unknown txid is a
@@ -20,6 +33,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"regexp"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -46,17 +60,60 @@ func invalid(format string, a ...any) error {
 	return fmt.Errorf("%w: %s", ErrInvalid, fmt.Sprintf(format, a...))
 }
 
+// ErrNotAdmitted is what every *NotAdmittedError matches: a refusal to settle
+// a transaction the overlay has not admitted (no admission on record,
+// evicted, finally refused), or that it could not be asked about because no
+// overlay is configured. Nothing was credited.
+var ErrNotAdmitted = errors.New("settle: transaction not admitted by the overlay")
+
+// NotAdmittedError is the overlay's verdict that txid is not admitted.
+// Status is the overlay's HTTP status (0: no overlay configured). Final is
+// set when the answer cannot change without an operator: an eviction (410),
+// a final refusal (400 with retryable false), or no overlay configured. A
+// 404 (no record yet) or a non-final 400 may still turn into an admission.
+type NotAdmittedError struct {
+	Txid   string
+	Status int
+	Final  bool
+}
+
+func (e *NotAdmittedError) Error() string {
+	if e.Status == 0 {
+		return fmt.Sprintf("%s: no overlay configured to confirm %s (FK_OVERLAY_URL)", ErrNotAdmitted, e.Txid)
+	}
+	return fmt.Sprintf("%s: overlay admission lookup for %s answered HTTP %d", ErrNotAdmitted, e.Txid, e.Status)
+}
+
+// Is makes every NotAdmittedError match ErrNotAdmitted.
+func (e *NotAdmittedError) Is(target error) bool { return target == ErrNotAdmitted }
+
+// ErrAdmissionLookup wraps an admission lookup that gave no verdict on the
+// tx: a transport failure, the overlay refusing the keeper's admin token
+// (401/403), an overlay error (5xx) or any other status. Transient for the
+// caller, and an operator problem when it persists.
+var ErrAdmissionLookup = errors.New("settle: overlay admission lookup failed")
+
+// AdmissionChecker is the overlay admission lookup /settle needs (the
+// sweeper's overlay client, GET /admin/admission/{txid}): the HTTP status,
+// and err when no usable answer arrived.
+type AdmissionChecker interface {
+	AdmissionStatus(ctx context.Context, txid string) (code int, finalReject bool, err error)
+}
+
 // Settler runs §4.6. Safe for concurrent use: two settles of one txid both
 // internalize (the toolbox merges) and the row CAS converges. settled_at is
 // stamped by the store's own clock.
 type Settler struct {
-	st  *store.Store
-	src fuel.Source
+	st        *store.Store
+	src       fuel.Source
+	admission AdmissionChecker
 }
 
-// New returns a Settler.
-func New(st *store.Store, src fuel.Source) *Settler {
-	return &Settler{st: st, src: src}
+// New returns a Settler. With a nil admission checker (no overlay
+// configured) every settle of a known txid is refused with a final
+// NotAdmittedError.
+func New(st *store.Store, src fuel.Source, admission AdmissionChecker) *Settler {
+	return &Settler{st: st, src: src, admission: admission}
 }
 
 // plan is one row's resolved internalize target.
@@ -98,13 +155,19 @@ func (s *Settler) Settle(ctx context.Context, txid string, beefBytes []byte) (in
 		}
 		plans = append(plans, plan{row: r, vout: vout})
 	}
+	if len(plans) == 0 {
+		return 0, nil
+	}
+	if err := s.checkAdmitted(ctx, txid); err != nil {
+		return 0, err
+	}
 
 	n := 0
 	for _, p := range plans {
 		r := p.row
 		// The fee output is a BRC-207 `p color` output the requester derived
-		// for the issuer, so the issuer wallet keeps it the way a BRC-207
-		// wallet keeps any received value output: in the per-asset basket,
+		// for the keeper's fuel wallet, so that wallet keeps it the way a
+		// BRC-207 wallet keeps any received value output: in the per-asset basket,
 		// with the plain custody receipt as customInstructions.
 		basket, err := token.ColorBasket(r.AssetID)
 		if err != nil {
@@ -150,6 +213,34 @@ func (s *Settler) Settle(ctx context.Context, txid string, beefBytes []byte) (in
 		n++
 	}
 	return n, nil
+}
+
+// checkAdmitted asks the overlay whether it admitted txid. Only a 200 lets
+// the fee be credited: a fee output of a transaction the overlay never
+// admitted (or evicted) may never be mined, and the BEEF the caller sent is
+// otherwise taken on trust. 404, 400 and 410 are verdicts on the tx
+// (*NotAdmittedError); every other answer, and a failed lookup, is
+// ErrAdmissionLookup.
+func (s *Settler) checkAdmitted(ctx context.Context, txid string) error {
+	if s.admission == nil {
+		return &NotAdmittedError{Txid: txid, Final: true}
+	}
+	code, final, err := s.admission.AdmissionStatus(ctx, txid)
+	if err != nil {
+		return fmt.Errorf("%w for %s: %w", ErrAdmissionLookup, txid, err)
+	}
+	switch code {
+	case http.StatusOK:
+		return nil
+	case http.StatusNotFound:
+		return &NotAdmittedError{Txid: txid, Status: code}
+	case http.StatusBadRequest:
+		return &NotAdmittedError{Txid: txid, Status: code, Final: final}
+	case http.StatusGone:
+		return &NotAdmittedError{Txid: txid, Status: code, Final: true}
+	default:
+		return fmt.Errorf("%w for %s: overlay answered HTTP %d", ErrAdmissionLookup, txid, code)
+	}
 }
 
 // atomicBeef returns AtomicBEEF bytes whose subject is txid, and the subject

@@ -260,6 +260,10 @@ func TestLoadConfigSanctions(t *testing.T) {
 			vars["NETWORK"] = tc.network
 			vars["SANCTIONS_LIST_FILE"] = tc.file
 			vars["SANCTIONS_DISABLED"] = tc.disabled
+			if tc.network == "main" { // main also requires Arcade and its callback token (S5), checked before the list
+				vars["ARCADE_URL"] = "https://arcade.example"
+				vars["ARCADE_CALLBACK_TOKEN"] = strings.Repeat("t", 32)
+			}
 			cfg, err := loadConfig(envMap(vars))
 			if tc.err != "" {
 				if err == nil || err.Error() != tc.err {
@@ -320,10 +324,11 @@ func TestRunBootsBeforeItListensAndClosesAfterShutdown(t *testing.T) {
 		"loadConfig(os.Getenv)",
 		`parsePort(os.Getenv("PORT"))`,
 		"checkKeySplit(",
+		"httpapi.LimitsFromEnv(os.Getenv)",
 		"wiring.Build(",
 		"app.Start(",
 		"len(app.Tokens.Registered())",
-		"httpapi.New(app)",
+		"httpapi.New(app, httpapi.WithLimits(limits))",
 		`fiberApp.Listen(":" + port)`,
 		"fiberApp.ShutdownWithContext(",
 		"stop(shutdownCtx)",
@@ -481,5 +486,71 @@ func TestCheckKeySplit(t *testing.T) {
 	}
 	if warn, _ := checkKeySplit("test", "SERVER_PRIVATE_KEY_FILE", gPriv, []string{keyG}); !strings.Contains(warn, "(SERVER_PRIVATE_KEY_FILE)") {
 		t.Fatalf("shared key from file on test: warn %q, want it to name SERVER_PRIVATE_KEY_FILE", warn)
+	}
+}
+
+// P5: ENGINE_RETENTION_DEPTH is opt-in (blank or 0 = off), at least wiring.MinRetentionDepth, and needs ARCADE_URL:
+// the depth is counted from Chaintracks' tip.
+func TestLoadConfigEngineRetentionDepth(t *testing.T) {
+	for _, c := range []struct {
+		depth, arcade string
+		want          uint32
+		wantErr       bool
+	}{
+		{"", "", 0, false},
+		{"0", "", 0, false},
+		{"1000", "https://arcade.example", 1000, false},
+		{"1000", "", 0, true},
+		{"99", "https://arcade.example", 0, true},
+		{"-5", "https://arcade.example", 0, true},
+		{"1e3", "https://arcade.example", 0, true},
+		{"01000", "https://arcade.example", 0, true},
+	} {
+		vars := requiredEnv()
+		vars["ENGINE_RETENTION_DEPTH"] = c.depth
+		vars["ARCADE_URL"] = c.arcade
+		cfg, err := loadConfig(envMap(vars))
+		if (err != nil) != c.wantErr || (err == nil && cfg.RetentionDepth != c.want) {
+			t.Fatalf("depth %q arcade %q: RetentionDepth=%d err=%v", c.depth, c.arcade, cfg.RetentionDepth, err)
+		}
+	}
+}
+
+// S5: on main the overlay refuses to boot without Arcade (the scripts-only tracker accepts every merkle root and
+// nothing is broadcast); with Arcade, a callback token is either unset (today: /arc-ingest unmounted, one log line)
+// or at least 32 bytes.
+func TestLoadConfigArcadeRules(t *testing.T) {
+	token32 := strings.Repeat("t", 32)
+	for _, c := range []struct {
+		name, network, arcade, token, wantErr string
+	}{
+		{"main without Arcade", "main", "", "", "NETWORK=main requires ARCADE_URL: without Arcade every merkle root is accepted and nothing is broadcast"},
+		{"main without Arcade, token set", "main", "", token32, "NETWORK=main requires ARCADE_URL: without Arcade every merkle root is accepted and nothing is broadcast"},
+		{"main with Arcade and a 32-byte token", "main", "https://arcade.example", token32, ""},
+		{"main with Arcade, token unset", "main", "https://arcade.example", "", "NETWORK=main requires ARCADE_CALLBACK_TOKEN (at least 32 bytes): without it /arc-ingest is not mounted, so proofs are never ingested and terminal transactions never evicted"},
+		{"test without Arcade", "test", "", "", ""},
+		{"short token with Arcade", "test", "https://arcade.example", strings.Repeat("t", 31), "ARCADE_CALLBACK_TOKEN must be at least 32 bytes, got 31"},
+		{"short token on main", "main", "https://arcade.example", "short", "ARCADE_CALLBACK_TOKEN must be at least 32 bytes, got 5"},
+		{"short token without Arcade is unused", "test", "", "short", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			vars := requiredEnv()
+			vars["NETWORK"] = c.network
+			vars["ARCADE_URL"] = c.arcade
+			vars["ARCADE_CALLBACK_TOKEN"] = c.token
+			if c.network == "main" { // main also requires a sanctions list or the explicit opt-out, checked after Arcade
+				vars["SANCTIONS_DISABLED"] = "true"
+			}
+			_, err := loadConfig(envMap(vars))
+			if c.wantErr == "" {
+				if err != nil {
+					t.Fatalf("err = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || err.Error() != c.wantErr {
+				t.Fatalf("err = %v, want %q", err, c.wantErr)
+			}
+		})
 	}
 }

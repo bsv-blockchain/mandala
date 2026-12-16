@@ -19,7 +19,8 @@ type AdminStore interface {
 	ListKYC(ctx context.Context) ([]mandala.KYCRow, error)
 	GetAssetState(ctx context.Context, tokenID string) (mandala.AssetAdminState, error)
 	GetTokenRow(ctx context.Context, txid string, vout uint32) (*mandala.TokenRecord, error)
-	FindAdminHistory(ctx context.Context, tokenID string, limit, skip int64) ([]mandala.AdminHistoryEntry, error)
+	EachAdminHistory(ctx context.Context, tokenID string, fn func(mandala.AdminHistoryEntry) error) error
+	SummarizeAdminHistory(ctx context.Context, tokenID string) (mandala.AdminHistorySummary, error)
 	PageAdminHistoryNewestFirst(ctx context.Context, tokenID string, limit, offset int64) ([]mandala.AdminHistoryEntry, error)
 	ListAuthorities(ctx context.Context, topic, tokenID string) ([]mandala.AuthorityRecord, error)
 	ListRegistryRecords(ctx context.Context, limit, skip int64) ([]mandala.TokenRegistryRecord, error)
@@ -91,7 +92,7 @@ func admissionHandler(rec AdmissionRecorder, proof AppliedAdmissionProof, signer
 		if rec != nil {
 			record, err := rec.GetAdmission(ctx, txid)
 			if err != nil {
-				return verdictResponse(c, verdictUnavailable, "admission record lookup failed: "+err.Error(), "")
+				return verdictResponse(c, verdictUnavailable, logCause(c, "admission record lookup failed", err), "")
 			}
 			switch {
 			case record == nil:
@@ -108,7 +109,7 @@ func admissionHandler(rec AdmissionRecorder, proof AppliedAdmissionProof, signer
 		if proof != nil {
 			applied, err := proof(ctx, txid)
 			if err != nil {
-				return verdictResponse(c, verdictUnavailable, "applied-transaction lookup failed: "+err.Error(), "")
+				return verdictResponse(c, verdictUnavailable, logCause(c, "applied-transaction lookup failed", err), "")
 			}
 			adm := map[string]mandala.TopicAdmission{}
 			for topic, outs := range applied {
@@ -182,7 +183,8 @@ func beefWhereHandler(where OutputBeefWhereFunc, accept func(topic string) bool,
 	}
 }
 
-// adminErrorResponse mirrors overlay/src/index.ts's 500 {"error": String(e)}.
+// adminErrorResponse keeps overlay/src/index.ts's 500 {"error": string} shape, with a fixed string: the cause is
+// logged, never echoed (S19).
 func adminErrorResponse(c *fiber.Ctx, err error) error {
-	return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+	return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": logCause(c, "internal error", err)})
 }

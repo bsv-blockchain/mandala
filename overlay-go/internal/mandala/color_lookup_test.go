@@ -18,6 +18,8 @@ type memAdmissions struct {
 	recs  map[string]*AdmissionRecord
 	calls map[string]int
 	fail  error
+
+	batches int // LiveAdmissions calls
 }
 
 var _ AdmissionReader = (*memAdmissions)(nil)
@@ -38,6 +40,27 @@ func (m *memAdmissions) GetAdmission(_ context.Context, txid string) (*Admission
 	}
 	cp := *r
 	return &cp, nil
+}
+
+// LiveAdmissions mirrors Store.LiveAdmissions; it counts each asked txid in calls too.
+func (m *memAdmissions) LiveAdmissions(_ context.Context, txids []string) (map[string]bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.batches++
+	if m.calls == nil {
+		m.calls = map[string]int{}
+	}
+	if m.fail != nil {
+		return nil, m.fail
+	}
+	out := map[string]bool{}
+	for _, txid := range txids {
+		m.calls[txid]++
+		if r, ok := m.recs[txid]; ok {
+			out[txid] = r.EvictedAt == ""
+		}
+	}
+	return out, nil
 }
 
 func TestColorQueryValidation(t *testing.T) { // Review Focus 3 (validation half)
@@ -205,5 +228,24 @@ func TestTokenLookupColorBranch(t *testing.T) {
 	f.eng.fail = errStoreDown
 	if _, err := ask(`{"type":"color-spendability",` + base + `}`); !errors.Is(err, ErrLookupUnavailable) {
 		t.Fatalf("engine fault through Lookup = %v", err)
+	}
+}
+
+// P8: one color-* answer is one engine read, one admission read and one asset-state read of the asked outpoints'
+// entries, however many outpoints it asks about.
+func TestColorAnswerBatchesItsReads(t *testing.T) {
+	f := newColorFixture()
+	got, err := f.answer(t, ColorSpendability, f.all)
+	if err != nil || !sameJSON(got, []Outpoint{f.A2, f.A}) {
+		t.Fatalf("spendability = %+v, %v (want A2, A)", got, err)
+	}
+	if f.eng.batchCalls != 1 || f.eng.stateCalls != 0 {
+		t.Fatalf("engine reads: %d batched, %d single; want 1 and 0", f.eng.batchCalls, f.eng.stateCalls)
+	}
+	if f.adm.batches != 1 {
+		t.Fatalf("admission reads: %d batches, want 1", f.adm.batches)
+	}
+	if f.st.fullStateReads != 0 || len(f.st.stateReadsFor) != 1 {
+		t.Fatalf("asset state reads: %d whole, %v targeted; want 0 and one", f.st.fullStateReads, f.st.stateReadsFor)
 	}
 }
