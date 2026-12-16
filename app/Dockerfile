@@ -1,6 +1,6 @@
 # Build context is the repo root (app depends on ../lib via file:../lib).
 #   docker build -f app/Dockerfile --build-arg VITE_OVERLAY_URL=... .
-FROM node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS build
+FROM node:26-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS build
 WORKDIR /src
 
 # Install lib deps without running its `prepare` build (sources not copied yet).
