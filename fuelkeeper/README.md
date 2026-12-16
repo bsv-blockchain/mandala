@@ -242,6 +242,9 @@ NetworkPolicy), and keep `FK_API_PORT` reachable only from the overlay pods.
 With `request_price: 0`, any BRC-103 identity that reaches the storage port
 can register a user and use it as free wallet storage.
 
+overlay-go's writer lease does not cover the keeper: scaling the overlay to
+several replicas leaves this at one.
+
 ## Test
 
 ```
