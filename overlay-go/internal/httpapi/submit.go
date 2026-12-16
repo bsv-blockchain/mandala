@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
@@ -74,6 +75,31 @@ const (
 // budget of its own.
 func phaseContext(ctx context.Context, budget time.Duration) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), budget)
+}
+
+// enginePhaseContext is phaseContext on arcade.EngineBudget that also ends with the writer tenure the request was
+// admitted under: the request's own deadline never cuts the engine, the end of the tenure does (a writer that lost the
+// lease stops writing).
+func enginePhaseContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	ectx, cancel := phaseContext(ctx, arcade.EngineBudget)
+	t, ok := ctx.Value(tenureKey{}).(WriterTenure)
+	if !ok || t == nil {
+		return ectx, cancel
+	}
+	stop := make(chan struct{})
+	go func() {
+		select {
+		case <-t.Done():
+			cancel()
+		case <-stop:
+		case <-ectx.Done():
+		}
+	}()
+	var once sync.Once
+	return ectx, func() {
+		once.Do(func() { close(stop) })
+		cancel()
+	}
 }
 
 // checkScriptRules is step 5's rule check (a variable so a test can reach the non-rule error branch).
@@ -158,14 +184,14 @@ func submitHandler(d submitDeps) fiber.Handler {
 		}
 
 		// 8. The engine, only while the writer tenure that admitted the request still holds (the fence re-check). It
-		// runs on arcade.EngineBudget, detached from the request (and so from the end of the tenure, which cancels the
-		// request): no deadline cuts mark-spent, broadcast and commit in the middle. Steps 9 and 10 get
+		// runs on arcade.EngineBudget, detached from the request's deadline, so no deadline cuts mark-spent, broadcast
+		// and commit in the middle; the end of the tenure still cancels it (enginePhaseContext). Steps 9 and 10 get
 		// postEngineBudget after it, so a slow engine call never leaves the compensation or the final record write an
 		// expired context. The tenure travels as a ctx value, so the fence still reads it on the detached contexts.
 		if !writerFenceHolds(ctx) {
 			return notWriter(c)
 		}
-		ectx, cancelEngine := phaseContext(ctx, arcade.EngineBudget)
+		ectx, cancelEngine := enginePhaseContext(ctx)
 		steak, err := d.submitter.Submit(ectx, overlay.TaggedBEEF{Beef: beef, Topics: topics, OffChainValues: offChain}, engine.SubmitModeCurrent, nil)
 		cancelEngine()
 		ctx, cancelAfter := phaseContext(ctx, postEngineBudget)

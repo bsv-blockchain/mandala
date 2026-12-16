@@ -282,11 +282,12 @@ func TestArcIngest_LostFenceAnswers503(t *testing.T) {
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("a cancelled proof: %d, want 503", resp.StatusCode)
 	}
-	// a real refusal on a valid tenure stays a 400
+	// any other handler error on a valid tenure is a retryable 503 (#45: a store fault or a block the chain tracker
+	// does not know yet), so Arcade re-delivers; it is not the notWriter answer
 	merkle = &stubMerkleProofHandler{err: errors.New("bad proof")}
 	resp = post(newServer(&stubSubmitter{}, &stubLookuper{}, nil, nil, WithWriterLease(fakeLease{tenure: newFakeTenure(1 << 20)}), WithArcade(merkle, "tok", nil)))
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("a bad proof on the writer: %d, want 400", resp.StatusCode)
+	if body := string(readRawBody(t, resp)); resp.StatusCode != http.StatusServiceUnavailable || strings.Contains(body, notWriterDescription) {
+		t.Fatalf("a failed proof on the writer: %d %s, want 503 without %q", resp.StatusCode, body, notWriterDescription)
 	}
 }
 
