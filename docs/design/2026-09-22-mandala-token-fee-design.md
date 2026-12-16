@@ -1123,3 +1123,24 @@ Revision 3 (2026-09-23, P2 implementation):
   in-process memory, one pool keeper fans out, and the default store is a
   SQLite file. P5's NetworkPolicy must cover `FK_API_PORT` (overlay pods only)
   as well as the storage port.
+
+Revision 4 (2026-12-07, fuelKeeper ported to 1Color; keeper only):
+
+- §1.1, §1.2: the fee output is a BRC-162 1Color value output
+  (`<32-byte id> <F> OP_2DROP` + P2PKH), asset id `<txid>_0`, F a uint64.
+  Its key is the issuer's BRC-207 key under
+  `[2, "p color <assetTag> <hex(prefix)> <hex(suffix)>"]`, keyID `color`,
+  counterparty = the requester. The keeper picks a fresh prefix and suffix
+  (base64 of 16 random bytes) per pair; the old `keyID = "fee-" + outpoint`
+  is gone, so the key no longer follows from the fuel outpoint alone.
+- §3.1: each `/draft` pair carries `protocolID`, `keyID` (`color`),
+  `derivationPrefix` and `derivationSuffix`. The payer reveals its linkage
+  under that tuple.
+- §4.4: `key_id` is replaced by `fee_prefix` and `fee_suffix`.
+- §4.6: `/settle` inserts into basket `p color <txid>v0` with the BRC-207
+  receipt `{version, assetId, derivationPrefix, derivationSuffix,
+  senderIdentityKey}` as customInstructions.
+- §1.3: no 2^53 cap; only 64-bit overflow is checked.
+- Open: no overlay or lib on master serves `/fuel/*` or builds a fuel pair,
+  and it is not verified that a holder's BRC-207 plan can carry the
+  pre-signed fuel inputs. Overlay (§5, §6) and lib (§7) parts are not ported.

@@ -18,7 +18,6 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/sirdeggen/mandala/overlay-go/internal/arcade"
 	"github.com/sirdeggen/mandala/overlay-go/internal/enginestore"
@@ -50,6 +49,9 @@ type Config struct {
 	IssuerKeys          []string // parsed MANDALA_ISSUER_KEYS; Build fails on an empty set (manager constructor error)
 	TokenAllowlist      []string // deploy txids; meaningful only when TokenAllowlistSet
 	TokenAllowlistSet   bool
+	// SanctionsListFile is the SANCTIONS_LIST_FILE path the screen reads (SanctionsList); empty screens nobody
+	// (cmd/overlay's loadConfig allows that on main only with SANCTIONS_DISABLED=true).
+	SanctionsListFile string
 	// EvictionSettleDelay is the least time between the two REJECTED reads of Arcade an eviction needs
 	// (EVICTION_SETTLE_DELAY; 0 means DefaultEvictionWorkerConfig's 10 minutes).
 	EvictionSettleDelay time.Duration
@@ -61,6 +63,7 @@ type Config struct {
 	LeaseRenewInterval time.Duration
 	// TopicPollInterval is how often a replica re-reads the token topics from Mongo (0 means DefaultTopicPollInterval).
 	TopicPollInterval time.Duration
+	RetentionDepth    uint32 // ENGINE_RETENTION_DEPTH (ParseRetentionDepth); 0 = retention off
 }
 
 // App is the wired application: the engine, the Mandala stores, the registrar, the locks and the host seams httpapi
@@ -81,6 +84,10 @@ type App struct {
 	SubmitGate *SubmitGate
 	// OwnerIndex runs the boot and interval refold, sweep, balance rebuild and reconcile and answers the readiness check.
 	OwnerIndex *OwnerIndexMaintenance
+	// Sanctions is the SANCTIONS_LIST_FILE screen (nil when none is configured); it answers a readiness check.
+	Sanctions *SanctionsList
+	// Retention prunes settled spent engine outputs on an interval; nil when ENGINE_RETENTION_DEPTH is off.
+	Retention *Retention
 
 	ArcadeEnabled       bool
 	ArcadeCallbackToken string
@@ -109,6 +116,11 @@ type App struct {
 	ServerPrivKeyHex string
 	AdminAPIToken    string
 	AdminCORSOrigins []string
+	// HostingURL (the origin signatures are bound to), IssuerKeys (MANDALA_ISSUER_KEYS) and AdminNonces back the
+	// console's wallet-signed admin requests (S4).
+	HostingURL  string
+	IssuerKeys  []string
+	AdminNonces *AdminNonceStore
 }
 
 // buildOptions carries the injection seams.
@@ -200,7 +212,18 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		return nil, fmt.Errorf("wiring: instance id %q is not 1-128 letters, digits, '.', '_', ':' or '-' starting with a letter or digit", instanceID)
 	}
 
-	client, err := mongo.Connect(options.Client().ApplyURI(cfg.MongoURL))
+	// The sanctions list is read before Mongo, so a bad file stops the boot naming the variable.
+	var screening mandala.ScreeningProvider = mandala.NoSanctions{}
+	var sanctions *SanctionsList
+	if cfg.SanctionsListFile != "" {
+		list, err := NewSanctionsList(cfg.SanctionsListFile)
+		if err != nil {
+			return nil, fmt.Errorf("wiring: %w", err)
+		}
+		screening, sanctions = list, list
+	}
+
+	client, err := mongo.Connect(mongoClientOptions(cfg.MongoURL))
 	if err != nil {
 		return nil, fmt.Errorf("wiring: mongo connect: %w", err)
 	}
@@ -231,17 +254,24 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	if err != nil {
 		return fail(err)
 	}
+	adminNonces, err := NewAdminNonceStore(ctx, db)
+	if err != nil {
+		return fail(err)
+	}
 
 	spends := spendChecker(es, store)
 	deps := mandala.TokenTopicDeps{
-		Verifier:         verifier,
-		TrustedIssuers:   cfg.IssuerKeys,
-		MembershipExempt: []string{overlayPriv.PubKey().ToDERHex()},
-		Store:            store,
-		Engine:           es,
-		Screening:        mandala.NoSanctions{},
-		Membership:       mandala.KYCMembership{Store: store},
-		Spends:           spends,
+		Verifier:       verifier,
+		TrustedIssuers: cfg.IssuerKeys,
+		// No MembershipExempt: the trusted issuers are already exempt from access mode and membership, and no flow
+		// makes the overlay identity a token owner or input (it only verifies linkage and signs admissions). Exempting
+		// it would let whoever holds the overlay key receive and move tokens past an active KYC registry, an
+		// issuer-grade privilege the overlay key must not have.
+		Store:      store,
+		Engine:     es,
+		Screening:  screening,
+		Membership: mandala.KYCMembership{Store: store},
+		Spends:     spends,
 		// the K every deploy's req must name (contract §4): this overlay's SERVER_PRIVATE_KEY pub
 		OverlayIdentityKey: overlayPriv.PubKey().ToDERHex(),
 	}
@@ -307,6 +337,7 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 				Exclusive: func(ctx context.Context, _ string, fn func(context.Context) error) error { return exclusive(ctx, fn) }})
 		},
 		RebuildBalances: store.RebuildBalances,
+		RebuildSupply:   store.RebuildSupplyIn,
 	})
 	evictD := evictDeps{es: es, store: store, locks: locks, tracker: tracker}
 	evict := evictTx(evictD)
@@ -328,6 +359,7 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		Locks:                     locks,
 		SubmitGate:                &SubmitGate{locks: locks, pending: ownerIndex.Pending},
 		OwnerIndex:                ownerIndex,
+		Sanctions:                 sanctions,
 		ArcadeEnabled:             cfg.ArcadeURL != "",
 		ArcadeCallbackToken:       cfg.ArcadeCallbackToken,
 		PrepareSubmitCompensation: prepareSubmitCompensation(es, store, db.Collection(OwedCompensationsCollection)),
@@ -339,6 +371,17 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		ServerPrivKeyHex:          cfg.ServerPrivKeyHex,
 		AdminAPIToken:             cfg.AdminAPIToken,
 		AdminCORSOrigins:          cfg.AdminCORSOrigins,
+		HostingURL:                cfg.HostingURL,
+		IssuerKeys:                cfg.IssuerKeys,
+		AdminNonces:               adminNonces,
+	}
+	if cfg.RetentionDepth > 0 {
+		if err := es.EnsureRetentionIndex(ctx); err != nil {
+			return fail(err)
+		}
+		app.Retention = NewRetention(cfg.RetentionDepth, tracker.CurrentHeight, func(ctx context.Context, horizon uint32) (int, error) {
+			return es.PruneSettled(ctx, horizon, tracker.IsValidRootForHeight)
+		}, log.Printf)
 	}
 	app.Replica = newReplica(leaseStore, instanceID, leaseTTL, leaseRenew, topicPoll, replicaHooks{
 		acquired:   app.acquired,
@@ -353,9 +396,11 @@ func Build(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 // Start runs the boot union (TT §6.2.1) so a known token never answers unknown-topic (Review Focus 4), then starts the
 // replica (Replica.Start): it takes the writer lease if it is free, and alone on the database it always is, so a single
 // replica is the writer when Start returns, as before the lease existed. Becoming the writer (beginWriter) runs the
-// registry's boot repair (D-21), marks every token with admin history pending and starts the owner-index maintenance in
-// the background: its first run (refold, sweep, balances, reconcile; O(history) and O(outputs)) begins at once, and the
-// 30-minute interval follows; with Arcade, the eviction worker starts too. Start returns without waiting for that run
+// registry's boot repair (D-21), the handed-off compensations and the supply-counter build (for a store that has none,
+// mandala.Store.EnsureSupplyCounters), marks every token with admin history pending and starts the owner-index
+// maintenance in the background: its first run (refold, sweep, balances, supply, reconcile; O(history) and O(outputs))
+// begins at once, and the 30-minute interval follows; with Arcade, the eviction worker starts too, and with
+// ENGINE_RETENTION_DEPTH the retention interval. Start returns without waiting for that run
 // (finding P2): the caller listens at once, readiness reads degraded until the run ends, and a submit naming a pending
 // token, or a read of it (httpapi.WithTokenPending), gets a retryable 503 until that token's refold has run. A fault in
 // the boot union, the history read or the repair fails boot; an owner-index fault only degrades readiness. A replica
@@ -410,19 +455,32 @@ func (a *App) beginWriter(ctx context.Context) error {
 	if err := repairOwedCompensations(ctx, a.EngineStore, a.Store, a.Mongo.Collection(OwedCompensationsCollection), log.Printf); err != nil {
 		return err
 	}
+	// A store written before the supply counter gets it built from the rows, here, before the new writer admits: no
+	// submit can run on this tenure yet.
+	if built, err := a.Store.EnsureSupplyCounters(ctx); err != nil {
+		return fmt.Errorf("build the supply counters: %w", err)
+	} else if built {
+		log.Printf("wiring: built the token supply counters from the value rows")
+	}
 	a.OwnerIndex.Start(OwnerIndexInterval)
 	if a.Evictions != nil {
 		a.Evictions.Start(EvictionCheckInterval)
 	}
+	if a.Retention != nil {
+		a.Retention.Start(RetentionInterval)
+	}
 	return nil
 }
 
-// endWriter is the end of a tenure: the maintenance and the eviction worker stop, their work in flight cancelled and
-// waited for. Idempotent.
+// endWriter is the end of a tenure: the maintenance, the eviction worker and the retention interval stop, their work
+// in flight cancelled and waited for. Idempotent.
 func (a *App) endWriter() {
 	a.OwnerIndex.Halt()
 	if a.Evictions != nil {
 		a.Evictions.Halt()
+	}
+	if a.Retention != nil {
+		a.Retention.Stop()
 	}
 }
 
@@ -476,6 +534,9 @@ func (a *App) Shutdown(drained bool) {
 	if a.Evictions != nil {
 		a.Evictions.Halt()
 	}
+	if a.Retention != nil {
+		a.Retention.Stop()
+	}
 }
 
 // tokenTopicFactory builds one token's manager and lookup on the shared store with the shared deps (one spend checker,
@@ -495,18 +556,12 @@ func tokenTopicFactory(deps mandala.TokenTopicDeps, v *mandala.Verifier, store *
 	}
 }
 
-// findRawTxs adapts enginestore.Store.RawTxHexByTxid to the batch shape activity uses; missing txids are absent.
+// findRawTxs is enginestore.Store.RawTxHexesByTxid: one single-document read per txid; missing txids are absent.
 func findRawTxs(es *enginestore.Store) func(context.Context, []string) (map[string]string, error) {
 	return func(ctx context.Context, txids []string) (map[string]string, error) {
-		out := make(map[string]string, len(txids))
-		for _, txid := range txids {
-			hexStr, ok, err := es.RawTxHexByTxid(ctx, txid)
-			if err != nil {
-				return nil, fmt.Errorf("wiring: raw tx %s: %w", txid, err)
-			}
-			if ok {
-				out[txid] = hexStr
-			}
+		out, err := es.RawTxHexesByTxid(ctx, txids)
+		if err != nil {
+			return nil, fmt.Errorf("wiring: raw txs: %w", err)
 		}
 		return out, nil
 	}

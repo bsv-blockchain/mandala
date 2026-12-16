@@ -3,6 +3,7 @@ package fuel
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
@@ -92,7 +93,7 @@ func TestUnlockerWrongDerivationFails(t *testing.T) {
 }
 
 func TestFeeKeyRejectsNilRequester(t *testing.T) {
-	_, err := newFake(t).FeePubKeyHash(context.Background(), "fee-aa.0", nil)
+	_, err := newFake(t).FeePubKeyHash(context.Background(), strings.Repeat("ab", 32)+"_0", "pre", "suf", nil)
 	require.Error(t, err)
 }
 

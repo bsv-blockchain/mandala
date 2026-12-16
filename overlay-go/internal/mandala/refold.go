@@ -2,6 +2,7 @@ package mandala
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -184,9 +185,14 @@ func RestoreInputRow(ctx context.Context, store *Store, journal OwnerRecord) (bo
 }
 
 // RetireOutputs (D-10) takes the value or authority row of every indexed vout of txid plus vout 0;
-// at vout 0 it also drops the deploy metadata and the registry record of <txid>_0. KYC rows are
-// kept (nothing records what they replaced). Idempotent; returns how many vouts had a row.
+// at vout 0 it also drops the deploy metadata and the registry record of <txid>_0, and when
+// <txid>_0 is the claimed KYC registry it retires it (every identity row, then the claim). The KYC
+// identity rows txid's registry action wrote go back to what it replaced (S18: an evicted
+// admitIdentity no longer admits). Idempotent; returns how many vouts had a row.
 func RetireOutputs(ctx context.Context, store *Store, txid string) (int, error) {
+	if err := store.RevertKYCByTxid(ctx, txid); err != nil {
+		return 0, err
+	}
 	vouts, err := store.IndexedVoutsByTxid(ctx, txid)
 	if err != nil {
 		return 0, err
@@ -211,6 +217,9 @@ func RetireOutputs(ctx context.Context, store *Store, txid string) (int, error) 
 			if err := store.DeleteRegistryRecord(ctx, tokenID); err != nil {
 				return retired, err
 			}
+			if err := store.RetireKYCRegistry(ctx, tokenID); err != nil {
+				return retired, err
+			}
 		}
 	}
 	return retired, nil
@@ -219,11 +228,12 @@ func RetireOutputs(ctx context.Context, store *Store, txid string) (int, error) 
 // takeRow removes the outpoint's value row (debiting its owner once) or else its authority row.
 func takeRow(ctx context.Context, store *Store, txid string, vout uint32) (bool, error) {
 	row, err := store.TakeToken(ctx, txid, vout)
+	if row != nil {
+		// Debit whenever the row came back, even with a supply-counter fault: the row is gone either way.
+		return true, errors.Join(err, store.AdjustBalance(ctx, row.IdentityKey, row.Amount.Neg()))
+	}
 	if err != nil {
 		return false, err
-	}
-	if row != nil {
-		return true, store.AdjustBalance(ctx, row.IdentityKey, row.Amount.Neg())
 	}
 	a, err := store.TakeAuthority(ctx, txid, vout)
 	if err != nil {

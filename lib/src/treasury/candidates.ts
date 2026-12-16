@@ -10,6 +10,7 @@ import { TREASURY_BASKET } from '../constants.js'
 import { TreasuryCandidate } from './select.js'
 import { resolveAssetState } from '../adminState.js'
 import { assertSpendablePrior } from '../adminAuthGate.js'
+import { listAllActions, listAllOutputs } from '../walletPaging.js'
 
 // Wallet action statuses we treat as confirmed for coin-selection purposes.
 // Everything else (nosend/unproven/sending/unprocessed/…) is "unconfirmed" and
@@ -19,14 +20,14 @@ const CONFIRMED_STATUSES = new Set<string>(['completed'])
 interface TxMeta { status: string, order: number }
 
 /**
- * Build a txid → { status, order } map from listActions. listActions returns
- * actions oldest-first, so the array index is a usable age rank (lower = older),
- * matching how the app already derives recency elsewhere.
+ * Build a txid → { status, order } map from listActions (paged). listActions
+ * returns actions oldest-first, so the array index is a usable age rank (lower
+ * = older), matching how the app already derives recency elsewhere.
  */
 async function loadTxMeta(wallet: WalletInterface): Promise<Map<string, TxMeta>> {
   const map = new Map<string, TxMeta>()
   try {
-    const res = await wallet.listActions({ labels: ['mandala'], limit: 1000 } as any)
+    const res = await listAllActions(wallet, { labels: ['mandala'] })
     const actions = (res as { actions?: Array<{ txid?: string, status?: string }> }).actions ?? []
     actions.forEach((a, i) => {
       if (typeof a.txid === 'string') map.set(a.txid, { status: a.status ?? '', order: i })
@@ -57,32 +58,28 @@ export async function loadTreasuryCandidates (
   opts?: {
     /**
      * Outpoint that must still be spendable in the basket (e.g. the admin-auth
-     * prior for a redeem). Checked against the first listing so a stale prior
-     * fails fast before the heavier BEEF/listActions work — and without the
-     * extra listOutputs a caller-side pre-check would cost.
+     * prior for a redeem). Checked against the listing so a stale prior fails
+     * fast before the listActions and overlay work — and without the extra
+     * listOutputs a caller-side pre-check would cost.
      */
     requireSpendable?: string
   }
 ): Promise<{ candidates: TreasuryCandidate[], beef: number[] }> {
-  const scriptRes = await wallet.listOutputs({
-    basket: TREASURY_BASKET,
-    include: 'locking scripts',
-    includeCustomInstructions: true,
-    limit: 1000
-  })
-  if (opts?.requireSpendable != null) {
-    assertSpendablePrior(opts.requireSpendable, scriptRes.outputs.map(o => o.outpoint as string))
-  }
-  const beefRes = await wallet.listOutputs({
+  // P9: one paged listing. The BEEF is needed to spend the coins anyway and
+  // carries every script; customInstructions ride along.
+  const listed = await listAllOutputs(wallet, {
     basket: TREASURY_BASKET,
     include: 'entire transactions',
-    limit: 1000
+    includeCustomInstructions: true
   })
+  if (opts?.requireSpendable != null) {
+    assertSpendablePrior(opts.requireSpendable, listed.outputs.map(o => o.outpoint))
+  }
   const txMeta = await loadTxMeta(wallet)
 
-  // Some wallets (the mobile toolbox among them) do not populate
-  // `lockingScript` for include:'locking scripts'; the BEEF listing carries
-  // every script regardless, so read from there whenever the field is absent.
+  // Wallets do not populate `lockingScript` for include:'entire transactions'
+  // (and some, the mobile toolbox among them, not even for 'locking
+  // scripts'); read the script from the BEEF whenever the field is absent.
   let scriptsFromBeef: Map<string, LockingScript> | undefined
   const scriptOf = (o: { outpoint?: unknown, lockingScript?: unknown }): LockingScript | undefined => {
     if (typeof o.lockingScript === 'string' && o.lockingScript.length > 0) {
@@ -91,7 +88,7 @@ export async function loadTreasuryCandidates (
     if (scriptsFromBeef == null) {
       scriptsFromBeef = new Map()
       try {
-        const beef = Beef.fromBinary(beefRes.BEEF as number[])
+        const beef = Beef.fromBinary(listed.BEEF as number[])
         for (const btx of beef.txs) {
           const tx = btx.tx
           if (tx == null) continue
@@ -104,7 +101,7 @@ export async function loadTreasuryCandidates (
   }
 
   const candidates: TreasuryCandidate[] = []
-  for (const o of scriptRes.outputs) {
+  for (const o of listed.outputs) {
     let decoded
     try {
       const script = scriptOf(o)
@@ -139,7 +136,7 @@ export async function loadTreasuryCandidates (
 
   const usable = excludeFrozen(candidates, excluded)
   if (usable.length === 0) {
-    console.warn(`[mandala] no spendable ${assetId} outputs: listed ${scriptRes.outputs.length} in basket '${TREASURY_BASKET}', ${candidates.length} decoded for this asset, ${excluded.size} frozen/evicted`)
+    console.warn(`[mandala] no spendable ${assetId} outputs: listed ${listed.outputs.length} in basket '${TREASURY_BASKET}', ${candidates.length} decoded for this asset, ${excluded.size} frozen/evicted`)
   }
-  return { candidates: usable, beef: beefRes.BEEF as number[] }
+  return { candidates: usable, beef: listed.BEEF as number[] }
 }

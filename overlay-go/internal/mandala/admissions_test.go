@@ -333,7 +333,7 @@ func TestMarkRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := admGet(t, s)
-	if rec.RefusedSpendTxid != competitor || rec.RefusedTopic != admTopicA || rec.RefusedAt == "" || rec.At == "" {
+	if rec.RefusedSpendTxid != competitor || rec.RefusedTopic != admTopicA || rec.RefusedAt == "" || rec.At == "" || !rec.RefusedStateFree {
 		t.Fatalf("refusal: %+v", rec)
 	}
 	if err := s.MarkRefused(ctx, Refusal{Txid: admTxid, Code: "ERR_LINKAGE", Description: "output 0: token output with no verified linkage", PayloadHash: hashB}); err != nil {
@@ -628,5 +628,29 @@ func TestAttestationDeterministicAndRootIdentity(t *testing.T) {
 	}
 	if VerifyAttestation(c0Topic, c0Txid, []uint32{0, 2}, m, c0Signer) {
 		t.Fatal("a v3 σI verifies as an attestation")
+	}
+}
+
+// A fresh txid's provisional and final writes are one command each: no read-before-write.
+func TestFreshAdmissionRecordWritesWithoutReads(t *testing.T) {
+	ctx := context.Background()
+	s, _, n, on := countingStore(t)
+	restore := &RestoreSnapshot{SpentOutpoints: []string{"AA.0", "aa.0", "bb.1"}}
+	on.Store(true)
+	if err := s.RecordAdmission(ctx, AdmissionRecord{Txid: admTxid, Topics: []string{admTopicA, admTopicA}, Pending: true, Restore: restore}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordAdmission(ctx, AdmissionRecord{Txid: admTxid, Topics: []string{admTopicA},
+		Admissions: map[string]TopicAdmission{admTopicA: {OutputsToAdmit: []uint32{0}, AdmissionSignature: "30"}}}); err != nil {
+		t.Fatal(err)
+	}
+	on.Store(false)
+	if got := n.Load(); got != 2 {
+		t.Fatalf("commands = %d, want 2", got)
+	}
+	rec := admGet(t, s)
+	if !rec.Admitted() || rec.Pending || rec.At == "" || strings.Join(rec.Topics, ",") != admTopicA ||
+		strings.Join(rec.Restore.SpentOutpoints, ",") != "AA.0,bb.1" {
+		t.Fatalf("record = %+v", rec)
 	}
 }

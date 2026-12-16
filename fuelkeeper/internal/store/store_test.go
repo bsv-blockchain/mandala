@@ -53,14 +53,14 @@ func TestClaimCommitConsumeLifecycle(t *testing.T) {
 		t.Run(e.name, func(t *testing.T) {
 			ctx := context.Background()
 			s := e.s
-			ok, err := s.Claim(ctx, cand("aa.0"), "req1", "02aa", "asset.0", 0, 60)
+			ok, err := s.Claim(ctx, cand("aa.0"), "req1", "02aa", "asset_0", 0, 60)
 			require.NoError(t, err)
 			require.True(t, ok)
-			ok, err = s.Claim(ctx, cand("aa.0"), "req2", "02bb", "asset.0", 0, 60)
+			ok, err = s.Claim(ctx, cand("aa.0"), "req2", "02bb", "asset_0", 0, 60)
 			require.NoError(t, err)
 			require.False(t, ok, "second claim of a reserving row must lose")
 
-			n, err := s.Commit(ctx, "req1", []CommitPair{{Outpoint: "aa.0", FeeScript: "fee", KeyID: "fee-aa.0", FeeAmount: "20"}}, 600)
+			n, err := s.Commit(ctx, "req1", []CommitPair{{Outpoint: "aa.0", FeeScript: "fee", FeePrefix: "pre", FeeSuffix: "suf", FeeAmount: "20"}}, 600)
 			require.NoError(t, err)
 			require.EqualValues(t, 1, n)
 			rows, _ := s.ByRequest(ctx, "req1")
@@ -98,7 +98,7 @@ func TestConsumeIsAllOrNothing(t *testing.T) {
 			ctx := context.Background()
 			s := e.s
 			for i, op := range []string{"aa.0", "aa.1"} {
-				ok, _ := s.Claim(ctx, cand(op), "req1", "02aa", "asset.0", i, 60)
+				ok, _ := s.Claim(ctx, cand(op), "req1", "02aa", "asset_0", i, 60)
 				require.True(t, ok)
 			}
 			_, err := s.Commit(ctx, "req1", []CommitPair{{Outpoint: "aa.0"}, {Outpoint: "aa.1"}}, 600)
@@ -119,7 +119,7 @@ func TestReleaseExpiryRecheckAndDeny(t *testing.T) {
 		t.Run(e.name, func(t *testing.T) {
 			ctx := context.Background()
 			s := e.s
-			ok, _ := s.Claim(ctx, cand("aa.0"), "req1", "02aa", "asset.0", 0, 60)
+			ok, _ := s.Claim(ctx, cand("aa.0"), "req1", "02aa", "asset_0", 0, 60)
 			require.True(t, ok)
 			_, _ = s.Commit(ctx, "req1", []CommitPair{{Outpoint: "aa.0"}}, 600)
 			e.c.t = e.c.t.Add(601 * time.Second)
@@ -128,7 +128,7 @@ func TestReleaseExpiryRecheckAndDeny(t *testing.T) {
 			require.EqualValues(t, 1, n)
 			pend, _ := s.RecheckPending(ctx, 10)
 			require.Len(t, pend, 1)
-			ok, err = s.SetRechecked(ctx, "aa.0", true)
+			ok, err = s.SetRechecked(ctx, "aa.0", true, 0)
 			require.NoError(t, err)
 			require.True(t, ok)
 			c, _ := s.ReleasedCandidates(ctx, 10)
@@ -142,7 +142,7 @@ func TestReleaseExpiryRecheckAndDeny(t *testing.T) {
 			// Eviction release puts it back to recheck; a chain "spent" verdict denies the requester.
 			n, _ = s.ReleaseEvicted(ctx, "tx9", []string{"aa.0"})
 			require.EqualValues(t, 1, n)
-			ok, err = s.SetRechecked(ctx, "aa.0", false)
+			ok, err = s.SetRechecked(ctx, "aa.0", false, 0)
 			require.NoError(t, err)
 			require.True(t, ok)
 			rows, _ := s.ByTxid(ctx, "tx9")
@@ -164,8 +164,8 @@ func TestReservingExpiryAndDrop(t *testing.T) {
 		t.Run(e.name, func(t *testing.T) {
 			ctx := context.Background()
 			s := e.s
-			_, _ = s.Claim(ctx, cand("aa.0"), "req1", "02aa", "asset.0", 0, 60)
-			_, _ = s.Claim(ctx, cand("aa.1"), "req1", "02aa", "asset.0", 1, 60)
+			_, _ = s.Claim(ctx, cand("aa.0"), "req1", "02aa", "asset_0", 0, 60)
+			_, _ = s.Claim(ctx, cand("aa.1"), "req1", "02aa", "asset_0", 1, 60)
 			require.NoError(t, s.Drop(ctx, "aa.1", "req1"))
 			e.c.t = e.c.t.Add(61 * time.Second)
 			exp, _ := s.ExpiredReserving(ctx)
@@ -173,7 +173,7 @@ func TestReservingExpiryAndDrop(t *testing.T) {
 			require.Equal(t, "aa.0", exp[0].Outpoint)
 			n, _ := s.ReleaseReserving(ctx, "req1", false)
 			require.EqualValues(t, 1, n)
-			ok, _ := s.Claim(ctx, cand("aa.1"), "req2", "02bb", "asset.0", 0, 60)
+			ok, _ := s.Claim(ctx, cand("aa.1"), "req2", "02bb", "asset_0", 0, 60)
 			require.False(t, ok, "dropped is terminal")
 		})
 	}
@@ -184,19 +184,19 @@ func TestQuotas(t *testing.T) {
 		t.Run(e.name, func(t *testing.T) {
 			ctx := context.Background()
 			s := e.s
-			q := Quotas{MaxOutstanding: 1, DailyPairs: 3, PairsPerMinute: 100}
-			v, err := s.BeginRequest(ctx, "n1", "02aa", e.c.t.Unix(), q)
+			q := Quotas{MaxOutstanding: 1, DailyPairs: 3, PairsPerMinute: 100, GlobalDailyPairs: 1000}
+			v, err := s.BeginRequest(ctx, "n1", "02aa", e.c.t.Unix(), 1, q)
 			require.NoError(t, err)
 			require.Equal(t, VerdictOK, v)
-			v, _ = s.BeginRequest(ctx, "n1", "02aa", e.c.t.Unix(), q)
+			v, _ = s.BeginRequest(ctx, "n1", "02aa", e.c.t.Unix(), 1, q)
 			require.Equal(t, VerdictNonceUsed, v)
-			_, _ = s.Claim(ctx, cand("aa.0"), "n1", "02aa", "asset.0", 0, 60)
+			_, _ = s.Claim(ctx, cand("aa.0"), "n1", "02aa", "asset_0", 0, 60)
 			_, _ = s.Commit(ctx, "n1", []CommitPair{{Outpoint: "aa.0"}}, 600)
-			v, _ = s.BeginRequest(ctx, "n2", "02aa", e.c.t.Unix(), q)
+			v, _ = s.BeginRequest(ctx, "n2", "02aa", e.c.t.Unix(), 1, q)
 			require.Equal(t, VerdictQuota, v, "outstanding reserved drafts ≥ MaxOutstanding")
-			v, _ = s.BeginRequest(ctx, "n3", "02bb", e.c.t.Unix(), q)
+			v, _ = s.BeginRequest(ctx, "n3", "02bb", e.c.t.Unix(), 1, q)
 			require.Equal(t, VerdictOK, v, "quota is per requester")
-			v, _ = s.BeginRequest(ctx, "n4", "02cc", e.c.t.Unix(), Quotas{MaxOutstanding: 5, DailyPairs: 5, PairsPerMinute: 1})
+			v, _ = s.BeginRequest(ctx, "n4", "02cc", e.c.t.Unix(), 1, Quotas{MaxOutstanding: 5, DailyPairs: 5, PairsPerMinute: 1, GlobalDailyPairs: 1000})
 			require.Equal(t, VerdictUnavailable, v, "global per-minute cap counts pairs created in the last minute")
 		})
 	}

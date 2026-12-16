@@ -49,6 +49,13 @@ func (m *TokenRegistryTopicManager) IdentifyAdmissibleOutputs(ctx context.Contex
 	if beef == nil || txid == nil {
 		return overlay.AdmittanceInstructions{}, WithTopic(fmt.Errorf("%s: missing beef or txid", MandalaTopic), MandalaTopic)
 	}
+	// Audit finding 1: refuse a merkle-path'd subject here too, not only via the dry run, so the
+	// registry's invariant holds on its own terms.
+	if tx := beef.FindTransactionForSigningByHash(txid); tx != nil {
+		if err := requireUnminedSubject(tx); err != nil {
+			return overlay.AdmittanceInstructions{}, WithTopic(err, MandalaTopic)
+		}
+	}
 	hexID := txid.String()
 	// <txid>_0 is the token a deploy at vout 0 creates; without one, its topic sees only what
 	// cannot be scoped to one token, refuses that as every token topic does, and admits nothing.

@@ -80,6 +80,10 @@ type ownerIndexFake struct {
 	rebuildErr   error
 	onSweep      func(id string)
 	onRebuild    func()
+
+	supplyRebuilt   mandala.SupplyRebuild
+	supplyErr       error
+	onRebuildSupply func()
 }
 
 func newOwnerIndexFake() *ownerIndexFake {
@@ -156,6 +160,16 @@ func (f *ownerIndexFake) deps(locks *maintenance.Locks) OwnerIndexDeps {
 			})
 			return f.rebuilt, err
 		},
+		RebuildSupply: func(ctx context.Context, exclusive func(tokenID string) mandala.Section) (mandala.SupplyRebuild, error) {
+			err := exclusive(fakeA)(ctx, func(context.Context) error {
+				f.record("rebuild supply " + short(fakeA))
+				if f.onRebuildSupply != nil {
+					f.onRebuildSupply()
+				}
+				return f.supplyErr
+			})
+			return f.supplyRebuilt, err
+		},
 	}
 }
 
@@ -168,7 +182,7 @@ func delayOf(m *OwnerIndexMaintenance) time.Duration {
 }
 
 // fullRun is the call log of a clean run over the fake.
-var fullRun = []string{"ids", "refold a", "refold b", "sweep a", "rebuild balances", "reconcile tm_a", "reconcile kyc"}
+var fullRun = []string{"ids", "refold a", "refold b", "sweep a", "rebuild balances", "rebuild supply a", "reconcile tm_a", "reconcile kyc"}
 
 func TestOwnerIndexRefoldsSweepsRebuildsThenReconcilesEveryTopic(t *testing.T) {
 	f := newOwnerIndexFake()
@@ -757,6 +771,7 @@ func TestOwnerIndexLogsTheSweepAndTheBalanceRebuild(t *testing.T) {
 	f := newOwnerIndexFake()
 	f.swept = 2
 	f.rebuilt = mandala.BalanceRebuild{Changed: 3, Unsafe: []string{"02aa"}}
+	f.supplyRebuilt = mandala.SupplyRebuild{Changed: 1, Unsafe: []string{"ff_0"}}
 	var logs []string
 	d := f.deps(testLocks())
 	d.Logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
@@ -769,6 +784,8 @@ func TestOwnerIndexLogsTheSweepAndTheBalanceRebuild(t *testing.T) {
 		"[mandala] owner index sweep: 2 row(s) taken back",
 		"[mandala] owner index balances: 3 rebuilt",
 		"[mandala] owner index balance of 02aa exceeds the safe amount and was left as it is",
+		"[mandala] owner index supply counters: 1 rebuilt",
+		"[mandala] owner index supply of ff_0 exceeds the safe amount: its mints fail until it is back in range",
 	} {
 		if !slices.Contains(logs, line) {
 			t.Fatalf("log %q missing from %q", line, logs)
@@ -797,6 +814,9 @@ func TestOwnerIndexSweepAndRebuildFaultsStillReconcileAndBackOff(t *testing.T) {
 		{"rebuild", func(f *ownerIndexFake) { f.rebuildErr = rebuildBoom{} }, "balance rebuild failed (rebuildBoom)",
 			fullRun,
 			"[mandala] owner index error: balance rebuild: rebuildBoom: rebuild boom"},
+		{"supply rebuild", func(f *ownerIndexFake) { f.supplyErr = rebuildBoom{} }, "supply rebuild failed (rebuildBoom)",
+			fullRun,
+			"[mandala] owner index error: supply rebuild: rebuildBoom: rebuild boom"},
 		{"sweep after a refold fault", func(f *ownerIndexFake) {
 			f.refoldErr[fakeA] = refoldBoom{}
 			f.sweepErr = sweepBoom{}
@@ -840,7 +860,7 @@ func TestOwnerIndexSweepAndRebuildFaultsStillReconcileAndBackOff(t *testing.T) {
 			if d := delayOf(m); d != 2*OwnerIndexRetryBase {
 				t.Fatalf("after two faulted runs: delay %v, want %v", d, 2*OwnerIndexRetryBase)
 			}
-			f.refoldErr, f.sweepErr, f.rebuildErr, f.reconcileErr = map[string]error{}, nil, nil, map[string]error{}
+			f.refoldErr, f.sweepErr, f.rebuildErr, f.supplyErr, f.reconcileErr = map[string]error{}, nil, nil, nil, map[string]error{}
 			m.RunOnce(ctx)
 			if s, _ := m.Readiness(); s != "ok" || delayOf(m) != OwnerIndexInterval {
 				t.Fatalf("after recovery: readiness %q, delay %v", s, delayOf(m))
@@ -857,12 +877,13 @@ func TestNewOwnerIndexMaintenanceRequiresTheSweepAndTheBalanceRebuild(t *testing
 	}{
 		{"SweepOwnerIndex", func(d *OwnerIndexDeps) { d.SweepOwnerIndex = nil }},
 		{"RebuildBalances", func(d *OwnerIndexDeps) { d.RebuildBalances = nil }},
+		{"RebuildSupply", func(d *OwnerIndexDeps) { d.RebuildSupply = nil }},
 	} {
 		d := newOwnerIndexFake().deps(testLocks())
 		c.drop(&d)
 		func() {
 			defer func() {
-				if r := recover(); r != "wiring: OwnerIndexDeps.SweepOwnerIndex and OwnerIndexDeps.RebuildBalances are required" {
+				if r := recover(); r != "wiring: OwnerIndexDeps.SweepOwnerIndex, RebuildBalances and RebuildSupply are required" {
 					t.Errorf("nil %s: recovered %v, want the required-deps panic", c.name, r)
 				}
 			}()
@@ -1017,5 +1038,26 @@ func TestOwnerIndexHaltCancelsAndWaitsForTheRunInFlight(t *testing.T) {
 	defer m.Close()
 	if !m.armed() {
 		t.Fatal("Start after Halt did not arm again")
+	}
+}
+
+// Review P1-1: a supply counter that drifted after boot (a crash between a row write and its counter write) is healed
+// by the next owner-index run, not only by the first boot.
+func TestOwnerIndexRunHealsSupplyCounterDrift(t *testing.T) {
+	app := buildV3App(t, v3Config("mandala3_test_wiring_supply_drift"))
+	ctx := context.Background()
+	if err := app.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	<-app.OwnerIndex.FirstRun() // Start runs the first pass in the background; RunOnce beside it would return at once
+	tok := strings.Repeat("7", 64) + "_0"
+	row := mandala.TokenRecord{Txid: strings.Repeat("6", 64), OutputIndex: 1, TokenID: tok, Amount: amt(42), IdentityKey: mandalatest.Holder.Identity, CreatedAt: time.Now()}
+	if _, err := app.Mongo.Collection(mandala.TokensCollection).InsertOne(ctx, row); err != nil { // the counter write never happened
+		t.Fatal(err)
+	}
+	app.OwnerIndex.RunOnce(ctx)
+	if v, err := app.Store.CirculatingSupply(ctx, tok); err != nil || v.Int64() != 42 {
+		t.Fatalf("after a maintenance run: %v, %v; want 42", v, err)
 	}
 }

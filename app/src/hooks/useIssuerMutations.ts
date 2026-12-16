@@ -1,7 +1,7 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { registerAsset, issueTokens, redeemTokens } from '@bsv/mandala'
-import type { AdminAsset } from '@bsv/mandala/assets'
+import { bankRefDigest, type AdminAsset } from '@bsv/mandala/assets'
 import { registerFlight, BusyError } from '@bsv/mandala/singleFlight'
 import { guardIssueSubmit, guardRedeemSubmit, guardRegisterSubmit } from '@bsv/mandala/submitGuards'
 import { useWallet } from '../context/WalletContext'
@@ -12,7 +12,7 @@ import { adminAssetsKey, useAdvanceAdminAuth } from './useAdminAssets'
 import { treasuryKey, type TreasuryData } from './useTreasuryBalances'
 
 export interface RegisterVars { label: string, ticker: string, decimals: number }
-export interface IssueVars { asset: AdminAsset, amount: bigint, depositHash?: string }
+export interface IssueVars { asset: AdminAsset, amount: bigint, depositRef?: string }
 export interface RedeemVars { asset: AdminAsset, amount: bigint }
 
 /**
@@ -93,11 +93,15 @@ export function useIssuerMutations() {
   })
 
   const issue = useMutation<Awaited<ReturnType<typeof issueTokens>>, Error, IssueVars, { prev?: TreasuryData }>({
-    mutationFn: async ({ asset, amount, depositHash }) => {
+    mutationFn: async ({ asset, amount, depositRef }) => {
       if (wallet == null || identityKey == null) throw new Error('Wallet not ready')
-      // depositHash is the sha256 of the bank record (hashed in the panel);
-      // the guard refuses anything that is not a 64-hex digest so a raw
-      // reference can never be committed on-chain.
+      // The bank reference is digested with the issuer's wallet key (an HMAC,
+      // S15) so a short reference cannot be brute-forced from the chain; the
+      // guard refuses anything that is not a 64-hex digest so a raw reference
+      // can never be committed on-chain.
+      const depositHash = depositRef == null || depositRef.trim() === ''
+        ? undefined
+        : await bankRefDigest(wallet as any, asset.assetId, depositRef)
       const gate = guardIssueSubmit({ assetId: asset.assetId, amount, bankRef: depositHash, walletReady: true })
       if (!gate.ok) throw new Error(gate.reason)
       return await issueTokens({ wallet: wallet as any, identityKey, asset, amount, depositHash })

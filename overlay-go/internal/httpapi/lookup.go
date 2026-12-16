@@ -4,7 +4,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
@@ -69,11 +68,8 @@ func lookupHandler(l Lookuper, pending TokenPending, discover TokenDiscovery) fi
 				return errorResponse(c, fiber.StatusBadRequest, err.Error())
 			}
 			// a store or engine read fault (engine hydration faults come back unwrapped) is retryable, never a
-			// final 400 (contract §6)
-			if !errors.Is(err, mandala.ErrLookupUnavailable) {
-				err = fmt.Errorf("%w: %s: %w", mandala.ErrLookupUnavailable, req.Service, err)
-			}
-			return verdictResponse(c, verdictUnavailable, err.Error(), "")
+			// final 400 (contract §6); its text is logged, the client gets the service name only (S19)
+			return verdictResponse(c, verdictUnavailable, logCause(c, mandala.ErrLookupUnavailable.Error()+": "+req.Service, err), "")
 		}
 
 		wire, err := answerToWire(answer)

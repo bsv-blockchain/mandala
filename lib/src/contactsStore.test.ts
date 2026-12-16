@@ -13,11 +13,12 @@
  */
 
 import { describe, it, expect, vi } from 'vitest'
+import { LockingScript, PrivateKey, ProtoWallet, PushDrop, Utils } from '@bsv/sdk'
 import {
   StoredContact,
   CONTACTS_BASKET,
   contactKeyID,
-  contactToFields,
+  sealContact,
   buildSaveContactArgs,
   buildRemoveContactArgs,
   listContacts,
@@ -50,12 +51,15 @@ describe('contactKeyID', () => {
   })
 })
 
-describe('contactToFields', () => {
-  it('round-trips a contact through UTF-8 bytes', () => {
-    const fields = contactToFields(CONTACT_A)
-    expect(fields).toHaveLength(1)
-    const decoded = Buffer.from(fields[0]).toString('utf8')
-    expect(JSON.parse(decoded)).toMatchObject({ identityKey: CONTACT_A.identityKey, name: 'Alice' })
+describe('sealContact', () => {
+  it('encrypts to self: the bytes carry no plaintext and the same wallet opens them', async () => {
+    const pw = new ProtoWallet(new PrivateKey(7))
+    const sealed = await sealContact(pw as any, CONTACT_A)
+    const text = Utils.toUTF8(sealed)
+    expect(text).not.toContain('Alice')
+    expect(text).not.toContain('alice@example.com')
+    const { plaintext } = await pw.decrypt({ ciphertext: sealed, protocolID: [2, 'mandala contact records'], keyID: '1', counterparty: 'self' })
+    expect(JSON.parse(Utils.toUTF8(plaintext))).toEqual(CONTACT_A)
   })
 })
 
@@ -64,8 +68,8 @@ describe('contactToFields', () => {
 // ---------------------------------------------------------------------------
 
 describe('buildSaveContactArgs', () => {
-  it('create-only: no inputs, one output in CONTACTS_BASKET with correct CI', () => {
-    const args = buildSaveContactArgs(CONTACT_A, 'fakeLockHex')
+  it('create-only: no inputs, one output in CONTACTS_BASKET with the sealed CI', () => {
+    const args = buildSaveContactArgs([1, 2, 3], 'fakeLockHex')
 
     expect(args.inputs).toBeUndefined()
     expect(args.inputBEEF).toBeUndefined()
@@ -74,10 +78,8 @@ describe('buildSaveContactArgs', () => {
     const out = args.outputs[0]
     expect(out.basket).toBe(CONTACTS_BASKET)
     expect(out.lockingScript).toBe('fakeLockHex')
-    expect(JSON.parse(out.customInstructions)).toMatchObject({
-      identityKey: CONTACT_A.identityKey,
-      name: 'Alice'
-    })
+    expect(JSON.parse(out.customInstructions)).toEqual({ v: 2, sealed: Utils.toBase64([1, 2, 3]) })
+    expect(args.description).not.toContain('Alice')
     expect(out.tags).toContain('mandala')
     expect(out.tags).toContain('contact')
     expect(args.options.randomizeOutputs).toBe(false)
@@ -86,7 +88,7 @@ describe('buildSaveContactArgs', () => {
 
   it('replace: includes input with outpoint + inputBEEF', () => {
     const existing = { outpoint: 'prevTxid.0', beef: [1, 2, 3] }
-    const args = buildSaveContactArgs(CONTACT_A, 'fakeLockHex', existing)
+    const args = buildSaveContactArgs([1, 2, 3], 'fakeLockHex', existing)
 
     expect(args.inputs).toHaveLength(1)
     expect(args.inputs![0].outpoint).toBe('prevTxid.0')
@@ -142,6 +144,8 @@ function makeMockWallet (overrides: Partial<{
     createAction: vi.fn(async (_args: any) => createActionResult),
     signAction: vi.fn(async (_args: any) => ({ txid: 'signedTxid' + '00'.repeat(27), tx: [1] })),
     getPublicKey: vi.fn(async () => ({ publicKey: '02' + '00'.repeat(32) })),
+    encrypt: vi.fn(async () => ({ ciphertext: [9, 9, 9] })),
+    decrypt: vi.fn(async () => { throw new Error('not sealed by this mock') }),
     createSignature: vi.fn(async () => ({ signature: new Uint8Array(71) }))
   }
   return wallet
@@ -234,11 +238,9 @@ describe('saveContact', () => {
     expect(contactOutput).toBeDefined()
     expect(contactOutput.satoshis).toBe(1)
 
-    // customInstructions must round-trip the contact.
-    const ci = JSON.parse(contactOutput.customInstructions)
-    expect(ci.identityKey).toBe(CONTACT_A.identityKey)
-    expect(ci.name).toBe('Alice')
-    expect(ci.email).toBe('alice@example.com')
+    // customInstructions carry the sealed record, never the plaintext.
+    expect(contactOutput.customInstructions).not.toContain('Alice')
+    expect(JSON.parse(contactOutput.customInstructions).v).toBe(2)
 
     expect(callArgs.options?.randomizeOutputs).toBe(false)
     expect(callArgs.labels).toContain('contact-save')
@@ -330,5 +332,98 @@ describe('removeContact', () => {
     const outpoints = callArgs.inputs.map((i: any) => i.outpoint)
     expect(outpoints).toContain('dup1.0')
     expect(outpoints).toContain('dup2.0')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// S15: the PushDrop output is broadcast, so the record is encrypted to self
+// ---------------------------------------------------------------------------
+
+describe('S15: contact records are encrypted to self', () => {
+  /** A real ProtoWallet (keys, encrypt, sign) with a recording basket. */
+  function sealingWallet () {
+    const pw = new ProtoWallet(new PrivateKey(42))
+    const stored: any[] = []
+    let n = 0
+    const w: any = {
+      getPublicKey: pw.getPublicKey.bind(pw),
+      createSignature: pw.createSignature.bind(pw),
+      encrypt: pw.encrypt.bind(pw),
+      decrypt: pw.decrypt.bind(pw),
+      listOutputs: vi.fn(async (a: any) => a.include === 'entire transactions'
+        ? { outputs: [], BEEF: [0xbe, 0xef] }
+        : { outputs: stored }),
+      createAction: vi.fn(async (a: any) => {
+        for (const o of a.outputs ?? []) stored.push({ outpoint: `t${n}.0`, customInstructions: o.customInstructions, lockingScript: o.lockingScript })
+        return { txid: `${String(n++).padStart(64, '0')}` }
+      }),
+      signAction: vi.fn()
+    }
+    return { w, stored }
+  }
+
+  it('saveContact puts no name, email, handle or note on chain or in customInstructions, and listContacts reads it back', async () => {
+    const { w, stored } = sealingWallet()
+    const c: StoredContact = { ...CONTACT_A, handle: '@alice', note: 'met at the fair' }
+    await saveContact(w, c)
+    expect(stored).toHaveLength(1)
+    const fields = PushDrop.decode(LockingScript.fromHex(stored[0].lockingScript)).fields
+    for (const bytes of [...fields.map(f => Utils.toUTF8(f)), stored[0].customInstructions]) {
+      for (const secret of ['Alice', 'alice@example.com', '@alice', 'met at the fair']) expect(bytes).not.toContain(secret)
+    }
+    expect(await listContacts(w)).toEqual([c])
+  })
+
+  it('old plaintext records still read, alongside sealed ones; removeContact finds a sealed record', async () => {
+    const { w, stored } = sealingWallet()
+    stored.push({ outpoint: 'old.0', customInstructions: JSON.stringify(CONTACT_B), lockingScript: '76a9' })
+    await saveContact(w, CONTACT_A)
+    const listed = await listContacts(w)
+    expect(listed).toHaveLength(2)
+    expect(listed).toEqual(expect.arrayContaining([CONTACT_A, CONTACT_B]))
+
+    w.createAction.mockClear()
+    w.createAction.mockResolvedValueOnce({})
+    await removeContact(w, CONTACT_A.identityKey)
+    expect(w.createAction.mock.calls[0][0].inputs.map((i: any) => i.outpoint)).toEqual(['t0.0'])
+  })
+
+  // Review P1-5: a wallet that cannot decrypt right now (denied, locked,
+  // timed out) must not read as "no contacts": list would show nothing, save
+  // would add a duplicate, remove would silently do nothing.
+  it('a wallet error on decrypt is rethrown by list, save and remove; nothing is created or spent', async () => {
+    const { w, stored } = sealingWallet()
+    await saveContact(w, CONTACT_A)
+    w.createAction.mockClear()
+    w.decrypt = vi.fn(async () => { throw new Error('Permission denied: protocol mandala contact records') })
+    await expect(listContacts(w)).rejects.toThrow(/Permission denied/)
+    await expect(saveContact(w, { ...CONTACT_A, name: 'Alice v2' })).rejects.toThrow(/Permission denied/)
+    await expect(removeContact(w, CONTACT_A.identityKey)).rejects.toThrow(/Permission denied/)
+    expect(w.createAction).not.toHaveBeenCalled()
+    expect(stored).toHaveLength(1)
+  })
+
+  it('opens records concurrently, at most 8 decrypts in flight, keeping basket order', async () => {
+    const { w, stored } = sealingWallet()
+    const contacts = Array.from({ length: 20 }, (_, i) => ({ identityKey: `02${String(i).padStart(64, '0')}`, name: `C${i}` }))
+    for (const c of contacts) stored.push({ outpoint: `${c.name}.0`, customInstructions: JSON.stringify({ v: 2, sealed: Utils.toBase64(await sealContact(w, c)) }) })
+    const real = w.decrypt
+    let inFlight = 0
+    let peak = 0
+    w.decrypt = async (a: any) => {
+      peak = Math.max(peak, ++inFlight)
+      await new Promise(resolve => setTimeout(resolve, 2))
+      try { return await real(a) } finally { inFlight-- }
+    }
+    expect((await listContacts(w)).map(c => c.name)).toEqual(contacts.map(c => c.name))
+    expect(peak).toBeGreaterThan(1)
+    expect(peak).toBeLessThanOrEqual(8)
+  })
+
+  it('a sealed record this wallet cannot open is skipped, not thrown', async () => {
+    const { w, stored } = sealingWallet()
+    const other = new ProtoWallet(new PrivateKey(43))
+    stored.push({ outpoint: 'x.0', customInstructions: JSON.stringify({ v: 2, sealed: Utils.toBase64(await sealContact(other as any, CONTACT_A)) }) })
+    expect(await listContacts(w)).toEqual([])
   })
 })

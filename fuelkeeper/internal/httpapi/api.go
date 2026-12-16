@@ -12,7 +12,8 @@
 // This package owns no business logic: /draft delegates to a Drafter
 // (internal/draft), /consume and /release to the reservation Store
 // (internal/store), /settle to a Settler the caller supplies (internal/settle
-// behind a small interface; only its ErrInvalid sentinel is imported), and
+// behind a small interface; only its ErrInvalid and ErrNotAdmitted sentinels
+// are imported), and
 // /health reads Store.Counts plus the fuel Source, cached for healthCacheTTL.
 // /livez does no I/O at all. Every handler's job is shape validation,
 // status-code mapping and JSON framing only.
@@ -46,12 +47,9 @@ const maxBodyBytes = 1 << 20
 // requestTimeout bounds every request end to end.
 const requestTimeout = 15 * time.Second
 
-// healthCacheTTL is how long /health reuses a pool listing and the store
-// counts: a probe every second costs one wallet listing per 10 s.
+// healthCacheTTL is how long /health reuses the pool count, the store counts
+// and the wallet balance: a probe every second costs one of each per 10 s.
 const healthCacheTTL = 10 * time.Second
-
-// healthListLimit is the pool listing size /health counts.
-const healthListLimit = 10000
 
 // alertSettleInvalid is logged (attribute alert=settle_invalid) when /settle
 // is refused as permanently invalid.
@@ -106,12 +104,15 @@ type server struct {
 	log  *slog.Logger
 	now  func() time.Time
 
-	// /health cache: the pool listing and the store counts, each reused for
-	// healthCacheTTL after a successful read (a failed read is not cached,
-	// so the next probe retries). The lock is never held across I/O.
+	// /health cache: the pool count, the store counts and the balance, each
+	// reused for healthCacheTTL after a successful read (a failed read is
+	// not cached, so the next probe retries). The lock is never held across
+	// I/O.
 	healthMu    sync.Mutex
 	listAt      time.Time
 	available   int
+	balanceAt   time.Time
+	balance     uint64
 	countsAt    time.Time
 	counts      map[store.Status]int
 	recheck     int
@@ -443,6 +444,24 @@ func (s *server) handleSettle(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "ERR_SETTLE_INVALID", false, err.Error())
 		return
 	}
+	var notAdmitted *settle.NotAdmittedError
+	if errors.As(err, &notAdmitted) {
+		// The overlay has no admission for the tx: nothing was credited.
+		// Retryable while an admission may still land (sweeper rule 4 owns
+		// the tx that never does); not after an eviction, a final refusal
+		// or with no overlay configured.
+		s.log.Warn("httpapi: settle refused: tx not admitted by the overlay", "err", err, "txid", req.Txid,
+			"overlayStatus", notAdmitted.Status, "final", notAdmitted.Final)
+		writeErr(w, http.StatusConflict, "ERR_SETTLE_NOT_ADMITTED", !notAdmitted.Final, err.Error())
+		return
+	}
+	if errors.Is(err, settle.ErrAdmissionLookup) {
+		// No verdict on the tx: a wrong FK_OVERLAY_ADMIN_TOKEN, an overlay
+		// outage or a transport failure. Retryable; an operator problem.
+		s.log.Error("httpapi: settle: overlay admission lookup failed", "err", err, "txid", req.Txid)
+		writeErr(w, http.StatusServiceUnavailable, "ERR_UNAVAILABLE", true, "overlay admission lookup failed")
+		return
+	}
 	if err != nil {
 		s.log.Error("httpapi: settle error", "err", err, "txid", req.Txid)
 		writeErr(w, http.StatusServiceUnavailable, "ERR_UNAVAILABLE", true, "settle temporarily unavailable")
@@ -478,8 +497,9 @@ type healthResp struct {
 // handleHealth never fails the request over a wallet or listing error: it
 // degrades to null/zero fields and reports the failure in errors, so a
 // flaky wallet call cannot take the health probe itself down. The pool
-// listing and the store counts come from a healthCacheTTL cache (see
-// poolAvailable, storeCounts); the balance is read on every call.
+// count, the store counts and the balance come from a healthCacheTTL cache
+// (see poolAvailable, storeCounts, walletBalance). issuerBsvSats keeps its
+// wire name but is the keeper's own (fuel) wallet balance.
 func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var errs []string
@@ -498,7 +518,7 @@ func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var issuerBsvSats *uint64
-	if bal, err := s.deps.Source.BalanceSats(ctx); err != nil {
+	if bal, err := s.walletBalance(ctx); err != nil {
 		s.log.Error("httpapi: health balance", "err", err)
 		errs = append(errs, "issuer balance: "+err.Error())
 	} else {
@@ -532,7 +552,8 @@ func (s *server) fresh(at time.Time) bool {
 }
 
 // poolAvailable is the proven pool size (every proven row, any value),
-// cached for healthCacheTTL after a successful listing.
+// counted without building BEEF (Source.CountProven) and cached for
+// healthCacheTTL after a successful count.
 func (s *server) poolAvailable(ctx context.Context) (int, error) {
 	s.healthMu.Lock()
 	if s.fresh(s.listAt) {
@@ -541,14 +562,34 @@ func (s *server) poolAvailable(ctx context.Context) (int, error) {
 		return n, nil
 	}
 	s.healthMu.Unlock()
-	rows, err := s.deps.Source.ListProven(ctx, s.deps.Cfg.PoolBasket, healthListLimit, 0)
+	n, err := s.deps.Source.CountProven(ctx, s.deps.Cfg.PoolBasket, 0)
 	if err != nil {
 		return 0, err
 	}
 	s.healthMu.Lock()
-	s.available, s.listAt = len(rows), s.now()
+	s.available, s.listAt = n, s.now()
 	s.healthMu.Unlock()
-	return len(rows), nil
+	return n, nil
+}
+
+// walletBalance is Source.BalanceSats (the keeper wallet's spendable total),
+// cached for healthCacheTTL after a success.
+func (s *server) walletBalance(ctx context.Context) (uint64, error) {
+	s.healthMu.Lock()
+	if s.fresh(s.balanceAt) {
+		b := s.balance
+		s.healthMu.Unlock()
+		return b, nil
+	}
+	s.healthMu.Unlock()
+	b, err := s.deps.Source.BalanceSats(ctx)
+	if err != nil {
+		return 0, err
+	}
+	s.healthMu.Lock()
+	s.balance, s.balanceAt = b, s.now()
+	s.healthMu.Unlock()
+	return b, nil
 }
 
 // storeCounts is Store.Counts, cached for healthCacheTTL after a success.

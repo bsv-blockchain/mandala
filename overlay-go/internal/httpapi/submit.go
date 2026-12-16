@@ -57,6 +57,28 @@ type submitDeps struct {
 	discover  TokenDiscovery // nil: an unhosted topic is final
 }
 
+// The phases of a submit that holds its gate slot, each on a fixed budget detached from the request deadline (which
+// bounds only the wait for the slot). Their sum stays under maintenance.DefaultDrainTimeout, so a refold or eviction
+// waiting for the slot never gives up with BusyError because of one slow submit (pinned by a test):
+//   - preEngineBudget: the known-verdict reads, the deploy precheck and registration, the snapshot, the provisional
+//     record. Reads and single writes only; nothing to unwind if it is cut.
+//   - arcade.EngineBudget: Engine.Submit, sized from the client timeouts it covers (header lookups, the broadcast,
+//     the commit margin), so no deadline cuts mark-spent, broadcast and commit in the middle.
+//   - postEngineBudget: the compensation or the refusal write, the proof re-read and the final record.
+const (
+	preEngineBudget  = 8 * time.Second
+	postEngineBudget = 8 * time.Second
+)
+
+// phaseContext is a context detached from the request's deadline (values kept: the off-chain values) with a fresh
+// budget of its own.
+func phaseContext(ctx context.Context, budget time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), budget)
+}
+
+// checkScriptRules is step 5's rule check (a variable so a test can reach the non-rule error branch).
+var checkScriptRules = wiring.CheckChronicleSighashRule
+
 func registerSubmitRoutes(f *fiber.App, d submitDeps) {
 	f.Post("/submit", submitHandler(d))
 }
@@ -107,7 +129,13 @@ func submitHandler(d submitDeps) fiber.Handler {
 		}
 
 		// 5. Script-rules parity with TS; never persisted.
-		if cerr := wiring.CheckChronicleSighashRule(beef); cerr != nil {
+		if cerr := checkScriptRules(beef); cerr != nil {
+			// The rule's own refusal text is fixed and says what to fix; anything else (a recovered interpreter
+			// panic) is logged, not echoed.
+			var chronicle *wiring.ChronicleSighashError
+			if !errors.As(cerr, &chronicle) {
+				return verdictResponse(c, verdictUnavailable, logCause(c, "script rules check failed", cerr), "")
+			}
 			return verdictResponse(c, verdictUnavailable, cerr.Error(), "")
 		}
 
@@ -117,7 +145,7 @@ func submitHandler(d submitDeps) fiber.Handler {
 		if d.prepare != nil {
 			var err error
 			if compensate, restore, err = d.prepare(ctx, beef, topics); err != nil {
-				return verdictResponse(c, verdictUnavailable, "broadcast-failure compensation unavailable: "+err.Error(), "")
+				return verdictResponse(c, verdictUnavailable, logCause(c, "broadcast-failure compensation unavailable", err), "")
 			}
 		}
 
@@ -125,33 +153,47 @@ func submitHandler(d submitDeps) fiber.Handler {
 		if d.recorder != nil && sigmaSubmit {
 			if err := d.recorder.RecordAdmission(ctx, mandala.AdmissionRecord{Txid: txid, Topics: topics, Restore: restore, Pending: true}); err != nil {
 				log.Printf("submit: provisional admission record write for %s failed: %v", txid, err)
-				return verdictResponse(c, verdictUnavailable, "provisional admission record write failed: "+err.Error(), "")
+				return verdictResponse(c, verdictUnavailable, "provisional admission record write failed", "")
 			}
 		}
 
-		// 8. The engine, only while the writer tenure that admitted the request still holds (the fence re-check; the
-		// end of the tenure also cancels ctx).
+		// 8. The engine, only while the writer tenure that admitted the request still holds (the fence re-check). It
+		// runs on arcade.EngineBudget, detached from the request (and so from the end of the tenure, which cancels the
+		// request): no deadline cuts mark-spent, broadcast and commit in the middle. Steps 9 and 10 get
+		// postEngineBudget after it, so a slow engine call never leaves the compensation or the final record write an
+		// expired context. The tenure travels as a ctx value, so the fence still reads it on the detached contexts.
 		if !writerFenceHolds(ctx) {
 			return notWriter(c)
 		}
-		steak, err := d.submitter.Submit(ctx, overlay.TaggedBEEF{Beef: beef, Topics: topics, OffChainValues: offChain}, engine.SubmitModeCurrent, nil)
+		ectx, cancelEngine := phaseContext(ctx, arcade.EngineBudget)
+		steak, err := d.submitter.Submit(ectx, overlay.TaggedBEEF{Beef: beef, Topics: topics, OffChainValues: offChain}, engine.SubmitModeCurrent, nil)
+		cancelEngine()
+		ctx, cancelAfter := phaseContext(ctx, postEngineBudget)
+		defer cancelAfter()
 
-		// 9. A refusal or a fault. The writes after the engine run on a ctx detached from the request (the end of the
-		// tenure cancels the request, and the client may have gone) and bounded; the compensation gets the fence and,
-		// once the tenure has ended, hands itself to the next writer instead of writing. A refusal is persisted only
-		// while the fence holds (a retry on the next writer reproduces it).
+		// 9. A refusal or a fault. Only a definite broadcast failure (Arcade refused it, or the request never left)
+		// is compensated. An outcome-unknown one (timeout, dropped connection, Arcade 5xx) may be on its way to the
+		// chain: its inputs stay marked spent by it and the provisional record stays pending, and a resubmit of the
+		// same bytes (the spend mark accepts its own spender) or Arcade's callback settles it. The compensation gets
+		// the fence and, once the tenure has ended, hands itself to the next writer instead of writing. A refusal is
+		// persisted only while the fence holds (a retry on the next writer reproduces it).
 		if err != nil {
-			wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postEngineWriteTimeout)
-			defer cancel()
 			fence := func() bool { return writerFenceHolds(ctx) }
-			if compensate != nil && arcade.IsBroadcastFailureErr(err) {
-				if cerr := compensate(wctx, fence); cerr != nil {
+			if compensate != nil && arcade.IsDefiniteBroadcastFailure(err) {
+				if cerr := compensate(ctx, fence); cerr != nil {
 					log.Printf("submit: broadcast-failure compensation not run here: submit=%v compensation=%v", err, cerr)
 				}
 			}
 			sv := VerdictForSubmitError(err)
+			if sv.Cause != nil {
+				log.Printf("submit: %s failed: %v", txid, sv.Cause)
+				if txidErr != nil && !arcade.IsBroadcastFailureErr(err) {
+					// The engine parses the same bytes first: the client's own BEEF, not a server fault.
+					sv.Description = "invalid BEEF: " + txidErr.Error()
+				}
+			}
 			if sv.Persistable() && d.recorder != nil && txidErr == nil && fence() {
-				if perr := d.recorder.MarkRefused(wctx, mandala.Refusal{
+				if perr := d.recorder.MarkRefused(ctx, mandala.Refusal{
 					Txid: txid, Code: sv.Verdict.Code, Description: sv.Description, SpendTxid: sv.SpendTxid, PayloadHash: payloadHash, Topic: sv.Topic,
 				}); perr != nil {
 					log.Printf("submit: persisting final verdict %s for %s failed: %v", sv.Verdict.Code, txid, perr)
@@ -168,25 +210,26 @@ func submitHandler(d submitDeps) fiber.Handler {
 		if txidErr == nil && d.proof != nil && emptyUncoveredSigmaEntry(steak, known) {
 			proof, err := d.proof(ctx, txid)
 			if err != nil {
-				return verdictResponse(c, verdictUnavailable, "applied-transaction lookup failed: "+err.Error(), "")
+				return verdictResponse(c, verdictUnavailable, logCause(c, "applied-transaction lookup failed", err), "")
 			}
 			known.proof = proof
 		}
 		entries, admissions, ident := admittedEntries(steak, known, d.signer, txid, txidErr == nil)
 		if d.recorder != nil && txidErr == nil && len(admissions) > 0 {
+			finalRestore := restore
+			if sigmaSubmit {
+				finalRestore = nil // step 7's provisional write made it durable; re-merging costs the store a read
+			}
 			if err := d.recorder.RecordAdmission(ctx, mandala.AdmissionRecord{
-				Txid: txid, Topics: topics, Admissions: admissions, AdmissionIdentityKey: ident, Restore: restore,
+				Txid: txid, Topics: topics, Admissions: admissions, AdmissionIdentityKey: ident, Restore: finalRestore,
 			}); err != nil {
 				log.Printf("submit: admission record write for %s failed: %v", txid, err)
-				return verdictResponse(c, verdictUnavailable, "admission record write failed: "+err.Error(), "")
+				return verdictResponse(c, verdictUnavailable, "admission record write failed", "")
 			}
 		}
 		return c.Status(fiber.StatusOK).JSON(entries)
 	}
 }
-
-// postEngineWriteTimeout bounds the writes /submit makes after a failed engine call (compensation, refusal record).
-const postEngineWriteTimeout = 10 * time.Second
 
 // discovered reports whether topic is a token topic Discover found in Mongo and registered (an error: the look-up
 // failed).
@@ -294,13 +337,13 @@ func serveKnownVerdict(c *fiber.Ctx, ctx context.Context, d submitDeps, txid, pa
 	if d.recorder != nil {
 		record, err := d.recorder.GetAdmission(ctx, txid)
 		if err != nil {
-			return true, k, verdictResponse(c, verdictUnavailable, "admission record lookup failed: "+err.Error(), "")
+			return true, k, verdictResponse(c, verdictUnavailable, logCause(c, "admission record lookup failed", err), "")
 		}
 		if record != nil {
 			if record.EvictedAt != "" {
 				return true, k, verdictResponse(c, verdictEvicted, evictedDescription(txid), "")
 			}
-			if record.RefusedCode != "" && record.RefusedPayloadHash == payloadHash {
+			if record.ReplayableRefusal(payloadHash) {
 				return true, k, verdictResponse(c,
 					Verdict{Code: record.RefusedCode, HTTP: fiber.StatusBadRequest, Retryable: false, Final: true},
 					record.RefusedDescription, record.RefusedSpendTxid)
@@ -311,7 +354,7 @@ func serveKnownVerdict(c *fiber.Ctx, ctx context.Context, d submitDeps, txid, pa
 	if d.proof != nil {
 		proof, err := d.proof(ctx, txid)
 		if err != nil {
-			return true, k, verdictResponse(c, verdictUnavailable, "applied-transaction lookup failed: "+err.Error(), "")
+			return true, k, verdictResponse(c, verdictUnavailable, logCause(c, "applied-transaction lookup failed", err), "")
 		}
 		k.proof = proof
 	}
@@ -341,7 +384,7 @@ func serveKnownVerdict(c *fiber.Ctx, ctx context.Context, d submitDeps, txid, pa
 	if d.recorder != nil && len(finalize) > 0 {
 		if err := d.recorder.RecordAdmission(ctx, mandala.AdmissionRecord{Txid: txid, Topics: topics, Admissions: finalize, AdmissionIdentityKey: ident}); err != nil {
 			log.Printf("submit: finalizing the admission record of %s from the applied proof failed: %v", txid, err)
-			return true, k, verdictResponse(c, verdictUnavailable, "admission record write failed: "+err.Error(), "")
+			return true, k, verdictResponse(c, verdictUnavailable, "admission record write failed", "")
 		}
 	}
 	return true, k, c.Status(fiber.StatusOK).JSON(body)
@@ -540,9 +583,13 @@ func submitGateMiddleware(g SubmitGate) fiber.Handler {
 		}
 		release, err := g.Enter(c.UserContext(), dedupeTopics(topics))
 		if err != nil {
-			return verdictResponse(c, hostRuleVerdict(mandala.CodeUnavailable), "maintenance gate unavailable: "+err.Error(), "")
+			return verdictResponse(c, hostRuleVerdict(mandala.CodeUnavailable), logCause(c, "maintenance gate unavailable", err), "")
 		}
 		defer release()
+		// The slot is held: from here the request deadline no longer applies, the phase budgets do.
+		ctx, cancel := phaseContext(c.UserContext(), preEngineBudget)
+		defer cancel()
+		c.SetUserContext(ctx)
 		return c.Next()
 	}
 }
@@ -597,6 +644,9 @@ func submitHostRulesMiddleware(h hostRules) fiber.Handler {
 		admit, err := h.precheck(ctx, parsed, txHash)
 		if err != nil {
 			sv := VerdictForSubmitError(err)
+			if sv.Cause != nil {
+				log.Printf("submit: registry precheck of %s failed: %v", txid, sv.Cause)
+			}
 			if sv.Persistable() && h.rec != nil {
 				if perr := h.rec.MarkRefused(ctx, mandala.Refusal{
 					Txid:        txid,
@@ -617,7 +667,7 @@ func submitHostRulesMiddleware(h hostRules) fiber.Handler {
 		// Shared gate slot held (step 0) → registrar mutex (inside Ensure). A false result (allowlisted out) falls
 		// through to the pre-check, which answers 400 unknown-topic: tm_color_<txid>_0 and writes nothing.
 		if _, err := h.registrar.Ensure(tokenID); err != nil {
-			return verdictResponse(c, hostRuleVerdict(mandala.CodeUnavailable), "token topic registration failed: "+err.Error(), "")
+			return verdictResponse(c, hostRuleVerdict(mandala.CodeUnavailable), logCause(c, "token topic registration failed", err), "")
 		}
 		return c.Next()
 	}

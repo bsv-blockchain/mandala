@@ -9,7 +9,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
+	"github.com/bsv-blockchain/go-sdk/transaction"
 )
 
 // The color-* query shapes on ls_color_<assetId> (contract §6, 0207:741-775). They exist for interface
@@ -108,7 +110,19 @@ func colorOutpoint(raw json.RawMessage) (Outpoint, bool) {
 
 // assetStateReader is the one StateStore read the spendability answer needs (*Store and memStore).
 type assetStateReader interface {
-	GetAssetState(ctx context.Context, tokenID string) (AssetAdminState, error)
+	GetAssetStateFor(ctx context.Context, tokenID string, outpoints, identities []string) (AssetAdminState, error)
+}
+
+// ColorOutputReader is the engine read the color-* answers need: for each asked outpoint on topic, whether the engine
+// holds an output document (a key of the map) and whether it is marked spent (its value), in one query that reads no
+// BEEF. *enginestore.Store implements it.
+type ColorOutputReader interface {
+	OutputSpendStates(ctx context.Context, topic string, ops []transaction.Outpoint) (map[transaction.Outpoint]bool, error)
+}
+
+// liveAdmissionReader reads, in one query, which of txids have an admission record that is not evicted (*Store).
+type liveAdmissionReader interface {
+	LiveAdmissions(ctx context.Context, txids []string) (map[string]bool, error)
 }
 
 // colorAnswer is the answer to a validated color-* query on topic, as outpoints in query order (a subset of the
@@ -119,39 +133,46 @@ type assetStateReader interface {
 //	color-admission   = every admitted op;
 //	color-spendability = admitted AND unspent AND not reissued (evictedOutpoints) AND not frozen.
 //
-// Every read is live (no cache); each txid's record is read once, the asset state at most once. Any read fault
-// wraps ErrLookupUnavailable. The answer is read-only, so a crash, a retry or a concurrent query changes nothing.
-func colorAnswer(ctx context.Context, q ColorQuery, topic, tokenID string, eng EngineOutputReader, adm AdmissionReader, states assetStateReader) ([]Outpoint, error) {
+// Every read is live (no cache) and batched: one engine read of every outpoint (no BEEF), one admission read of every
+// txid, and for spendability one asset-state read of the asked outpoints' entries. Any read fault wraps
+// ErrLookupUnavailable. The answer is read-only, so a crash, a retry or a concurrent query changes nothing.
+func colorAnswer(ctx context.Context, q ColorQuery, topic, tokenID string, eng ColorOutputReader, adm liveAdmissionReader, states assetStateReader) ([]Outpoint, error) {
 	service := colorLookupPrefix + tokenID
 	spendability := q.Type == ColorSpendability
-	type engineState struct{ found, spent bool }
-	seenState := make([]engineState, len(q.Outpoints))
-	txids := make([]string, 0, len(q.Outpoints))
-	admitted := map[string]bool{}
+	asked := make([]transaction.Outpoint, len(q.Outpoints))
 	for i, op := range q.Outpoints {
-		_, spent, _, found, err := eng.AdmittedOutputState(ctx, op.Txid, op.OutputIndex, topic)
+		h, err := chainhash.NewHashFromHex(op.Txid)
 		if err != nil {
-			return nil, lookupUnavailable(service, fmt.Errorf("engine output %s.%d: %w", op.Txid, op.OutputIndex, err))
+			return nil, fmt.Errorf("%s: outpoint %s.%d: %w", service, op.Txid, op.OutputIndex, err)
 		}
-		seenState[i] = engineState{found: found, spent: spent}
+		asked[i] = transaction.Outpoint{Txid: *h, Index: op.OutputIndex}
+	}
+	held, err := eng.OutputSpendStates(ctx, topic, asked)
+	if err != nil {
+		return nil, lookupUnavailable(service, fmt.Errorf("engine outputs: %w", err))
+	}
+	var txids, candidates []string
+	seenTxid := map[string]bool{}
+	for i, op := range q.Outpoints {
+		spent, found := held[asked[i]]
 		if !found || (spendability && spent) {
 			continue
 		}
-		if _, queued := admitted[op.Txid]; !queued {
-			admitted[op.Txid] = false
+		candidates = append(candidates, op.Txid+"."+strconv.FormatUint(uint64(op.OutputIndex), 10))
+		if !seenTxid[op.Txid] {
+			seenTxid[op.Txid] = true
 			txids = append(txids, op.Txid)
 		}
 	}
-	for _, txid := range txids {
-		rec, err := adm.GetAdmission(ctx, txid)
-		if err != nil {
-			return nil, lookupUnavailable(service, fmt.Errorf("admission record %s: %w", txid, err))
+	admitted := map[string]bool{}
+	if len(txids) > 0 {
+		if admitted, err = adm.LiveAdmissions(ctx, txids); err != nil {
+			return nil, lookupUnavailable(service, fmt.Errorf("admission records: %w", err))
 		}
-		admitted[txid] = rec != nil && rec.EvictedAt == ""
 	}
 	var frozen, reissued map[string]bool
 	if spendability && len(txids) > 0 {
-		state, err := states.GetAssetState(ctx, tokenID)
+		state, err := states.GetAssetStateFor(ctx, tokenID, candidates, nil)
 		if err != nil {
 			return nil, lookupUnavailable(service, fmt.Errorf("asset state %s: %w", tokenID, err))
 		}
@@ -163,13 +184,13 @@ func colorAnswer(ctx context.Context, q ColorQuery, topic, tokenID string, eng E
 	}
 	out := make([]Outpoint, 0, len(q.Outpoints))
 	for i, op := range q.Outpoints {
-		s := seenState[i]
-		if !s.found || !admitted[op.Txid] {
+		spent, found := held[asked[i]]
+		if !found || !admitted[op.Txid] {
 			continue
 		}
 		if spendability {
 			key := op.Txid + "." + strconv.FormatUint(uint64(op.OutputIndex), 10)
-			if s.spent || frozen[key] || reissued[key] {
+			if spent || frozen[key] || reissued[key] {
 				continue
 			}
 		}

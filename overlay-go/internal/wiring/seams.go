@@ -168,6 +168,14 @@ func compensateSpend(ctx context.Context, es *enginestore.Store, store *mandala.
 	if _, err := restoreLiveInputs(ctx, es, store, spent); err != nil {
 		return fmt.Errorf("wiring: restore inputs spent by %s: %w", spendTxid, err)
 	}
+	if !fence() {
+		return errFenceLost
+	}
+	// tm_mandala_kyc claims the registry before the broadcast: a registry deploy that never got out releases it (a
+	// no-op unless <txid>_0 holds the claim).
+	if err := store.ReleaseKYCRegistryClaim(ctx, spendTxid+"_0"); err != nil {
+		return fmt.Errorf("wiring: release the registry claim of %s: %w", spendTxid, err)
+	}
 	return nil
 }
 

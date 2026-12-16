@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -25,9 +26,14 @@ import (
 	"github.com/sirdeggen/mandala/fuelkeeper/internal/config"
 	"github.com/sirdeggen/mandala/fuelkeeper/internal/fuel"
 	"github.com/sirdeggen/mandala/fuelkeeper/internal/store"
+	"github.com/sirdeggen/mandala/fuelkeeper/internal/token"
 )
 
-const asset = "abababababababababababababababababababababababababababababababab.0"
+const asset = "abababababababababababababababababababababababababababababababab_0"
+
+// testIssuerIdentity is FK_ISSUER_IDENTITY_KEY: the public key of an issuer
+// whose private key the keeper never sees (generator point G).
+const testIssuerIdentity = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
 
 type harness struct {
 	d      *Drafter
@@ -37,7 +43,8 @@ type harness struct {
 	v      *auth.Verifier
 	cfg    config.Config
 	now    time.Time
-	issuer *ec.PrivateKey
+	fuel   *ec.PrivateKey // the keeper's own wallet key (FK_FUEL_ROOT_KEY)
+	issuer string         // FK_ISSUER_IDENTITY_KEY: a public key only
 	reqPW  *sdk.ProtoWallet
 	reqHex string
 }
@@ -47,8 +54,9 @@ type harness struct {
 func newHarness(t *testing.T, fuelRows int, env ...string) *harness {
 	t.Helper()
 	vars := map[string]string{
-		"ISSUER_ROOT_KEY": "dc745c57de627a6d3a3ca549e0f9fb6b8f779108a1fe6fe290cc4df3461125d6", "FK_API_KEY": "0123456789abcdef0123456789abcdef",
-		"FK_STORAGE_CONFIG": "x", "FK_NETWORK": "test", "FUEL_ASSET_IDS": asset,
+		"FK_FUEL_ROOT_KEY": "dc745c57de627a6d3a3ca549e0f9fb6b8f779108a1fe6fe290cc4df3461125d6", "FK_API_KEY": "0123456789abcdef0123456789abcdef",
+		"FK_ISSUER_IDENTITY_KEY": testIssuerIdentity,
+		"FK_STORAGE_CONFIG":      "x", "FK_NETWORK": "test", "FUEL_ASSET_IDS": asset,
 	}
 	require.Zero(t, len(env)%2, "env overrides come in key, value pairs")
 	for i := 0; i < len(env); i += 2 {
@@ -58,8 +66,9 @@ func newHarness(t *testing.T, fuelRows int, env ...string) *harness {
 	require.NoError(t, err)
 	now := time.Unix(1_758_500_000, 0)
 	h := &harness{now: now, cfg: cfg}
-	h.issuer, _ = ec.PrivateKeyFromHex(cfg.IssuerRootKeyHex)
-	h.src = fuel.NewFake(h.issuer)
+	h.fuel, _ = ec.PrivateKeyFromHex(cfg.FuelRootKeyHex)
+	h.issuer = cfg.IssuerIdentityKey
+	h.src = fuel.NewFake(h.fuel)
 	for i := 0; i < fuelRows; i++ {
 		h.src.AddFuel(t, cfg.Denomination)
 	}
@@ -177,7 +186,7 @@ func (h *harness) signedRequest(t *testing.T, pw *sdk.ProtoWallet, requester, as
 	sig, err := auth.Sign(context.Background(), pw, nonce, msg)
 	require.NoError(t, err)
 	return Request{AssetID: assetID, N: n, M: m, Requester: requester, Nonce: nonce, Ts: h.now.Unix(), Sig: sig,
-		FeeRatePerKb: 10, IssuerIdentityKey: h.issuer.PubKey().ToDERHex()}
+		FeeRatePerKb: 10, IssuerIdentityKey: h.issuer}
 }
 
 // wire pins the §3.1 status and retryable flag of every refusal code.
@@ -210,9 +219,29 @@ func TestDraft_WorkedExample(t *testing.T) {
 	p := res.Pairs[0]
 	require.Equal(t, 0, p.Vin)
 	require.Equal(t, 0, p.Vout)
-	require.Equal(t, "fee-"+p.FuelOutpoint, p.KeyID)
-	require.Equal(t, h.issuer.PubKey().ToDERHex(), p.Counterparty)
+	require.Equal(t, token.ColorKeyID, p.KeyID)
+	require.True(t, token.ValidRemittance(p.DerivationPrefix), p.DerivationPrefix)
+	require.True(t, token.ValidRemittance(p.DerivationSuffix), p.DerivationSuffix)
+	require.NotEqual(t, p.DerivationPrefix, p.DerivationSuffix)
+	protocol, err := token.ColorProtocol(asset, p.DerivationPrefix, p.DerivationSuffix)
+	require.NoError(t, err)
+	require.Equal(t, [2]any{2, protocol.Protocol}, p.ProtocolID)
+	// The fee key is derived by the keeper's own (fuel) wallet, so the payer
+	// derives it with the fuel identity as counterparty, not the issuer's.
+	require.Equal(t, h.fuel.PubKey().ToDERHex(), p.Counterparty)
 	require.Equal(t, "20", p.FeeAmount)
+
+	// The fee output is a 1Color value output of F tokens locked to the key the
+	// requester derives for the keeper's fuel wallet under the returned p color tuple.
+	feeKey, err := h.reqPW.GetPublicKey(context.Background(), sdk.GetPublicKeyArgs{EncryptionArgs: sdk.EncryptionArgs{
+		ProtocolID:   protocol,
+		KeyID:        p.KeyID,
+		Counterparty: sdk.Counterparty{Type: sdk.CounterpartyTypeOther, Counterparty: h.fuel.PubKey()},
+	}}, "test")
+	require.NoError(t, err)
+	wantFee, err := token.LockValue(asset, 20, feeKey.PublicKey.Hash())
+	require.NoError(t, err)
+	require.Equal(t, wantFee.String(), p.FeeScript)
 
 	tx, err := transaction.NewTransactionFromHex(res.DraftTx)
 	require.NoError(t, err)
@@ -289,7 +318,7 @@ func TestDraft_SkeletonSurvivesExtension(t *testing.T) {
 func TestDraft_Refusals(t *testing.T) {
 	h := newHarness(t, 4) // two k=2 drafts below fill MaxOutstanding
 	ctx := context.Background()
-	const other = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd.0"
+	const other = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd_0"
 
 	// shape/auth precede eligibility: an assetId changed after signing
 	// invalidates the signature.
@@ -326,7 +355,16 @@ func TestDraft_Refusals(t *testing.T) {
 	r = h.request(t, 1, 3, 7)
 	r.IssuerIdentityKey = h.reqHex
 	_, ref, _ = h.d.Draft(ctx, r)
-	require.Equal(t, "ERR_FUEL_INELIGIBLE", ref.Code, "issuer key must be this keeper's identity")
+	require.Equal(t, "ERR_FUEL_INELIGIBLE", ref.Code, "issuer key must be the configured issuer identity")
+	wire(t, ref)
+
+	// The keeper's own (fuel) identity is not the issuer: an overlay asset
+	// state naming it is refused.
+	r = h.request(t, 1, 3, 0x29)
+	r.IssuerIdentityKey = h.fuel.PubKey().ToDERHex()
+	_, ref, _ = h.d.Draft(ctx, r)
+	require.NotNil(t, ref, "the fuel identity must not pass as the issuer")
+	require.Equal(t, "ERR_FUEL_INELIGIBLE", ref.Code)
 	wire(t, ref)
 
 	require.NoError(t, h.st.Deny(ctx, h.reqHex, "test", "x.0"))
@@ -389,7 +427,7 @@ func TestDraft_NeverReissuesAReleasedRow(t *testing.T) {
 	n, err := h.st.ReleaseRequest(ctx, res.RequestID)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, n)
-	ok, err := h.st.SetRechecked(ctx, first, true)
+	ok, err := h.st.SetRechecked(ctx, first, true, 0)
 	require.NoError(t, err)
 	require.True(t, ok)
 
@@ -408,7 +446,7 @@ func TestDraft_NeverReissuesAReleasedRow(t *testing.T) {
 	only := res.Pairs[0].FuelOutpoint
 	_, err = h1.st.ReleaseRequest(ctx, res.RequestID)
 	require.NoError(t, err)
-	ok, err = h1.st.SetRechecked(ctx, only, true)
+	ok, err = h1.st.SetRechecked(ctx, only, true, 0)
 	require.NoError(t, err)
 	require.True(t, ok)
 	h1.useSource(&relistSource{Fake: h1.src, extra: h1.src.Row(only)})
@@ -672,4 +710,76 @@ func mustP2PKHUnlock(t *testing.T, k *ec.PrivateKey) *p2pkh.P2PKH {
 	u, err := p2pkh.Unlock(k, &f)
 	require.NoError(t, err)
 	return u
+}
+
+// The quota gate holds against a concurrent burst of drafts from one
+// requester: rows are claimed only after the gate, so the gate must count
+// requests already admitted. With MaxOutstanding=1 exactly one of the burst
+// gets fuel; the rest are refused with ERR_FUEL_QUOTA. Run with -race.
+func TestDraft_ConcurrentBurstHonoursMaxOutstanding(t *testing.T) {
+	h := newHarness(t, 40, "FUEL_MAX_OUTSTANDING", "1")
+	reqs := make([]Request, 12)
+	for i := range reqs {
+		reqs[i] = h.request(t, 1, 3, byte(0x40+i))
+	}
+	var (
+		wg             sync.WaitGroup
+		mu             sync.Mutex
+		granted, quota int
+		other          []string
+	)
+	for _, r := range reqs {
+		wg.Go(func() {
+			res, ref, err := h.d.Draft(context.Background(), r)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil && ref == nil && res != nil:
+				granted++
+			case ref != nil && ref.Code == CodeQuota:
+				quota++
+			default:
+				other = append(other, fmt.Sprintf("res=%v ref=%+v err=%v", res != nil, ref, err))
+			}
+		})
+	}
+	wg.Wait()
+	require.Empty(t, other)
+	require.Equal(t, 1, granted, "MaxOutstanding=1 must hold under a burst")
+	require.Equal(t, len(reqs)-1, quota)
+}
+
+// A request refused after the gate (here: no fuel) ends its in-flight entry,
+// so it does not keep counting as outstanding.
+func TestDraft_FailedDraftEndsInFlight(t *testing.T) {
+	h := newHarness(t, 0, "FUEL_MAX_OUTSTANDING", "1")
+	_, ref, err := h.d.Draft(context.Background(), h.request(t, 1, 3, 0x60))
+	require.NoError(t, err)
+	require.Equal(t, CodeUnavailable, ref.Code)
+	h.src.AddFuel(t, h.cfg.Denomination)
+	res, ref, err := h.d.Draft(context.Background(), h.request(t, 1, 3, 0x61))
+	require.NoError(t, err)
+	require.Nil(t, ref, "the failed draft must not hold the requester's only outstanding slot")
+	require.NotNil(t, res)
+}
+
+// FUEL_REQUESTER_ALLOWLIST limits drafts to listed requesters: a fresh key,
+// however well signed, is refused like a denied one (403, not retryable:
+// only an operator config change alters the answer).
+func TestDraft_RequesterAllowlist(t *testing.T) {
+	listedPW, listed := newRequester(t)
+	h := newHarness(t, 4, "FUEL_REQUESTER_ALLOWLIST", listed)
+	_, ref, err := h.d.Draft(context.Background(), h.request(t, 1, 3, 0x70))
+	require.NoError(t, err)
+	require.NotNil(t, ref, "an unlisted requester is refused")
+	require.Equal(t, CodeDenied, ref.Code)
+	require.Equal(t, 403, ref.HTTP)
+	require.False(t, ref.Retryable)
+	wire(t, ref)
+
+	h.reqPW, h.reqHex = listedPW, listed
+	res, ref, err := h.d.Draft(context.Background(), h.request(t, 1, 3, 0x71))
+	require.NoError(t, err)
+	require.Nil(t, ref, "a listed requester drafts")
+	require.NotNil(t, res)
 }

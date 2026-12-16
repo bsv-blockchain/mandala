@@ -8,10 +8,10 @@ import { Spinner } from '../ui/spinner'
 import { useWallet } from '../../context/WalletContext'
 import { guardIdentityKey } from '@bsv/mandala/submitGuards'
 import { registryFlight, BusyError } from '@bsv/mandala/singleFlight'
-import { registryIsLive } from '@bsv/mandala/registry'
 import { REGISTRY_TOPIC } from '@bsv/mandala'
 import { useOverlayRegistry, useRegistryAuth } from '../../hooks/useRegistry'
 import { useRegistryMutations } from '../../hooks/useRegistryMutations'
+import { registryGateView } from './registryGate'
 import { cn } from '@/lib/utils'
 
 /**
@@ -41,12 +41,14 @@ export default function IdentityRegistry () {
   })
 
   const rows = overlayQuery.data ?? []
-  const live = registryIsLive(rows)
+  // A failed issuer-signed read (401, clock skew, overlay down) must not render as "KYC gate: Off" or prompt to open
+  // a chain that may already exist.
+  const view = registryGateView(overlayQuery, authQuery)
+  const live = view.gate === 'on'
   const admitted = rows.filter(r => r.status === 'admitted')
   const revoked = rows.filter(r => r.status === 'revoked')
-  const authReady = authQuery.isFetched
   const holdsAuth = authQuery.data != null
-  const needsOpen = authReady && !holdsAuth
+  const needsOpen = view.needsOpen
   const busy = open.isPending || admit.isPending || revoke.isPending
 
   const targetKey = (resolvedIdentityKey || publicKeyInput).trim()
@@ -103,8 +105,8 @@ export default function IdentityRegistry () {
         <div className="flex-1 min-w-0">
           <div className="text-[10.5px] text-subtle-foreground mb-[7px] font-medium">KYC gate</div>
           <div className="flex items-center gap-[6px]">
-            <div className={cn('w-[7px] h-[7px] rounded-full shrink-0', live ? 'bg-warning' : 'bg-success')} />
-            <span className="text-[13px] font-semibold">{live ? 'On' : 'Off'}</span>
+            <div className={cn('w-[7px] h-[7px] rounded-full shrink-0', view.gate === 'unknown' ? 'bg-muted' : live ? 'bg-warning' : 'bg-success')} />
+            <span className="text-[13px] font-semibold">{view.gate === 'unknown' ? 'Unknown' : live ? 'On' : 'Off'}</span>
           </div>
         </div>
         <div className="w-px bg-separator self-stretch mx-4" />
@@ -119,8 +121,16 @@ export default function IdentityRegistry () {
         </div>
       </div>
 
+      {view.error != null && (
+        <div className="bg-card border border-border rounded-md px-[18px] py-4 text-[13px] text-destructive">
+          Could not read the identity registry: {view.error}
+        </div>
+      )}
+
       <p className="text-[12px] text-subtle-foreground leading-[1.55]">
-        {live
+        {view.gate === 'unknown'
+          ? 'The KYC gate state is not known until the overlay answers this wallet\'s signed registry read.'
+          : live
           ? 'The overlay refuses transfers that name a key not on this list (issuer excepted). Per-asset allow/block lists in Operations are a second, independent gate.'
           : 'Registering a token does not start this chain. Open it below — that admits you as issuer and writes the live authorization into this wallet. After that, every counterparty must be admitted here.'}
       </p>

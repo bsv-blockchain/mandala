@@ -355,3 +355,35 @@ func TestCompensationAfterTheTenureEndedIsHandedToTheNextWriter(t *testing.T) {
 		t.Fatal("the next writer did not finish the cut-off compensation")
 	}
 }
+
+// S18 review P1-4: the manager claims the KYC registry before the broadcast, so a registry deploy
+// whose broadcast fails releases its claim in the compensation; another token's claim stays.
+func TestCompensationReleasesTheRegistryClaimOfAFailedDeploy(t *testing.T) {
+	es, store := seamStores(t, "mandala3_test_wiring_compensate_kyc_claim")
+	ctx := context.Background()
+	beef, txid := seamSpendTx(t, transaction.Outpoint{Txid: *seamHash(t, 0x91), Index: 0})
+	if _, err := store.ClaimKYCRegistryTokenID(ctx, txid.String()+"_0"); err != nil {
+		t.Fatal(err)
+	}
+	compensate, _, err := prepareSubmitCompensation(es, store, nil)(ctx, beef, []string{mandala.KYCTopic})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := compensate(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := store.KYCRegistryTokenID(ctx); ok {
+		t.Fatal("the failed deploy kept the registry claim")
+	}
+
+	other := seamHash(t, 0x92).String() + "_0"
+	if _, err := store.ClaimKYCRegistryTokenID(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	if err := compensate(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if id, ok, _ := store.KYCRegistryTokenID(ctx); !ok || id != other {
+		t.Fatalf("compensation released another token's claim: %q %v", id, ok)
+	}
+}

@@ -3,24 +3,74 @@
 # via internal/mandala) — no SQLite, MySQL or Postgres, and no data volume on
 # the overlay container itself.
 #
-#   cp .env.example .env   # set SERVER_PRIVATE_KEY (openssl rand -hex 32)
+#   cp .env.example .env   # set SERVER_PRIVATE_KEY (openssl rand -hex 32),
+#                          # MONGO_INITDB_ROOT_PASSWORD and
+#                          # MONGO_OVERLAY_PASSWORD (openssl rand -hex 24)
 #   docker compose up --build
+#
+# Every compose command (up, down, logs, ps, exec) aborts until NODE_NAME and
+# the four MONGO_* credentials are set in .env: they are interpolated below.
+#
+# MongoDB runs with authentication and publishes NO host port: only the
+# overlay reaches it, over the compose network. Docker-published ports bypass
+# host firewalls such as ufw, so never add a 27017 mapping here. Two users:
+#   - root (MONGO_INITDB_ROOT_*), for administration only;
+#   - the overlay's user (MONGO_OVERLAY_*), readWrite on
+#     <NODE_NAME>_lookup_services only; MONGO_URL below is built from it and
+#     overrides the one in .env.
+# Both are created by the image's first-boot init (mongo/initdb) on a fresh
+# mongo-data volume. A volume from an older, unauthenticated stack keeps its
+# data; create the users on it in place (localhost exception), then start the
+# rest:
+#   docker compose up -d mongodb
+#   docker compose exec mongodb mongosh --quiet /docker-entrypoint-initdb.d/10-overlay-user.js
+#   docker compose up -d
+# Inspect the data with `docker compose exec mongodb mongosh -u <root user> -p`.
 #
 # Serves on host port 8081 (HOSTING_URL in .env.example, VITE_OVERLAY_URL in
 # app/.env.example). The boot log prints `identity=<pubkey>` — that is the
 # app's VITE_OVERLAY_IDENTITY_KEY.
 services:
   mongodb:
-    image: mongo:7
-    ports: ["27017:27017"]
-    volumes: ["mongo-data:/data/db"]
+    image: mongo:7@sha256:9cd8fe3671ece58fce719a18daf16aab516a971f5f5ba59bed330ae10778c20f
+    # check-env.sh refuses overlay credentials that MONGO_URL would need to
+    # escape, then hands over to the image's own entrypoint.
+    entrypoint: ["sh", "/mandala/check-env.sh"]
+    command: ["mongod"]
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_INITDB_ROOT_USERNAME:?set MONGO_INITDB_ROOT_USERNAME in .env}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_INITDB_ROOT_PASSWORD:?set MONGO_INITDB_ROOT_PASSWORD in .env}
+      MONGO_OVERLAY_USERNAME: ${MONGO_OVERLAY_USERNAME:?set MONGO_OVERLAY_USERNAME in .env}
+      MONGO_OVERLAY_PASSWORD: ${MONGO_OVERLAY_PASSWORD:?set MONGO_OVERLAY_PASSWORD in .env}
+      NODE_NAME: ${NODE_NAME:?set NODE_NAME in .env}
+    volumes:
+      - mongo-data:/data/db
+      - ./mongo/check-env.sh:/mandala/check-env.sh:ro
+      - ./mongo/initdb:/docker-entrypoint-initdb.d:ro
+    # Healthy once the overlay user can log in on the container's network
+    # address. The image's first-boot init runs a temporary mongod on
+    # 127.0.0.1 only, so this cannot pass before init has finished.
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet --host \"$$(hostname -i | cut -d ' ' -f1)\" --eval 'db.getSiblingDB(\"admin\").auth(process.env.MONGO_OVERLAY_USERNAME, process.env.MONGO_OVERLAY_PASSWORD).ok' | grep -qx 1"]
+      interval: 5s
+      timeout: 10s
+      retries: 12
+      start_period: 30s
   overlay-go:
     build: .
     env_file: .env
     environment:
-      MONGO_URL: mongodb://mongodb:27017/mandala
+      # The overlay logs in as the readWrite user created by
+      # mongo/initdb/10-overlay-user.js, never as root; the root credentials
+      # that env_file would pass in are blanked.
+      MONGO_URL: mongodb://${MONGO_OVERLAY_USERNAME}:${MONGO_OVERLAY_PASSWORD}@mongodb:27017/mandala?authSource=admin
+      MONGO_INITDB_ROOT_USERNAME: ""
+      MONGO_INITDB_ROOT_PASSWORD: ""
     ports: ["8081:8080"]
-    depends_on: ["mongodb"]
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    restart: unless-stopped
     # Graceful shutdown waits up to 10s (cmd/overlay/main.go shutdownTimeout);
     # compose must not SIGKILL before that deadline.
     stop_grace_period: 15s

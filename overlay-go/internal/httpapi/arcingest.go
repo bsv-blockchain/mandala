@@ -160,9 +160,10 @@ func arcIngestHandler(h MerkleProofHandler, callbackToken string, queue Eviction
 		if err != nil {
 			return errorResponse(c, fiber.StatusBadRequest, "invalid merklePath: "+err.Error())
 		}
-		// A writer whose tenure ended (or a request cancelled with it) answers a retryable 503, before the proof is
-		// written and when the write failed, so Arcade re-delivers to the next writer; only a refusal of the proof
-		// itself is a 400.
+		// A writer whose tenure ended (or a request cancelled with it) answers notWriter's retryable 503, before the
+		// proof is written and when the write was cut off, so Arcade re-delivers to the next writer. Any other fault
+		// (a store fault, or a chain tracker that does not know the block yet) is a retryable 503 too, so Arcade
+		// re-delivers instead of dropping the proof. The cause is logged, never sent (S19).
 		ctx := c.UserContext()
 		if !writerFenceHolds(ctx) || ctx.Err() != nil {
 			return notWriter(c)
@@ -172,7 +173,7 @@ func arcIngestHandler(h MerkleProofHandler, callbackToken string, queue Eviction
 				log.Printf("arc-ingest: the proof of %s was cut off (%v); Arcade will retry", body.Txid, err)
 				return notWriter(c)
 			}
-			return errorResponse(c, fiber.StatusBadRequest, err.Error())
+			return errorResponse(c, fiber.StatusServiceUnavailable, logCause(c, "failed to apply merkle proof", err))
 		}
 
 		return c.Status(fiber.StatusOK).JSON(fiber.Map{

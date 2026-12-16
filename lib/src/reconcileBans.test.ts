@@ -33,4 +33,14 @@ describe('reconcileBans', () => {
     expect(done).toEqual([])
     expect(w.relinquishOutput).not.toHaveBeenCalled()
   })
+
+  it('S13: sees a held output past the first 1000', async () => {
+    resolveAssetState.mockResolvedValue({ evictedOutpoints: ['held.1300'] })
+    const all = Array.from({ length: 1500 }, (_, i) => ({ outpoint: `held.${i}` }))
+    const w = {
+      relinquishOutput: vi.fn().mockResolvedValue({}),
+      listOutputs: vi.fn(async (a: any) => ({ totalOutputs: all.length, outputs: all.slice(a.offset ?? 0, (a.offset ?? 0) + a.limit) }))
+    } as any
+    expect(await reconcileBans(w, ['asset.0'])).toEqual(['held.1300'])
+  })
 })
