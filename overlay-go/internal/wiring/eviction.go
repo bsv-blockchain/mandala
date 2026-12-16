@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"slices"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 
 	"github.com/sirdeggen/mandala/overlay-go/internal/enginestore"
@@ -15,13 +17,17 @@ import (
 	"github.com/sirdeggen/mandala/overlay-go/internal/mandala"
 )
 
-// evictDeps are the stores eviction mutates, the quiesce that keeps it off every live fold and reconcile, and the chain
-// tracker a stored merkle proof is re-checked against (nil: every stored proof counts).
+// evictDeps are the stores eviction mutates, the locks that keep it off every live fold and reconcile of the topics it
+// writes (nil: no locking, the caller excludes), and the chain tracker a stored merkle proof is re-checked against
+// (nil: every stored proof counts). beforeLock and locked are test hooks: between computing an attempt's keys and
+// locking them, and once they are held and confirmed.
 type evictDeps struct {
-	es      *enginestore.Store
-	store   *mandala.Store
-	quiesce func(ctx context.Context, fn func(context.Context) error) error
-	tracker chaintracker.ChainTracker
+	es         *enginestore.Store
+	store      *mandala.Store
+	locks      *maintenance.Locks
+	tracker    chaintracker.ChainTracker
+	beforeLock func(keys []string)
+	locked     func(keys []string)
 }
 
 // evictError's Error() is the retry text of overlay/src/eviction.ts (the eviction worker records it as the entry's
@@ -43,9 +49,19 @@ var errOnChainEvidence = errors.New("on-chain evidence")
 // its decision durably before the first evictOnce.
 type evictPlan func(ctx context.Context, closure []string) error
 
+// evictLockAttempts is how many times evictTx computes its keys, locks them and finds the closure grown past them.
+const evictLockAttempts = 3
+
 // evictTx is the terminal-status eviction (TT §6.5): the exact inverse of admission for inputs, per topic, over root
-// and every admitted transaction standing on its outputs. It is the only place eviction takes the locks (the reconcile
-// lock, then the submit gate, exclusively), held across the closure computation, the plan and the evictions, so no
+// and every admitted transaction standing on its outputs. It is the only place eviction takes the locks, and it holds,
+// exclusively, every topic the closure can write (evictionKeys) and nothing else (finding P1: a submit on another
+// token neither waits for it nor holds it up). The closure and its keys are computed with no lock, the keys taken in
+// canonical order, and both computed again under the locks: a submit admitted in between on a topic not taken can have
+// grown the closure, so the run releases and starts over with the larger set (at most evictLockAttempts times, then a
+// retryable error). A submit on a held topic waits; one that could grow the closure must name a held topic (it spends
+// an output of a closure member, which exists only on topics that member was admitted to), so the confirmed set stays
+// complete while it is held. A closure whose keys cannot be listed (evictionKeys' quiesce) runs inside the overlay-wide
+// quiesce instead. The locks are held across the confirmed closure, the plan and the evictions, so no
 // submit can add a descendant in between. Before the plan, a closure holding a transaction with a stored merkle proof
 // is refused (errOnChainEvidence). recorded is a closure decided earlier (nil for a first run); see evictionClosure.
 // evictClosure checks each member again right before evicting it, since proof ingest does not take these locks.
@@ -72,35 +88,202 @@ type evictPlan func(ctx context.Context, closure []string) error
 // live forever, an overlay state no chain can match.
 func evictTx(d evictDeps) func(ctx context.Context, root string, recorded []string, plan evictPlan) (mandala.EvictionOutcome, error) {
 	return func(ctx context.Context, root string, recorded []string, plan evictPlan) (mandala.EvictionOutcome, error) {
-		var out mandala.EvictionOutcome
-		run := func(ctx context.Context) error {
+		if d.locks == nil {
 			closure, err := evictionClosure(ctx, d, root, recorded)
 			if err != nil {
-				return &evictError{msg: fmt.Sprintf("could not find the transactions spending the outputs of %s; retry", root), cause: err}
+				return mandala.EvictionOutcome{}, closureError(root, err)
 			}
-			if err := refuseOnChain(ctx, d, closure); err != nil {
-				return err
+			return evictPlanned(ctx, d, closure, plan)
+		}
+		for range evictLockAttempts {
+			closure, err := evictionClosure(ctx, d, root, recorded)
+			if err != nil {
+				return mandala.EvictionOutcome{}, closureError(root, err)
 			}
-			if plan != nil {
-				if err := plan(ctx, closure); err != nil {
-					return err
+			keys, whole, err := evictionKeys(ctx, d, closure)
+			if err != nil {
+				return mandala.EvictionOutcome{}, keysError(root, err)
+			}
+			if d.beforeLock != nil {
+				d.beforeLock(keys)
+			}
+			var release func()
+			if whole {
+				release, err = d.locks.Quiesce(ctx)
+			} else {
+				release, err = d.locks.Exclusive(ctx, keys)
+			}
+			var busy *maintenance.BusyError
+			var wait *maintenance.WaitError
+			if errors.As(err, &busy) || errors.As(err, &wait) {
+				return mandala.EvictionOutcome{}, &evictError{msg: fmt.Sprintf("the overlay is busy with maintenance, so %s could not be evicted; retry", root), cause: err}
+			}
+			if err != nil {
+				return mandala.EvictionOutcome{}, err
+			}
+			out, done, err := func() (mandala.EvictionOutcome, bool, error) {
+				defer release()
+				sctx, cancel := context.WithTimeout(ctx, maintenance.SectionTimeout)
+				defer cancel()
+				closure, err := evictionClosure(sctx, d, root, recorded)
+				if err != nil {
+					return mandala.EvictionOutcome{}, true, closureError(root, err)
+				}
+				now, nowWhole, err := evictionKeys(sctx, d, closure)
+				if err != nil {
+					return mandala.EvictionOutcome{}, true, keysError(root, err)
+				}
+				if !whole && (nowWhole || !subset(now, keys)) {
+					return mandala.EvictionOutcome{}, false, nil
+				}
+				if d.locked != nil {
+					d.locked(keys)
+				}
+				out, err := evictPlanned(sctx, d, closure, plan)
+				return out, true, err
+			}()
+			if done {
+				return out, err
+			}
+		}
+		return mandala.EvictionOutcome{}, &evictError{msg: fmt.Sprintf("the transactions spending the outputs of %s kept changing, so it could not be evicted; retry", root)}
+	}
+}
+
+func closureError(root string, err error) error {
+	return &evictError{msg: fmt.Sprintf("could not find the transactions spending the outputs of %s; retry", root), cause: err}
+}
+
+func keysError(root string, err error) error {
+	return &evictError{msg: fmt.Sprintf("could not find the topics the eviction of %s writes; retry", root), cause: err}
+}
+
+// evictPlanned refuses a closure holding on-chain evidence, runs the plan, then evicts the closure.
+func evictPlanned(ctx context.Context, d evictDeps, closure []string, plan evictPlan) (mandala.EvictionOutcome, error) {
+	if err := refuseOnChain(ctx, d, closure); err != nil {
+		return mandala.EvictionOutcome{}, err
+	}
+	if plan != nil {
+		if err := plan(ctx, closure); err != nil {
+			return mandala.EvictionOutcome{}, err
+		}
+	}
+	return evictClosure(ctx, d, closure)
+}
+
+// evictionKeys lists, sorted, every topic the eviction of closure can write, per member: the topics holding its
+// outputs (deleted, and their spend marks read) or its applied records (deleted); the topics its admission record
+// names, which are the topics it marked inputs spent on (unmarked) — a transaction without a record named only topics
+// with no admission scheme, so KYC; the topics of the journal rows of the inputs it spent (rows restored there); the
+// token topics its history touched (refolded); and its own tm_color_<txid>_0 (at vout 0 a deploy's metadata and
+// registry record go).
+//
+// A member with no restore snapshot (no record, or a legacy one) is covered differently (finding F6): a resubmit of
+// it naming a topic it was not admitted on could mark its inputs spent there beside the eviction, so its keys also
+// hold every topic holding an output it spends (inputTopics). When its transaction cannot be read (no stored output
+// carries it), quiesce is true: the caller takes the overlay-wide quiesce instead of the keys.
+func evictionKeys(ctx context.Context, d evictDeps, closure []string) (keys []string, quiesce bool, err error) {
+	set := map[string]bool{}
+	for _, tx := range closure {
+		outputs, err := d.es.OutputTopics(ctx, tx)
+		if err != nil {
+			return nil, false, err
+		}
+		applied, err := d.es.AppliedTopics(ctx, tx)
+		if err != nil {
+			return nil, false, err
+		}
+		for _, topic := range append(outputs, applied...) {
+			set[topic] = true
+		}
+		rec, err := d.store.GetAdmission(ctx, tx)
+		if err != nil {
+			return nil, false, err
+		}
+		if rec == nil {
+			set[mandala.KYCTopic] = true
+		} else {
+			for _, topic := range rec.Topics {
+				set[topic] = true
+			}
+		}
+		if rec == nil || rec.Restore == nil {
+			topics, known, err := inputTopics(ctx, d.es, tx)
+			if err != nil {
+				return nil, false, err
+			}
+			if !known {
+				quiesce = true
+			}
+			for _, topic := range topics {
+				set[topic] = true
+			}
+		} else {
+			for _, op := range rec.Restore.SpentOutpoints {
+				in, vout, ok := parseOutpoint(op)
+				if !ok {
+					continue
+				}
+				topics, err := d.store.OwnerJournalTopics(ctx, in, vout)
+				if err != nil {
+					return nil, false, err
+				}
+				for _, topic := range topics {
+					set[topic] = true
 				}
 			}
-			o, err := evictClosure(ctx, d, closure)
-			out = o
-			return err
 		}
-		if d.quiesce == nil {
-			err := run(ctx)
-			return out, err
+		tokens, err := d.store.TokensTouchedBy(ctx, tx)
+		if err != nil {
+			return nil, false, err
 		}
-		err := d.quiesce(ctx, run)
-		var busy *maintenance.BusyError
-		if errors.As(err, &busy) {
-			return mandala.EvictionOutcome{}, &evictError{msg: fmt.Sprintf("the overlay is busy with maintenance, so %s could not be evicted; retry", root), cause: err}
+		for _, id := range tokens {
+			if topic, err := mandala.TokenTopic(id); err == nil {
+				set[topic] = true
+			}
 		}
-		return out, err
+		if own := mandala.TokenTopicOfTxid(tx); own != "" {
+			set[own] = true
+		}
 	}
+	return slices.Sorted(maps.Keys(set)), quiesce, nil
+}
+
+// inputTopics lists every topic holding an output of a transaction txid spends (a superset of the topics a resubmit
+// of txid could mark its inputs spent on), read from txid's own transaction in the engine. known is false when no
+// stored output of txid carries it.
+func inputTopics(ctx context.Context, es *enginestore.Store, txid string) (topics []string, known bool, err error) {
+	raw, found, err := es.RawTxHexByTxid(ctx, txid)
+	if err != nil || !found {
+		return nil, false, err
+	}
+	tx, err := transaction.NewTransactionFromHex(raw)
+	if err != nil {
+		return nil, false, err
+	}
+	seen := map[string]bool{}
+	for _, in := range tx.Inputs {
+		if in.SourceTXID == nil || seen[in.SourceTXID.String()] {
+			continue
+		}
+		seen[in.SourceTXID.String()] = true
+		got, err := es.OutputTopics(ctx, in.SourceTXID.String())
+		if err != nil {
+			return nil, false, err
+		}
+		topics = append(topics, got...)
+	}
+	return topics, true, nil
+}
+
+// subset reports whether every key of a is in b (b sorted).
+func subset(a, b []string) bool {
+	for _, k := range a {
+		if _, found := slices.BinarySearch(b, k); !found {
+			return false
+		}
+	}
+	return true
 }
 
 // refuseOnChain fails with errOnChainEvidence when any transaction in closure has on-chain evidence (onChain).

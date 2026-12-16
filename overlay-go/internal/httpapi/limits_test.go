@@ -188,7 +188,7 @@ type countingGate struct {
 	n  int
 }
 
-func (g *countingGate) Enter(context.Context) (func(), error) {
+func (g *countingGate) Enter(context.Context, []string) (func(), error) {
 	g.mu.Lock()
 	g.n++
 	g.mu.Unlock()
@@ -296,7 +296,7 @@ func TestLookupRunsUnderTheRequestDeadline(t *testing.T) {
 // blockingGate holds every submit until its context ends, like a gate behind a long exclusive section.
 type blockingGate struct{}
 
-func (blockingGate) Enter(ctx context.Context) (func(), error) {
+func (blockingGate) Enter(ctx context.Context, _ []string) (func(), error) {
 	<-ctx.Done()
 	return nil, ctx.Err()
 }

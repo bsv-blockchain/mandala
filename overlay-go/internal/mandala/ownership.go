@@ -316,16 +316,22 @@ func ResolveInputOwners(ctx context.Context, inputs []brc162.Input, env *Envelop
 // TakeBackRepair undoes a repaired row exactly as the lookup's spend does: a value row debits its
 // owner only when this call removed it; any other role takes the authority row.
 func TakeBackRepair(ctx context.Context, s RepairUndoStore, txid string, vout uint32, role brc162.Role) error {
+	_, err := takeBack(ctx, s, txid, vout, role)
+	return err
+}
+
+// takeBack is TakeBackRepair, also reporting whether this call removed a row.
+func takeBack(ctx context.Context, s RepairUndoStore, txid string, vout uint32, role brc162.Role) (bool, error) {
 	if role != brc162.RoleValue {
-		_, err := s.TakeAuthority(ctx, txid, vout)
-		return err
+		a, err := s.TakeAuthority(ctx, txid, vout)
+		return a != nil, err
 	}
 	row, err := s.TakeToken(ctx, txid, vout)
 	if row == nil {
-		return err
+		return false, err
 	}
 	// Debit whenever the row came back, even with a supply-counter fault (err): the row is gone either way.
-	return errors.Join(err, s.AdjustBalance(ctx, row.IdentityKey, row.Amount.Neg()))
+	return true, errors.Join(err, s.AdjustBalance(ctx, row.IdentityKey, row.Amount.Neg()))
 }
 
 // JournalOwners writes one journal row per verified owner (D §4.2a rule 1) with one shared

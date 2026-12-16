@@ -3,6 +3,7 @@ package mandala
 import (
 	"context"
 	"math/big"
+	"slices"
 	"testing"
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
@@ -172,6 +173,56 @@ func TestRebuildSupplyRecomputesTheCounterFromTheRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireSupply(t, s, tok, 100, "healed")
+}
+
+// RebuildSupplyIn (finding P1): the scan takes no lock; only a drifted token enters its own exclusive section, and
+// there it is summed again, so a counter that a writer in flight had settled by then is left as it is.
+func TestRebuildSupplyInLocksOnlyADriftedToken(t *testing.T) {
+	ctx := context.Background()
+	s, db := newTestStore(t)
+	tok, other, settled := stHex(0xaa)+"_0", stHex(0xbb)+"_0", stHex(0xdd)+"_0"
+	for _, r := range []TokenRecord{
+		stToken(stHex(1), 0, tok, amt(100), stKeyA),
+		stToken(stHex(2), 0, other, amt(9), stKeyA),
+		stToken(stHex(3), 0, settled, amt(7), stKeyB),
+	} {
+		if _, err := s.StoreTokenIfAbsent(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{tok, settled} { // both drift
+		if _, err := db.Collection(SupplyCollection).UpdateMany(ctx, bson.D{{Key: "tokenId", Value: id}}, bson.D{{Key: "$set", Value: bson.D{{Key: "supply", Value: amt(1)}}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var entered []string
+	exclusive := func(id string) Section {
+		return func(ctx context.Context, fn func(context.Context) error) error {
+			entered = append(entered, id)
+			if id == settled { // a writer settles the counter after the scan, before the lock is granted
+				if _, err := db.Collection(SupplyCollection).DeleteMany(ctx, bson.D{{Key: "tokenId", Value: id}}); err != nil {
+					return err
+				}
+				if _, err := db.Collection(SupplyCollection).InsertOne(ctx, bson.D{{Key: "tokenId", Value: id}, {Key: "shard", Value: 0}, {Key: "supply", Value: amt(7)}}); err != nil {
+					return err
+				}
+			}
+			return fn(ctx)
+		}
+	}
+	res, err := s.RebuildSupplyIn(ctx, exclusive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{tok, settled}; !slices.Equal(entered, want) {
+		t.Fatalf("sections entered for %v, want %v (an in-step token takes no lock)", entered, want)
+	}
+	if res.Changed != 1 || len(res.Unsafe) != 0 {
+		t.Fatalf("RebuildSupplyIn = %+v, want 1 changed (the settled token re-sums equal)", res)
+	}
+	requireSupply(t, s, tok, 100, "healed in its section")
+	requireSupply(t, s, other, 9, "untouched")
+	requireSupply(t, s, settled, 7, "settled by its writer")
 }
 
 // The supply read is O(shards + reissues): served by the {tokenId, shard} index, and the evicted rows by the token-row
