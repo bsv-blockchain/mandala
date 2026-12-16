@@ -25,7 +25,7 @@ ENV VITE_OVERLAY_URL=$VITE_OVERLAY_URL \
     VITE_MESSAGEBOX_URL=$VITE_MESSAGEBOX_URL
 RUN cd app && npm run build
 
-FROM nginx:1.30.8-alpine@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3
+FROM nginx:1.31.0-alpine@sha256:2f07d83bf561b506400dc183b1b2003803e39efbd22451f848adaba14d28c7c7
 COPY app/nginx.conf /etc/nginx/conf.d/default.conf
 COPY app/security-headers.conf /etc/nginx/snippets/security-headers.conf
 COPY --from=build /src/app/dist /usr/share/nginx/html
