@@ -284,16 +284,21 @@ Both suites must pass. Typecheck the app with `npx tsc --noEmit`.
 See `overlay-go/.env.example` for every option. Required:
 
 ```env
-NODE_NAME=mandala
+# Fresh name. The database is <NODE_NAME>_lookup_services. Never reuse
+# mandala (old-format state), mandala162, or mandala_q3.
+NODE_NAME=mandala_1color
 SERVER_PRIVATE_KEY=<openssl rand -hex 32>   # or, with a mounted secret, SERVER_PRIVATE_KEY_FILE=<path in the container> instead
 HOSTING_URL=http://localhost:8081
 MONGO_INITDB_ROOT_USERNAME=mandala_root
 MONGO_INITDB_ROOT_PASSWORD=<openssl rand -hex 24>   # admin only
 MONGO_OVERLAY_USERNAME=mandala                      # compose builds MONGO_URL from these two;
 MONGO_OVERLAY_PASSWORD=<openssl rand -hex 24>       # only A-Z a-z 0-9 . _ ~ - allowed
-MONGO_URL=mongodb://mongodb:27017/mandala           # read only outside compose
+# Read only outside compose. Any path in MONGO_URL is ignored; the database name comes from NODE_NAME.
+MONGO_URL=mongodb://mongodb:27017/mandala
 NETWORK=test                # or main (main requires ARCADE_URL and ARCADE_CALLBACK_TOKEN)
-MANDALA_ISSUER_KEYS='["<issuer wallet identity key>"]'   # must not contain the overlay's own key on main
+# Required. JSON array of compressed issuer identity public keys; must not contain the overlay's own key on main.
+# Boot fails if it is missing or invalid. Keep the single quotes if a shell sources this.
+MANDALA_ISSUER_KEYS='["<issuer wallet identity key>"]'
 # Required on main (or SANCTIONS_DISABLED=true): JSON array of sanctioned identity keys
 # SANCTIONS_LIST_FILE=/etc/mandala/sanctions/sanctions.json   # mount the directory; see overlay-go/README.md
 # Optional on test, required on main — makes the overlay a full network participant (broadcast + SPV):

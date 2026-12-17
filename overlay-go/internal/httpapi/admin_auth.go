@@ -1,11 +1,14 @@
 package httpapi
 
 // A13 / S4 — auth + narrowed CORS for the identity-bearing admin routes:
-// GET /admin/registry, GET /admin/activity and GET /admin/admission/:txid.
+// GET /admin/registry, GET /admin/activity, and GET /admin/admission/:txid
+// (registerAdmissionRoute in admin.go). GET /admin/registry returns the KYC
+// identity list and /admin/activity returns linkage-derived counterparties.
 // Every other /admin/* route (asset-state*, admin-history*, admin-summary*,
-// asset-auth*, registry/beef/*) is the public audit surface R29 wants and keeps
-// the wildcard CORS in server.go's corsMiddleware with no auth — recovery must
-// keep working without a console credential.
+// authorities*, registry/beef/*, /admin/tokens) is the public audit surface R29
+// wants and keeps the wildcard CORS in server.go's corsMiddleware with no auth —
+// recovery must keep working without a console credential. The v2
+// /admin/asset-auth* routes are not registered.
 //
 // The gate fails closed. A request passes with either
 //   - a wallet-signed request from a MANDALA_ISSUER_KEYS identity (the console;
@@ -272,10 +275,12 @@ func AdminAuthMiddleware(token string, signed *AdminRequestVerifier) fiber.Handl
 }
 
 // adminGatedPath reports whether path is one of the identity-bearing admin
-// routes narrowed CORS applies to. Fiber routes case-insensitively and with
-// trailing slashes stripped (CaseSensitive and StrictRouting are off), so the
-// path is folded the same way first: /ADMIN/activity and /admin/activity/
-// reach the gated handler and must get the gated CORS too.
+// routes narrowed CORS applies to. /admin/admission/ is matched by prefix
+// (GET /admin/admission/:txid, registered by registerAdmissionRoute). Fiber
+// routes case-insensitively and with trailing slashes stripped (CaseSensitive
+// and StrictRouting are off), so the path is folded the same way first:
+// /ADMIN/activity and /admin/activity/ reach the gated handler and must get the
+// gated CORS too.
 func adminGatedPath(path string) bool {
 	p := strings.ToLower(path)
 	if len(p) > 1 {
