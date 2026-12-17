@@ -116,6 +116,17 @@ describe('reconcile abort retention', () => {
     expect(isAlreadyBroadcast(new Error('Transaction already exists in mempool'))).toBe(true)
     expect(isAlreadyBroadcast(new Error('network unreachable'))).toBe(false)
   })
+
+  // Review P2-3: 'known' matched inside "unknown", so a WERR_UNKNOWN (or any
+  // "unknown error") counted as already broadcast and dropped the entry.
+  it('isAlreadyBroadcast does not match "unknown"', () => {
+    expect(isAlreadyBroadcast(Object.assign(new Error('An internal error has occurred.'), { name: 'WERR_UNKNOWN' }))).toBe(false)
+    expect(isAlreadyBroadcast(new Error('WERR_UNKNOWN: unknown error'))).toBe(false)
+    expect(isAlreadyBroadcast(new Error('Unknown txid'))).toBe(false)
+    expect(isAlreadyBroadcast(new Error('Transaction already known'))).toBe(true)
+    expect(isAlreadyBroadcast(new Error('257: txn-already-known'))).toBe(true)
+    expect(isAlreadyBroadcast(new Error('duplicate transaction'))).toBe(true)
+  })
 })
 
 describe('notification journal', () => {

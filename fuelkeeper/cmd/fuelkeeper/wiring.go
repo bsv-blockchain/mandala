@@ -18,6 +18,7 @@ import (
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wallet/fuelkeeper"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
 
+	"github.com/sirdeggen/mandala/fuelkeeper/internal/auth"
 	"github.com/sirdeggen/mandala/fuelkeeper/internal/config"
 	"github.com/sirdeggen/mandala/fuelkeeper/internal/fuel"
 )
@@ -48,6 +49,16 @@ func keeperConfig(c config.Config) fuelkeeper.Config {
 		ChunkFeeHeadroom:     headroom,
 		Originator:           originator,
 	}
+}
+
+// requestKeep is how long the sweeper keeps fuel_requests nonce rows: at
+// least twice the verifier's replay window (600 s) and twice the reserved and
+// in-flight TTLs of the drafts they admitted. BeginRequest also refuses a
+// nonce still on a reservation row, so a pruned nonce is never a reusable
+// request id.
+func requestKeep(c config.Config) time.Duration {
+	return max(2*auth.Window, 2*time.Duration(c.TTLSeconds)*time.Second,
+		2*time.Duration(c.ReservingTTLSeconds)*time.Second)
 }
 
 // retryWithBackoff calls fn until it succeeds, ctx is done, or window has
@@ -91,12 +102,12 @@ func retryWithBackoff(ctx context.Context, window, initial, maxDelay time.Durati
 	}
 }
 
-// connectWallet builds the issuer wallet over the loopback storage server
+// connectWallet builds the keeper's fuel wallet over the loopback storage server
 // and waits (up to 2 min) until a Balance round trip succeeds, i.e. the
 // server listens and the BRC-103 handshake completes. Each attempt is capped
-// at walletAttemptTimeout. AutoKnownTxids is off
-// so basket listings carry full BEEF (fuel.ListProven needs each fuel tx's
-// own BUMP; a txid-only entry makes the row unusable).
+// at walletAttemptTimeout. AutoKnownTxids is off so wallet listings carry
+// full BEEF (fuel.ListProven builds its BEEF from storage and does not
+// depend on it).
 func connectWallet(ctx context.Context, cfg config.Config, priv *ec.PrivateKey, logger *slog.Logger) (*wallet.Wallet, error) {
 	var w *wallet.Wallet
 	err := retryWithBackoff(ctx, 2*time.Minute, 500*time.Millisecond, 10*time.Second, func() error {
@@ -123,7 +134,7 @@ func connectWallet(ctx context.Context, cfg config.Config, priv *ec.PrivateKey, 
 		logger.Warn("storage not ready", "attempt", n, "err", err, "retry_in", sleep.String())
 	})
 	if err != nil {
-		return nil, fmt.Errorf("connect issuer wallet to %s: %w", cfg.StorageURL, err)
+		return nil, fmt.Errorf("connect fuel wallet to %s: %w", cfg.StorageURL, err)
 	}
 	return w, nil
 }

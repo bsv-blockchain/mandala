@@ -44,42 +44,72 @@ export interface TreasurySelection {
 
 interface Ranked { c: TreasuryCandidate, rank: number }
 
-// Index of the oldest output whose amount exactly equals `remaining`.
-function exactIndex (pool: Ranked[], remaining: bigint): number {
-  let best = -1
-  for (let i = 0; i < pool.length; i++) {
-    if (pool[i].c.amount !== remaining) continue
-    if (best < 0 || pool[i].rank < pool[best].rank) best = i
-  }
-  return best
-}
+/**
+ * One pool's coins grouped by (amount, rank), keys ascending, each group in
+ * input order; spent groups are skipped through two path-compressed
+ * "nearest live key" links. Every pick is a binary search plus near-constant
+ * link work, so a selection is O(n log n) instead of a full scan per pick.
+ *
+ * In this order the former three scans collapse to two lookups:
+ *  - exact match (oldest) and overfund-least (smallest ≥, oldest) are both
+ *    the first live key with amount ≥ remaining;
+ *  - largest-below (largest <, newest) is the last live key with amount <
+ *    remaining.
+ * Within one (amount, rank) group the earliest input wins, as before.
+ */
+class Pool {
+  private readonly amounts: bigint[] = []
+  private readonly groups: Ranked[][] = []
+  private readonly heads: number[] = []
+  /** up[i]: the first live key ≥ i (m = none). */
+  private readonly up: number[]
+  /** down[i + 1]: the last live key ≤ i (0 = none). */
+  private readonly down: number[]
 
-// Index of the smallest output ≥ `remaining` (overfund by the least); ties → oldest.
-function overfundIndex (pool: Ranked[], remaining: bigint): number {
-  let best = -1
-  for (let i = 0; i < pool.length; i++) {
-    const r = pool[i]
-    if (r.c.amount < remaining) continue
-    if (best < 0 || r.c.amount < pool[best].c.amount ||
-      (r.c.amount === pool[best].c.amount && r.rank < pool[best].rank)) {
-      best = i
+  constructor (pool: Ranked[]) {
+    const sorted = pool.map((r, i) => ({ r, i })).sort((a, b) =>
+      a.r.c.amount < b.r.c.amount ? -1 : a.r.c.amount > b.r.c.amount ? 1 : a.r.rank - b.r.rank || a.i - b.i)
+    for (const { r } of sorted) {
+      const last = this.groups.length - 1
+      if (last >= 0 && this.amounts[last] === r.c.amount && this.groups[last][0].rank === r.rank) {
+        this.groups[last].push(r)
+      } else {
+        this.amounts.push(r.c.amount)
+        this.groups.push([r])
+        this.heads.push(0)
+      }
     }
+    const m = this.groups.length
+    this.up = Array.from({ length: m + 1 }, (_, i) => i)
+    this.down = Array.from({ length: m + 1 }, (_, i) => i)
   }
-  return best
-}
 
-// Index of the largest output < `remaining`; ties → newest (mirrors outputId desc).
-function largestBelowIndex (pool: Ranked[], remaining: bigint): number {
-  let best = -1
-  for (let i = 0; i < pool.length; i++) {
-    const r = pool[i]
-    if (r.c.amount >= remaining) continue
-    if (best < 0 || r.c.amount > pool[best].c.amount ||
-      (r.c.amount === pool[best].c.amount && r.rank > pool[best].rank)) {
-      best = i
-    }
+  private static find (link: number[], i: number): number {
+    let root = i
+    while (link[root] !== root) root = link[root]
+    while (link[i] !== root) { const next = link[i]; link[i] = root; i = next }
+    return root
   }
-  return best
+
+  /** The next coin to allocate against `remaining`, removed from the pool; undefined when empty. */
+  take (remaining: bigint): Ranked | undefined {
+    let lo = 0
+    let hi = this.amounts.length
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+      if (this.amounts[mid] < remaining) lo = mid + 1
+      else hi = mid
+    }
+    let k = Pool.find(this.up, lo)
+    if (k === this.amounts.length) k = Pool.find(this.down, lo) - 1
+    if (k < 0) return undefined
+    const chosen = this.groups[k][this.heads[k]++]
+    if (this.heads[k] === this.groups[k].length) {
+      this.up[k] = k + 1
+      this.down[k + 1] = k
+    }
+    return chosen
+  }
 }
 
 /**
@@ -97,15 +127,11 @@ export function selectTreasuryInputs (candidates: TreasuryCandidate[], target: b
   if (target <= 0n) return { selected, total }
 
   const ranked: Ranked[] = candidates.map((c, i) => ({ c, rank: c.order ?? i }))
-  const allocateFrom = (pool: Ranked[]): void => {
-    const avail = [...pool]
-    while (total < target && avail.length > 0) {
-      const remaining = target - total
-      let idx = exactIndex(avail, remaining)
-      if (idx < 0) idx = overfundIndex(avail, remaining)
-      if (idx < 0) idx = largestBelowIndex(avail, remaining)
-      if (idx < 0) break
-      const [chosen] = avail.splice(idx, 1)
+  const allocateFrom = (ranked: Ranked[]): void => {
+    const pool = new Pool(ranked)
+    while (total < target) {
+      const chosen = pool.take(target - total)
+      if (chosen == null) break
       selected.push(chosen.c)
       total += chosen.c.amount
     }

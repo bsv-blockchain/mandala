@@ -27,7 +27,9 @@ import {
 import { notifyPut, notifyList, notifyClear } from './notifyJournal.js'
 import { blindingPut, blindingGet, blindingList, blindingClear } from './blindingJournal.js'
 import { configureMandala } from './constants.js'
-import { submitAndBroadcast } from './overlay.js'
+import { mayHaveCommitted, submitAndBroadcast } from './overlay.js'
+import { journalGet } from './txJournal.js'
+import { reconcileWallet, SPEC_OP_NOSEND_ACTIONS, SWEEP_MIN_AGE_MS } from './reconcile.js'
 
 const ASSET = `${'c7'.repeat(32)}_0`
 const OP_B1 = `${'b1'.repeat(32)}.0`
@@ -121,7 +123,7 @@ describe('MandalaStorage default adapter', () => {
     const injected = memoryStorage()
     configureMandala({ storage: injected })
     expect(getStorage()).toBe(injected)
-    configureMandala({ overlayUrl: 'http://o' })
+    configureMandala({ overlayUrl: 'https://o' })
     expect(getStorage()).toBe(injected)
   })
 })
@@ -231,7 +233,7 @@ describe('the commit point is an awaited write (deferred adapter)', () => {
   beforeEach(async () => {
     configureStorage(null)
     await journalClear()
-    configureMandala({ overlayUrl: 'http://test-overlay', overlayIdentityKey: OVERLAY_KEY })
+    configureMandala({ overlayUrl: 'https://test-overlay', overlayIdentityKey: OVERLAY_KEY })
   })
 
   it("submitAndBroadcast does not call createAction({sendWith}) until the 'accepted' write resolves", async () => {
@@ -267,6 +269,84 @@ describe('the commit point is an awaited write (deferred adapter)', () => {
     await submitAndBroadcast(wallet as any, signed, undefined, 'ref-1', facilitator as any, ['tm_mandala'])
     await vi.waitFor(() => expect(wallet.createAction).toHaveBeenCalled())
     expect(seenAtBroadcast).toEqual([`mandala.txJournal.${TXID}`])
+  })
+
+  // S14: a write that fails (quota) is swallowed by journalPut, so the entry
+  // is read back. Without it nothing could retry a failed background
+  // broadcast, so the broadcast runs in the foreground instead.
+  const quotaStorage = (): MandalaStorage => ({
+    ...memoryStorage(),
+    setItem: async () => { throw new DOMException('quota exceeded', 'QuotaExceededError') }
+  })
+
+  it("an 'accepted' write that does not land: the broadcast runs before resolving, and a posted tx resolves", async () => {
+    configureStorage(quotaStorage())
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const wallet = {
+      createAction: vi.fn().mockResolvedValue({ sendWithResults: [{ txid: TXID, status: 'unproven' }] }),
+      abortAction: vi.fn()
+    }
+    await expect(submitAndBroadcast(wallet as any, signed, undefined, 'ref-1', admitting() as any, ['tm_mandala']))
+      .resolves.toMatchObject({ outputsToAdmit: [0] })
+    expect(wallet.createAction).toHaveBeenCalledTimes(1)
+    expect(wallet.abortAction).not.toHaveBeenCalled()
+  })
+
+  it("an 'accepted' write that does not land and a failed broadcast: rejects as committed, never aborts", async () => {
+    configureStorage(quotaStorage())
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    for (const createAction of [vi.fn().mockRejectedValue(new Error('net down')), vi.fn().mockResolvedValue({})]) {
+      const wallet = { createAction, abortAction: vi.fn() }
+      let err: unknown
+      try {
+        await submitAndBroadcast(wallet as any, signed, undefined, 'ref-1', admitting() as any, ['tm_mandala'])
+      } catch (e) { err = e }
+      expect(err).toBeInstanceOf(Error)
+      expect(mayHaveCommitted(err)).toBe(true)
+      expect(String((err as Error).message)).toContain(TXID)
+      expect(wallet.abortAction).not.toHaveBeenCalled()
+    }
+  })
+
+  it("an 'accepted' write that does not land but the network already has the tx resolves", async () => {
+    configureStorage(quotaStorage())
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const wallet = { createAction: vi.fn().mockRejectedValue(new Error('txn-already-known')), abortAction: vi.fn() }
+    await expect(submitAndBroadcast(wallet as any, signed, undefined, 'ref-1', admitting() as any, ['tm_mandala']))
+      .resolves.toMatchObject({ outputsToAdmit: [0] })
+  })
+
+  // Review P2-2: a smaller entry may still fit where the full one did not.
+  it("a full 'accepted' write that does not fit retries a minimal entry; when that lands, the normal path runs", async () => {
+    const base = memoryStorage()
+    configureStorage({ ...base, setItem: async (k, v) => { if (v.length > 1500) throw new Error('quota'); await base.setItem(k, v) } })
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const wallet = { createAction: vi.fn().mockResolvedValue({}), abortAction: vi.fn() }
+    const bigEnvelope = Array.from({ length: 2000 }, () => 7)
+    await expect(submitAndBroadcast(wallet as any, signed, bigEnvelope, 'ref-1', admitting() as any, ['tm_mandala']))
+      .resolves.toMatchObject({ outputsToAdmit: [0] })
+    const entry = await journalGet(TXID)
+    expect(entry).toMatchObject({ txid: TXID, stage: 'accepted', reference: 'ref-1' })
+    expect(entry?.offChainHex).toBeUndefined()
+    await vi.waitFor(() => expect(wallet.createAction).toHaveBeenCalled())
+  })
+
+  it("no entry fits and the broadcast fails: the reconcile sweep never aborts that action in this process", async () => {
+    configureStorage(quotaStorage())
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const wallet = {
+      createAction: vi.fn().mockRejectedValue(new Error('net down')),
+      abortAction: vi.fn().mockResolvedValue({ aborted: true }),
+      listActions: vi.fn().mockResolvedValue({
+        actions: [{ txid: TXID, reference: 'ref-1', status: 'nosend', createdAt: Date.now() - SWEEP_MIN_AGE_MS - 60_000 }]
+      })
+    }
+    await expect(submitAndBroadcast(wallet as any, signed, undefined, 'ref-1', admitting() as any, ['tm_mandala'])).rejects.toThrow(TXID)
+    const r = await reconcileWallet(wallet as any)
+    expect(r.swept).toBe(0)
+    expect(wallet.abortAction).not.toHaveBeenCalled()
+    for (const [a] of wallet.listActions.mock.calls) expect(a.labels).not.toContain('abort')
+    expect(wallet.listActions.mock.calls[0][0].labels).toContain(SPEC_OP_NOSEND_ACTIONS)
   })
 
   it('an intent write is awaited too, so the marker exists before the caller proceeds', async () => {

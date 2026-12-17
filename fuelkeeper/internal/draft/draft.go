@@ -2,7 +2,10 @@
 // fuel request on its own authority (§3.1), reserves k proven fuel outputs,
 // and returns the fuel-pair skeleton (§1.1): input i spends fuel i and is
 // signed SIGHASH_SINGLE|ANYONECANPAY|FORKID, so it commits only to itself and
-// to output i, the 1-sat fee output paying F tokens to the issuer.
+// to output i, the 1-sat fee output paying F tokens to a key the keeper's own
+// fuel wallet derives (counterparty: the requester). The keeper never holds
+// the issuer's private key, so the fee is credited to the fuel wallet, not
+// to the issuer; moving it to the issuer is a separate step.
 //
 // Reservation safety. Every row this request claims ends in exactly one of:
 //   - a verified survivor: claimed, detached from the pool basket, and still
@@ -87,10 +90,11 @@ type Pair struct {
 	Vout         int    `json:"vout"`
 	FuelOutpoint string `json:"fuelOutpoint"`
 	FuelSatoshis uint64 `json:"fuelSatoshis"`
-	// The fee output locks to the issuer's BRC-207 `p color` key:
+	// The fee output locks to the keeper's fuel wallet's BRC-207 `p color`
+	// key (not the issuer's: the keeper holds no issuer key):
 	// protocol [2, "p color <assetTag> <hex(prefix)> <hex(suffix)>"], keyID
-	// "color", counterparty = the issuer (from the payer's side). The payer
-	// reveals its linkage under the same tuple.
+	// "color", counterparty = the fuel identity (from the payer's side). The
+	// payer reveals its linkage under the same tuple.
 	ProtocolID       [2]any `json:"protocolID"`
 	KeyID            string `json:"keyID"`
 	DerivationPrefix string `json:"derivationPrefix"`
@@ -192,11 +196,16 @@ func (d *Drafter) Draft(ctx context.Context, req Request) (*Response, *Refusal, 
 	if !d.cfg.AllowsAsset(req.AssetID) {
 		return nil, ineligible("asset is not fuel-eligible"), nil
 	}
+	if !d.cfg.AllowsRequester(requester) {
+		return nil, refuse(CodeDenied, 403, false, "requester is not on the fuel allowlist"), nil
+	}
 	if req.FeeRatePerKb < 1 {
 		return nil, ineligible("asset has no feeRatePerKb"), nil
 	}
-	if !strings.EqualFold(req.IssuerIdentityKey, d.src.IdentityKeyHex()) {
-		return nil, ineligible("issuerIdentityKey is not this keeper's identity"), nil
+	// The asset's issuer must be the one this keeper serves. The keeper holds
+	// only the issuer's public key; its own wallet is a separate fuel key.
+	if !strings.EqualFold(req.IssuerIdentityKey, d.cfg.IssuerIdentityKey) {
+		return nil, ineligible("issuerIdentityKey is not the issuer this keeper serves"), nil
 	}
 	fee, err := econ.FeePerPair(d.params, uint64(req.FeeRatePerKb))
 	if err != nil {
@@ -210,9 +219,19 @@ func (d *Drafter) Draft(ctx context.Context, req Request) (*Response, *Refusal, 
 		return nil, refuse(CodeDenied, 403, false, "requester denied"), nil
 	}
 
+	// The size is computed before the gate so the gate can count this
+	// request's pairs while it is in flight; a too-large request is still
+	// refused after the gate (§3.1 order) and holds no pairs.
+	k, sizeErr := econ.SizeDraft(d.params, req.N, req.M)
+	inFlight := k
+	if sizeErr != nil {
+		inFlight = 0
+	}
+
 	// 2. Nonce + quotas, one serialized DB transaction.
-	verdict, err := d.st.BeginRequest(ctx, req.Nonce, requester, req.Ts, store.Quotas{
+	verdict, err := d.st.BeginRequest(ctx, req.Nonce, requester, req.Ts, inFlight, store.Quotas{
 		MaxOutstanding: d.cfg.MaxOutstanding, DailyPairs: d.cfg.DailyPairs, PairsPerMinute: d.cfg.PairsPerMinute,
+		GlobalDailyPairs: d.cfg.GlobalDailyPairs, InFlightTTL: d.cfg.ReservingTTLSeconds,
 	})
 	switch {
 	case err != nil:
@@ -226,14 +245,22 @@ func (d *Drafter) Draft(ctx context.Context, req Request) (*Response, *Refusal, 
 	case verdict != store.VerdictOK:
 		return nil, nil, fmt.Errorf("draft: unexpected quota verdict %q", verdict)
 	}
+	// The request is now in flight. Commit ends it; every other exit ends it
+	// here, so a failed draft stops counting against the quotas at once
+	// (best effort: InFlightTTL ends it otherwise).
+	committed := false
+	defer func() {
+		if !committed {
+			d.endRequest(ctx, req.Nonce)
+		}
+	}()
 
 	// 3. Size.
-	k, err := econ.SizeDraft(d.params, req.N, req.M)
-	if errors.Is(err, econ.ErrTooLarge) {
+	if errors.Is(sizeErr, econ.ErrTooLarge) {
 		return nil, refuse(CodeTooLarge, 400, false, fmt.Sprintf("draft needs more than K_MAX=%d fuel pairs", d.cfg.KMax)), nil
 	}
-	if err != nil {
-		return nil, nil, fmt.Errorf("draft: size: %w", err)
+	if sizeErr != nil {
+		return nil, nil, fmt.Errorf("draft: size: %w", sizeErr)
 	}
 
 	// 4–7. Candidates → claim → detach → verify.
@@ -292,6 +319,7 @@ func (d *Drafter) Draft(ctx context.Context, req Request) (*Response, *Refusal, 
 		release()
 		return nil, nil, fmt.Errorf("draft: commit: %w", err)
 	}
+	committed = true
 
 	identity := d.src.IdentityKeyHex()
 	feeAmount := strconv.FormatUint(fee, 10)
@@ -563,6 +591,16 @@ func (d *Drafter) releaseReserving(ctx context.Context, requestID string) {
 	defer cancel()
 	if _, err := d.st.ReleaseReserving(cctx, requestID, true); err != nil {
 		d.log.Warn("fuel draft: release failed; sweeper rule 0 will resolve the rows", "requestId", requestID, "err", err)
+	}
+}
+
+// endRequest takes the request out of flight for the quota gate. On failure
+// it keeps counting until InFlightTTL, which only refuses more, never less.
+func (d *Drafter) endRequest(ctx context.Context, requestID string) {
+	cctx, cancel := cleanupCtx(ctx)
+	defer cancel()
+	if err := d.st.EndRequest(cctx, requestID); err != nil {
+		d.log.Warn("fuel draft: could not end the request for the quota gate; it counts until the in-flight TTL", "requestId", requestID, "err", err)
 	}
 }
 

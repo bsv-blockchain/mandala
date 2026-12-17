@@ -158,6 +158,22 @@ describe('abortStuckRegistryActions — intent TTL', () => {
     expect(wallet.abortAction).not.toHaveBeenCalled()
   })
 
+  // Review P2-7: the per-action listing pages like every other one.
+  it('sees stuck actions past the first page of the listing', async () => {
+    const all = Array.from({ length: 1500 }, (_, i) => action({ txid: `tx-${i}`, status: 'completed', reference: `ref-${i}` }))
+    all[1200] = action({ txid: 'tx-late', reference: 'ref-late' })
+    const wallet = {
+      abortAction: vi.fn().mockResolvedValue({ aborted: true }),
+      listActions: vi.fn().mockImplementation(async (args: any) => {
+        if (args.labels?.includes('abort') === true) return { actions: [] }
+        const offset = args.offset ?? 0
+        return { actions: all.slice(offset, offset + args.limit), totalActions: all.length }
+      })
+    }
+    await abortStuckRegistryActions(wallet as any)
+    expect(wallet.abortAction).toHaveBeenCalledWith({ reference: 'ref-late' })
+  })
+
   it('survives a wallet with no listActions support without throwing', async () => {
     const wallet = {
       abortAction: vi.fn(),
@@ -252,7 +268,7 @@ describe('fetchRegistryBeef / loadRegistryInputBeef', () => {
   beforeEach(() => {
     mockFetch.mockReset()
     vi.stubGlobal('fetch', mockFetch)
-    configureMandala({ overlayUrl: 'http://test-overlay' })
+    configureMandala({ overlayUrl: 'https://test-overlay' })
   })
   afterEach(() => { vi.unstubAllGlobals() })
 
@@ -260,7 +276,7 @@ describe('fetchRegistryBeef / loadRegistryInputBeef', () => {
     const beef = tx.toBEEF()
     mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ beef }) })
     expect(await fetchRegistryBeef(TXID, 3)).toEqual(beef)
-    expect(mockFetch).toHaveBeenCalledWith(`http://test-overlay/admin/registry/beef/${TXID}?vout=3`)
+    expect(mockFetch).toHaveBeenCalledWith(`https://test-overlay/admin/registry/beef/${TXID}?vout=3`)
   })
 
   it('accepts a hex-encoded beefHex body as readily as a byte array', async () => {
@@ -305,9 +321,14 @@ describe('recoverRegistryAuth hands the wallet AtomicBEEF', () => {
   beforeEach(() => {
     mockFetch.mockReset()
     vi.stubGlobal('fetch', mockFetch)
-    configureMandala({ overlayUrl: 'http://test-overlay' })
-    mockFetch.mockImplementation(async (url: string) => {
-      if (url.endsWith('/admin/registry')) return { ok: true, json: async () => [row] }
+    configureMandala({ overlayUrl: 'https://test-overlay', overlayIdentityKey: '02' + 'cd'.repeat(32) })
+    mockFetch.mockImplementation(async (url: string, init?: { headers?: Record<string, string> }) => {
+      // The registry read is identity-bearing: only a wallet-signed request is answered.
+      if (url.endsWith('/admin/registry')) {
+        return init?.headers?.['X-Mandala-Signature'] === 'beef'
+          ? { ok: true, json: async () => [row] }
+          : { ok: false, status: 401, json: async () => ({ error: 'unauthorized' }) }
+      }
       if (url.includes('/admin/registry/beef/')) return { ok: true, json: async () => ({ beef: tx.toBEEF() }) }
       return { ok: false, json: async () => ({}), text: async () => '' }
     })
@@ -317,7 +338,9 @@ describe('recoverRegistryAuth hands the wallet AtomicBEEF', () => {
   it('converts the overlay’s plain BEEF to AtomicBEEF for the head txid before internalizing', async () => {
     const wallet = {
       listOutputs: vi.fn().mockResolvedValue({ outputs: [], totalOutputs: 0 }),
-      internalizeAction: vi.fn().mockResolvedValue({ accepted: true })
+      internalizeAction: vi.fn().mockResolvedValue({ accepted: true }),
+      getPublicKey: vi.fn().mockResolvedValue({ publicKey: ISSUER }),
+      createSignature: vi.fn().mockResolvedValue({ signature: [0xbe, 0xef] })
     }
     const live = await recoverRegistryAuth({ wallet: wallet as any, issuerIdentityKey: ISSUER })
     expect(live).toMatchObject({ authOutpoint: `${TXID}.0` })
@@ -325,5 +348,18 @@ describe('recoverRegistryAuth hands the wallet AtomicBEEF', () => {
     const sent = wallet.internalizeAction.mock.calls[0][0].tx as number[]
     expect(sent.slice(0, 4)).toEqual([1, 1, 1, 1])
     expect(Transaction.fromAtomicBEEF(sent).id('hex')).toBe(TXID)
+  })
+
+  // Review P2-7: /already|duplicate|exists/ swallowed unrelated wallet errors
+  // ("connection is already closed"). An error now stands unless the re-list shows the
+  // authority attached after all.
+  it('a wallet error at re-attach is thrown when the authority is still not in the basket', async () => {
+    const wallet = {
+      listOutputs: vi.fn().mockResolvedValue({ outputs: [], totalOutputs: 0 }),
+      internalizeAction: vi.fn().mockRejectedValue(new Error('IDBDatabase: the database connection is already closed')),
+      getPublicKey: vi.fn().mockResolvedValue({ publicKey: ISSUER }),
+      createSignature: vi.fn().mockResolvedValue({ signature: [0xbe, 0xef] })
+    }
+    await expect(recoverRegistryAuth({ wallet: wallet as any, issuerIdentityKey: ISSUER })).rejects.toThrow(/already closed/)
   })
 })

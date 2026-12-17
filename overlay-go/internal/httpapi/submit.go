@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"log"
 	"slices"
+	"sync"
+	"time"
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -17,7 +19,6 @@ import (
 	"github.com/gofiber/fiber/v2"
 
 	"github.com/sirdeggen/mandala/overlay-go/internal/arcade"
-	"github.com/sirdeggen/mandala/overlay-go/internal/maintenance"
 	"github.com/sirdeggen/mandala/overlay-go/internal/mandala"
 	"github.com/sirdeggen/mandala/overlay-go/internal/wiring"
 )
@@ -45,19 +46,75 @@ type AppliedAdmissionProof func(ctx context.Context, txid string) (map[string][]
 
 // PrepareSubmitCompensation snapshots a submit's inputs before Engine.Submit (the restore snapshot the record keeps)
 // and returns the compensation run only on a broadcast failure (wiring.prepareSubmitCompensation).
-type PrepareSubmitCompensation func(ctx context.Context, beef []byte, topics []string) (compensate func(context.Context) error, restore *mandala.RestoreSnapshot, err error)
+type PrepareSubmitCompensation func(ctx context.Context, beef []byte, topics []string) (compensate func(ctx context.Context, fence func() bool) error, restore *mandala.RestoreSnapshot, err error)
 
-// submitDeps are POST /submit's collaborators. Task 23 adds the deploy hook and the maintenance gate here.
+// submitDeps are POST /submit's collaborators: the engine, broadcast-failure compensation, and the admission
+// signer, record, and applied proof. The maintenance gate and the deploy hook are /submit middleware
+// (WithSubmitGate, WithDeployHook).
 type submitDeps struct {
 	submitter Submitter
 	prepare   PrepareSubmitCompensation
 	signer    mandala.AdmissionSigner
 	recorder  AdmissionRecorder
 	proof     AppliedAdmissionProof
+	discover  TokenDiscovery // nil: an unhosted topic is final
 }
 
-func registerSubmitRoutes(f *fiber.App, d submitDeps) {
-	f.Post("/submit", submitHandler(d))
+// The phases of a submit that holds its gate slot, each on a fixed budget detached from the request deadline (which
+// bounds only the wait for the slot). Their sum stays under maintenance.DefaultDrainTimeout, so a refold or eviction
+// waiting for the slot never gives up with BusyError because of one slow submit (pinned by a test):
+//   - preEngineBudget: the known-verdict reads, the deploy precheck and registration, the snapshot, the provisional
+//     record. Reads and single writes only; nothing to unwind if it is cut.
+//   - arcade.EngineBudget: Engine.Submit, sized from the client timeouts it covers (header lookups, the broadcast,
+//     the commit margin), so no deadline cuts mark-spent, broadcast and commit in the middle.
+//   - postEngineBudget: the compensation or the refusal write, the proof re-read and the final record.
+const (
+	preEngineBudget  = 8 * time.Second
+	postEngineBudget = 8 * time.Second
+)
+
+// phaseContext is a context detached from the request's deadline (values kept: the off-chain values) with a fresh
+// budget of its own.
+func phaseContext(ctx context.Context, budget time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), budget)
+}
+
+// enginePhaseContext is phaseContext on arcade.EngineBudget that also ends with the writer tenure the request was
+// admitted under: the request's own deadline never cuts the engine, the end of the tenure does (a writer that lost the
+// lease stops writing).
+func enginePhaseContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	ectx, cancel := phaseContext(ctx, arcade.EngineBudget)
+	t, ok := ctx.Value(tenureKey{}).(WriterTenure)
+	if !ok || t == nil {
+		return ectx, cancel
+	}
+	stop := make(chan struct{})
+	go func() {
+		select {
+		case <-t.Done():
+			cancel()
+		case <-stop:
+		case <-ectx.Done():
+		}
+	}()
+	var once sync.Once
+	return ectx, func() {
+		once.Do(func() { close(stop) })
+		cancel()
+	}
+}
+
+// checkScriptRules is step 5's rule check (a variable so a test can reach the non-rule error branch).
+var checkScriptRules = wiring.CheckChronicleSighashRule
+
+// registerSubmitRoutes mounts POST /submit. before runs in order ahead of the core handler: the maintenance gate
+// (step 0), then the host rules (steps 2a and 2b), when newServer configured them. They are route handlers, so they
+// run only for the path Fiber matches to POST /submit.
+func registerSubmitRoutes(f *fiber.App, d submitDeps, before ...fiber.Handler) {
+	handlers := make([]fiber.Handler, 0, len(before)+1)
+	handlers = append(handlers, before...)
+	handlers = append(handlers, submitHandler(d))
+	f.Post("/submit", handlers...)
 }
 
 // submitHandler is POST /submit on v3 (steps numbered as in the plan's Task 20 order).
@@ -77,9 +134,19 @@ func submitHandler(d submitDeps) fiber.Handler {
 		ctx := mandala.WithOffChainValues(c.UserContext(), offChain)
 		txid, txidErr := txidFromBeef(beef)
 
-		// 3. Every named topic must be hosted before anything is read or written (G6, A1.3).
+		// 3. Every named topic must be hosted before anything is read or written (G6, A1.3). A token topic not hosted
+		// yet is looked up in Mongo once (a deploy the previous writer admitted since this replica's last topic poll).
+		// A fault in that look-up is a retryable 503.
 		for _, topic := range topics {
-			if !d.submitter.HasTopicManager(topic) {
+			if d.submitter.HasTopicManager(topic) {
+				continue
+			}
+			found, err := d.discovered(ctx, topic)
+			if err != nil {
+				log.Printf("submit: token topic re-check of %s failed: %v", topic, err)
+				return verdictResponse(c, verdictUnavailable, "topic "+topic+" could not be looked up; retry", "")
+			}
+			if !found {
 				return verdictResponse(c, verdictShape, unknownTopicDescription+": "+topic, "")
 			}
 		}
@@ -96,17 +163,23 @@ func submitHandler(d submitDeps) fiber.Handler {
 		}
 
 		// 5. Script-rules parity with TS; never persisted.
-		if cerr := wiring.CheckChronicleSighashRule(beef); cerr != nil {
+		if cerr := checkScriptRules(beef); cerr != nil {
+			// The rule's own refusal text is fixed and says what to fix; anything else (a recovered interpreter
+			// panic) is logged, not echoed.
+			var chronicle *wiring.ChronicleSighashError
+			if !errors.As(cerr, &chronicle) {
+				return verdictResponse(c, verdictUnavailable, logCause(c, "script rules check failed", cerr), "")
+			}
 			return verdictResponse(c, verdictUnavailable, cerr.Error(), "")
 		}
 
 		// 6. Snapshot before the engine can mark anything spent.
-		var compensate func(context.Context) error
+		var compensate func(context.Context, func() bool) error
 		var restore *mandala.RestoreSnapshot
 		if d.prepare != nil {
 			var err error
 			if compensate, restore, err = d.prepare(ctx, beef, topics); err != nil {
-				return verdictResponse(c, verdictUnavailable, "broadcast-failure compensation unavailable: "+err.Error(), "")
+				return verdictResponse(c, verdictUnavailable, logCause(c, "broadcast-failure compensation unavailable", err), "")
 			}
 		}
 
@@ -114,22 +187,46 @@ func submitHandler(d submitDeps) fiber.Handler {
 		if d.recorder != nil && sigmaSubmit {
 			if err := d.recorder.RecordAdmission(ctx, mandala.AdmissionRecord{Txid: txid, Topics: topics, Restore: restore, Pending: true}); err != nil {
 				log.Printf("submit: provisional admission record write for %s failed: %v", txid, err)
-				return verdictResponse(c, verdictUnavailable, "provisional admission record write failed: "+err.Error(), "")
+				return verdictResponse(c, verdictUnavailable, "provisional admission record write failed", "")
 			}
 		}
 
-		// 8. The engine.
-		steak, err := d.submitter.Submit(ctx, overlay.TaggedBEEF{Beef: beef, Topics: topics, OffChainValues: offChain}, engine.SubmitModeCurrent, nil)
+		// 8. The engine, only while the writer tenure that admitted the request still holds (the fence re-check). It
+		// runs on arcade.EngineBudget, detached from the request's deadline, so no deadline cuts mark-spent, broadcast
+		// and commit in the middle; the end of the tenure still cancels it (enginePhaseContext). Steps 9 and 10 get
+		// postEngineBudget after it, so a slow engine call never leaves the compensation or the final record write an
+		// expired context. The tenure travels as a ctx value, so the fence still reads it on the detached contexts.
+		if !writerFenceHolds(ctx) {
+			return notWriter(c)
+		}
+		ectx, cancelEngine := enginePhaseContext(ctx)
+		steak, err := d.submitter.Submit(ectx, overlay.TaggedBEEF{Beef: beef, Topics: topics, OffChainValues: offChain}, engine.SubmitModeCurrent, nil)
+		cancelEngine()
+		ctx, cancelAfter := phaseContext(ctx, postEngineBudget)
+		defer cancelAfter()
 
-		// 9. A refusal or a fault.
+		// 9. A refusal or a fault. Only a definite broadcast failure (Arcade refused it, or the request never left)
+		// is compensated. An outcome-unknown one (timeout, dropped connection, Arcade 5xx) may be on its way to the
+		// chain: its inputs stay marked spent by it and the provisional record stays pending, and a resubmit of the
+		// same bytes (the spend mark accepts its own spender) or Arcade's callback settles it. The compensation gets
+		// the fence and, once the tenure has ended, hands itself to the next writer instead of writing. A refusal is
+		// persisted only while the fence holds (a retry on the next writer reproduces it).
 		if err != nil {
-			if compensate != nil && arcade.IsBroadcastFailureErr(err) {
-				if cerr := compensate(ctx); cerr != nil {
-					log.Printf("submit: broadcast-failure compensation failed (state may need manual repair): submit=%v compensation=%v", err, cerr)
+			fence := func() bool { return writerFenceHolds(ctx) }
+			if compensate != nil && arcade.IsDefiniteBroadcastFailure(err) {
+				if cerr := compensate(ctx, fence); cerr != nil {
+					log.Printf("submit: broadcast-failure compensation not run here: submit=%v compensation=%v", err, cerr)
 				}
 			}
 			sv := VerdictForSubmitError(err)
-			if sv.Persistable() && d.recorder != nil && txidErr == nil {
+			if sv.Cause != nil {
+				log.Printf("submit: %s failed: %v", txid, sv.Cause)
+				if txidErr != nil && !arcade.IsBroadcastFailureErr(err) {
+					// The engine parses the same bytes first: the client's own BEEF, not a server fault.
+					sv.Description = "invalid BEEF: " + txidErr.Error()
+				}
+			}
+			if sv.Persistable() && d.recorder != nil && txidErr == nil && fence() {
 				if perr := d.recorder.MarkRefused(ctx, mandala.Refusal{
 					Txid: txid, Code: sv.Verdict.Code, Description: sv.Description, SpendTxid: sv.SpendTxid, PayloadHash: payloadHash, Topic: sv.Topic,
 				}); perr != nil {
@@ -147,21 +244,39 @@ func submitHandler(d submitDeps) fiber.Handler {
 		if txidErr == nil && d.proof != nil && emptyUncoveredSigmaEntry(steak, known) {
 			proof, err := d.proof(ctx, txid)
 			if err != nil {
-				return verdictResponse(c, verdictUnavailable, "applied-transaction lookup failed: "+err.Error(), "")
+				return verdictResponse(c, verdictUnavailable, logCause(c, "applied-transaction lookup failed", err), "")
 			}
 			known.proof = proof
 		}
 		entries, admissions, ident := admittedEntries(steak, known, d.signer, txid, txidErr == nil)
 		if d.recorder != nil && txidErr == nil && len(admissions) > 0 {
+			finalRestore := restore
+			if sigmaSubmit {
+				finalRestore = nil // step 7's provisional write made it durable; re-merging costs the store a read
+			}
 			if err := d.recorder.RecordAdmission(ctx, mandala.AdmissionRecord{
-				Txid: txid, Topics: topics, Admissions: admissions, AdmissionIdentityKey: ident, Restore: restore,
+				Txid: txid, Topics: topics, Admissions: admissions, AdmissionIdentityKey: ident, Restore: finalRestore,
 			}); err != nil {
 				log.Printf("submit: admission record write for %s failed: %v", txid, err)
-				return verdictResponse(c, verdictUnavailable, "admission record write failed: "+err.Error(), "")
+				return verdictResponse(c, verdictUnavailable, "admission record write failed", "")
 			}
 		}
 		return c.Status(fiber.StatusOK).JSON(entries)
 	}
+}
+
+// discovered reports whether topic is a token topic Discover found in Mongo and registered (an error: the look-up
+// failed).
+func (d submitDeps) discovered(ctx context.Context, topic string) (bool, error) {
+	id, ok := mandala.TokenIDOfTopic(topic)
+	if !ok || d.discover == nil {
+		return false, nil
+	}
+	found, err := d.discover(ctx, id)
+	if err != nil || !found {
+		return false, err
+	}
+	return d.submitter.HasTopicManager(topic), nil
 }
 
 // parseTopicsHeader reads X-Topics as a JSON array of strings and deduplicates it, keeping first positions.
@@ -256,13 +371,13 @@ func serveKnownVerdict(c *fiber.Ctx, ctx context.Context, d submitDeps, txid, pa
 	if d.recorder != nil {
 		record, err := d.recorder.GetAdmission(ctx, txid)
 		if err != nil {
-			return true, k, verdictResponse(c, verdictUnavailable, "admission record lookup failed: "+err.Error(), "")
+			return true, k, verdictResponse(c, verdictUnavailable, logCause(c, "admission record lookup failed", err), "")
 		}
 		if record != nil {
 			if record.EvictedAt != "" {
 				return true, k, verdictResponse(c, verdictEvicted, evictedDescription(txid), "")
 			}
-			if record.RefusedCode != "" && record.RefusedPayloadHash == payloadHash {
+			if record.ReplayableRefusal(payloadHash) {
 				return true, k, verdictResponse(c,
 					Verdict{Code: record.RefusedCode, HTTP: fiber.StatusBadRequest, Retryable: false, Final: true},
 					record.RefusedDescription, record.RefusedSpendTxid)
@@ -273,7 +388,7 @@ func serveKnownVerdict(c *fiber.Ctx, ctx context.Context, d submitDeps, txid, pa
 	if d.proof != nil {
 		proof, err := d.proof(ctx, txid)
 		if err != nil {
-			return true, k, verdictResponse(c, verdictUnavailable, "applied-transaction lookup failed: "+err.Error(), "")
+			return true, k, verdictResponse(c, verdictUnavailable, logCause(c, "applied-transaction lookup failed", err), "")
 		}
 		k.proof = proof
 	}
@@ -303,7 +418,7 @@ func serveKnownVerdict(c *fiber.Ctx, ctx context.Context, d submitDeps, txid, pa
 	if d.recorder != nil && len(finalize) > 0 {
 		if err := d.recorder.RecordAdmission(ctx, mandala.AdmissionRecord{Txid: txid, Topics: topics, Admissions: finalize, AdmissionIdentityKey: ident}); err != nil {
 			log.Printf("submit: finalizing the admission record of %s from the applied proof failed: %v", txid, err)
-			return true, k, verdictResponse(c, verdictUnavailable, "admission record write failed: "+err.Error(), "")
+			return true, k, verdictResponse(c, verdictUnavailable, "admission record write failed", "")
 		}
 	}
 	return true, k, c.Status(fiber.StatusOK).JSON(body)
@@ -461,12 +576,12 @@ var _ TokenRegistrar = (*wiring.TokenTopics)(nil)
 // <txid>_0 as a dry run (no journal, no spend guard, no previous coins). ctx must carry the off-chain values.
 type DeployPrecheck func(ctx context.Context, beef *transaction.Beef, txid *chainhash.Hash) (overlay.AdmittanceInstructions, error)
 
-// SubmitGate is the shared side of the maintenance gate.
+// SubmitGate is the shared side of the per-topic maintenance locks: Enter holds every named topic shared.
 type SubmitGate interface {
-	Enter(ctx context.Context) (release func(), err error) // *maintenance.Gate
+	Enter(ctx context.Context, topics []string) (release func(), err error) // *wiring.SubmitGate
 }
 
-var _ SubmitGate = (*maintenance.Gate)(nil)
+var _ SubmitGate = (*wiring.SubmitGate)(nil)
 
 // registryPrecheck adapts the tm_mandala manager to DeployPrecheck. A deploy spends no token coin, so the dry run
 // gets no previous coins.
@@ -485,21 +600,28 @@ func hostRuleVerdict(code mandala.Code) Verdict {
 	return Verdict{Code: string(code), HTTP: fiber.StatusServiceUnavailable, Retryable: true}
 }
 
-// submitGateMiddleware is /submit step 0: one shared slot of the maintenance gate for the whole request (host
-// rules, known-verdict path, Submit and finalize). The owner-index refold and eviction take the exclusive side, so
-// they never run beside a submit, and a waiting exclusive section holds new submits back (writer preference).
-// Lock order (Global Constraints): this shared slot is taken BEFORE the registrar mutex (Ensure, in
-// submitHostRulesMiddleware) and released after it; Ensure never waits on the gate; the gate is not re-entrant.
+// submitGateMiddleware is /submit step 0: a shared slot on every topic X-Topics names, for the whole request (host
+// rules, known-verdict path, Submit and finalize). An eviction or an owner-index step takes its token's topic
+// exclusively, so it never runs beside a submit naming that topic, and a waiting one holds back new submits on that
+// topic only (finding P1). An X-Topics the core would refuse takes nothing: the core answers it without touching state.
+// Lock order (maintenance.Locks): these slots are taken BEFORE the registrar mutex (Ensure, in
+// submitHostRulesMiddleware) and released after it; Ensure never waits on a lock; the locks are not re-entrant.
+// It is a handler of POST /submit, so a path that route does not match (a prefix such as /submitX) takes no slot.
 func submitGateMiddleware(g SubmitGate) fiber.Handler {
 	return func(c *fiber.Ctx) error {
-		if c.Method() != fiber.MethodPost {
+		topics, ok := hostRuleTopics(c.Get("X-Topics"))
+		if !ok {
 			return c.Next()
 		}
-		release, err := g.Enter(c.UserContext())
+		release, err := g.Enter(c.UserContext(), dedupeTopics(topics))
 		if err != nil {
-			return verdictResponse(c, hostRuleVerdict(mandala.CodeUnavailable), "maintenance gate unavailable: "+err.Error(), "")
+			return verdictResponse(c, hostRuleVerdict(mandala.CodeUnavailable), logCause(c, "maintenance gate unavailable", err), "")
 		}
 		defer release()
+		// The slot is held: from here the request deadline no longer applies, the phase budgets do.
+		ctx, cancel := phaseContext(c.UserContext(), preEngineBudget)
+		defer cancel()
+		c.SetUserContext(ctx)
 		return c.Next()
 	}
 }
@@ -514,12 +636,10 @@ type hostRules struct {
 
 // submitHostRulesMiddleware runs /submit steps 2a and 2b for submits that name tm_mandala. It re-reads X-Topics,
 // the CompactSize framing and the BEEF itself and hands every malformed request to the core handler (c.Next), so
-// Task 20's steps 1-2 keep their answers and the wire order is 1-2 → 2a → 2b → 3-10.
+// Task 20's steps 1-2 keep their answers and the wire order is 1-2 → 2a → 2b → 3-10. It is a handler of POST
+// /submit, so a path that route does not match (a prefix such as /submitX) is never seen here.
 func submitHostRulesMiddleware(h hostRules) fiber.Handler {
 	return func(c *fiber.Ctx) error {
-		if c.Method() != fiber.MethodPost {
-			return c.Next()
-		}
 		topics, ok := hostRuleTopics(c.Get("X-Topics"))
 		if !ok || !slices.Contains(topics, mandala.MandalaTopic) {
 			return c.Next()
@@ -554,6 +674,9 @@ func submitHostRulesMiddleware(h hostRules) fiber.Handler {
 		admit, err := h.precheck(ctx, parsed, txHash)
 		if err != nil {
 			sv := VerdictForSubmitError(err)
+			if sv.Cause != nil {
+				log.Printf("submit: registry precheck of %s failed: %v", txid, sv.Cause)
+			}
 			if sv.Persistable() && h.rec != nil {
 				if perr := h.rec.MarkRefused(ctx, mandala.Refusal{
 					Txid:        txid,
@@ -574,42 +697,25 @@ func submitHostRulesMiddleware(h hostRules) fiber.Handler {
 		// Shared gate slot held (step 0) → registrar mutex (inside Ensure). A false result (allowlisted out) falls
 		// through to the pre-check, which answers 400 unknown-topic: tm_color_<txid>_0 and writes nothing.
 		if _, err := h.registrar.Ensure(tokenID); err != nil {
-			return verdictResponse(c, hostRuleVerdict(mandala.CodeUnavailable), "token topic registration failed: "+err.Error(), "")
+			return verdictResponse(c, hostRuleVerdict(mandala.CodeUnavailable), logCause(c, "token topic registration failed", err), "")
 		}
 		return c.Next()
 	}
 }
 
-// hostRuleTopics parses X-Topics as the core does (a JSON array of strings); ok is false when the core would refuse it.
+// hostRuleTopics parses X-Topics through parseTopicsHeader (step 1). ok is false when that helper would refuse
+// the header, so steps 2a and 2b never see a topic list step 1 would reject.
 func hostRuleTopics(header string) ([]string, bool) {
-	if header == "" {
-		return nil, false
-	}
-	var topics []string
-	if err := json.Unmarshal([]byte(header), &topics); err != nil {
-		return nil, false
-	}
-	return topics, true
+	topics, problem := parseTopicsHeader(header)
+	return topics, problem == ""
 }
 
-// hostRuleSplitBody splits the body exactly as the core's step 2 (canonical CompactSize BEEF length, then the
-// off-chain values); ok is false when the core would refuse the framing.
+// hostRuleSplitBody splits the body through splitSubmitBody (step 2). ok is false when that helper would refuse
+// the framing, so steps 2a and 2b never see a body step 2 would reject.
 func hostRuleSplitBody(c *fiber.Ctx) (beef, offChain []byte, ok bool) {
-	body := c.Body()
-	if c.Get("x-includes-off-chain-values") != "true" {
-		return body, nil, true
-	}
-	r := bytes.NewReader(body)
-	n, err := readVarInt(r)
-	if err != nil {
-		return nil, nil, false
-	}
-	consumed := len(body) - r.Len()
-	if n > uint64(len(body)-consumed) {
-		return nil, nil, false
-	}
-	end := consumed + int(n)
-	return body[consumed:end], body[end:], true
+	var problem string
+	beef, offChain, problem = splitSubmitBody(c.Body(), c.Get("x-includes-off-chain-values") == "true")
+	return beef, offChain, problem == ""
 }
 
 // hostRuleParseBeef is the core's txid derivation (transaction.ParseBeef: the atomic subject, else the parsed tx).

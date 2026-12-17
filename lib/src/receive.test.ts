@@ -11,12 +11,12 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { P2PKH, Transaction, Utils } from '@bsv/sdk'
 import { OneColor } from '@bsv/templates'
 import {
-  classifyReceiveError, dismissHandover, ERR_BODY_UNREADABLE, InvalidTransferError, parseHandoverBody,
-  receiveHandovers, UNREADABLE_BUDGET
+  classifyReceiveError, dismissHandover, ERR_BODY_UNREADABLE, ERR_WALLET_REFUSED, InvalidTransferError, isTransportFailure, parseHandoverBody,
+  receiveHandovers, UNREADABLE_BUDGET, WALLET_ERROR_BUDGET
 } from './receive.js'
 import { configureMandala, MESSAGEBOX } from './constants.js'
 import { assetTag, colorTopic } from './naming.js'
-import { OverlayRefusedError, submitToOverlay } from './overlay.js'
+import { createOverlayFacilitator, OverlayRefusedError, overlayErrorFromResponse, submitToOverlay } from './overlay.js'
 import { handoverBody } from './notifyJournal.js'
 import { createHostLedger, type HostLedger } from './hostLedger.js'
 import { configureStorage, memoryStorage } from './storage.js'
@@ -82,7 +82,7 @@ const mkWallet = () => ({ internalizeAction: vi.fn(async () => ({ accepted: true
 beforeEach(async () => {
   vi.mocked(submitToOverlay).mockReset()
   configureStorage(memoryStorage())
-  configureMandala({ overlayUrl: 'http://o', overlayIdentityKey: OVERLAY_KEY })
+  configureMandala({ overlayUrl: 'https://o', overlayIdentityKey: OVERLAY_KEY })
   C = await chain()
   ledger = createHostLedger(memoryStorage())
 })
@@ -228,6 +228,44 @@ describe('receiveHandovers: online (the recipient host submits first)', () => {
   })
 })
 
+describe('isTransportFailure: only a fault with no overlay answer may go offline', () => {
+  const sent = async (fetchImpl: any): Promise<unknown> => {
+    try {
+      await createOverlayFacilitator(fetchImpl).send('https://o', { beef: [1], topics: [colorTopic(ID)] })
+    } catch (e) { return e }
+    throw new Error('expected a refusal')
+  }
+
+  it('a network fault and an untyped 5xx (a proxy page) are transport failures', async () => {
+    expect(isTransportFailure(await sent(async () => { throw new TypeError('fetch failed') }))).toBe(true)
+    expect(isTransportFailure(await sent(async () => ({ ok: false, status: 502, text: async () => '<html>bad gateway</html>' })))).toBe(true)
+    expect(isTransportFailure(overlayErrorFromResponse(500, ''))).toBe(true)
+  })
+
+  it('a typed overlay verdict never is, not even a typed 503 ERR_UNAVAILABLE', async () => {
+    const typed503 = await sent(async () => ({ ok: false, status: 503, text: async () => JSON.stringify({ status: 'error', code: 'ERR_UNAVAILABLE', retryable: true }) }))
+    expect(typed503).toBeInstanceOf(OverlayRefusedError)
+    expect(isTransportFailure(typed503)).toBe(false)
+    expect(isTransportFailure(overlayErrorFromResponse(409, JSON.stringify({ status: 'error', code: 'ERR_FROZEN' })))).toBe(false)
+    // An unparseable 200 STEAK: the overlay answered.
+    expect(isTransportFailure(await sent(async () => ({ ok: true, status: 200, text: async () => 'nope' })))).toBe(false)
+    expect(isTransportFailure(new OverlayRefusedError({ code: 'ERR_NO_ADMISSION', httpStatus: 200 }))).toBe(false)
+    expect(isTransportFailure(new Error('fetch failed'))).toBe(false)
+  })
+
+  it('a typed 503 ERR_UNAVAILABLE stays unacknowledged for an online pass, nothing credited offline', async () => {
+    vi.mocked(submitToOverlay).mockRejectedValue(overlayErrorFromResponse(503, JSON.stringify({ status: 'error', code: 'ERR_UNAVAILABLE' })))
+    const wallet = mkWallet()
+    const mb = mkMb([{ messageId: 'm1', body: body() }])
+    const r = await receiveHandovers({ wallet, messageBoxClient: mb, ledger })
+    expect(r.accepted).toEqual([])
+    expect(r.failed[0].code).toBe('ERR_UNAVAILABLE')
+    expect(mb.acknowledgeMessage).not.toHaveBeenCalled()
+    expect(wallet.internalizeAction).not.toHaveBeenCalled()
+    expect(await ledger.list()).toEqual([])
+  })
+})
+
 describe('receiveHandovers: offline (transport failure only)', () => {
   it('COVER accepts: pending record with the exact submit chain, then internalize; offline true', async () => {
     vi.mocked(submitToOverlay).mockRejectedValue(offline())
@@ -314,12 +352,69 @@ describe('receiveHandovers: offline (transport failure only)', () => {
 })
 
 describe('receiveHandovers: inbox robustness', () => {
-  it('internalize "already" counts as credited (crash between internalize and ack)', async () => {
+  // A replayed internalize is an idempotent merge in the wallet (wallet-toolbox
+  // internalizeAction: an already-known tx's outputs are merged, no error), so
+  // no wallet error means "already credited". The toolbox's only "already"
+  // error is a refusal: the output sits in a different basket.
+  it('a replayed internalize succeeds by itself; a wallet "already …" error is not a credit', async () => {
     overlayAdmits()
     const wallet = mkWallet()
-    wallet.internalizeAction.mockRejectedValueOnce(new Error('output already exists'))
-    const r = await receiveHandovers({ wallet, messageBoxClient: mkMb([{ messageId: 'm1', body: body() }]), ledger })
-    expect(r.accepted).toHaveLength(1)
+    const r1 = await receiveHandovers({ wallet, messageBoxClient: mkMb([{ messageId: 'm1', body: body() }]), ledger })
+    const r2 = await receiveHandovers({ wallet, messageBoxClient: mkMb([{ messageId: 'm1', body: body() }]), ledger })
+    expect([r1.accepted.length, r2.accepted.length]).toEqual([1, 1])
+
+    const refusing = mkWallet()
+    refusing.internalizeAction.mockRejectedValueOnce(Object.assign(
+      new Error('The outputs parameter must be output 0 is already assigned to a different basket and cannot be reclassified as a basket insertion into p color x'),
+      { name: 'WERR_INVALID_PARAMETER', code: 6 }
+    ))
+    const mb = mkMb([{ messageId: 'm2', body: body() }])
+    const r = await receiveHandovers({ wallet: refusing, messageBoxClient: mb, ledger })
+    expect(r.accepted).toEqual([])
+    expect(r.failed).toHaveLength(1)
+    expect(mb.acknowledgeMessage).not.toHaveBeenCalled()
+  })
+
+  // Review P1-3: a wallet error must not loop forever, and the message (the
+  // receipt's derivation data) must stay in the box until the host dismisses it.
+  const paramRefusal = (): Error => Object.assign(
+    new Error('The outputs parameter must be output 0 is already assigned to a different basket'),
+    { name: 'WERR_INVALID_PARAMETER', code: 6 }
+  )
+
+  it('a wallet parameter refusal is final for the message: exhausted at once, never retried, kept until dismissed', async () => {
+    overlayAdmits()
+    const wallet = mkWallet()
+    wallet.internalizeAction.mockRejectedValue(paramRefusal())
+    const mb = mkMb([{ messageId: 'm1', body: body() }])
+    const r1 = await receiveHandovers({ wallet, messageBoxClient: mb, ledger })
+    expect(r1.failed[0]).toMatchObject({ messageId: 'm1', code: ERR_WALLET_REFUSED, exhausted: true })
+    const r2 = await receiveHandovers({ wallet, messageBoxClient: mb, ledger })
+    expect(r2.failed[0]).toMatchObject({ messageId: 'm1', code: ERR_WALLET_REFUSED, exhausted: true })
+    expect(wallet.internalizeAction).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(submitToOverlay).mock.calls.length).toBe(2) // P and T, once
+    expect(mb.acknowledgeMessage).not.toHaveBeenCalled()
+    await dismissHandover({ messageBoxClient: mb, messageId: 'm1' })
+    expect(mb.acknowledgeMessage).toHaveBeenCalledWith({ messageIds: ['m1'] })
+  })
+
+  it('a generic wallet error is retried within WALLET_ERROR_BUDGET passes, then reported exhausted (not acknowledged)', async () => {
+    overlayAdmits()
+    const wallet = mkWallet()
+    wallet.internalizeAction.mockRejectedValue(new Error('wallet is locked'))
+    const mb = mkMb([{ messageId: 'm1', body: body() }])
+    for (let i = 0; i < WALLET_ERROR_BUDGET; i++) {
+      const r = await receiveHandovers({ wallet, messageBoxClient: mb, ledger })
+      expect(r.failed[0].exhausted).toBeUndefined()
+    }
+    const r = await receiveHandovers({ wallet, messageBoxClient: mb, ledger })
+    expect(r.failed[0]).toMatchObject({ messageId: 'm1', exhausted: true })
+    expect(wallet.internalizeAction).toHaveBeenCalledTimes(WALLET_ERROR_BUDGET)
+    expect(mb.acknowledgeMessage).not.toHaveBeenCalled()
+    // A later success (e.g. after dismiss-free recovery) is not blocked forever: dismiss clears the budget.
+    await dismissHandover({ messageBoxClient: mb, messageId: 'm1' })
+    wallet.internalizeAction.mockResolvedValue({ accepted: true })
+    expect((await receiveHandovers({ wallet, messageBoxClient: mb, ledger })).accepted).toHaveLength(1)
   })
 
   it('a wallet refusal named ProfileDataError is acknowledged; a transport fault is retried', async () => {

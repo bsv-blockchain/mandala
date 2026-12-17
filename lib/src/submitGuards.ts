@@ -67,16 +67,17 @@ export interface IssueRedeemSubmitInput {
   balance?: bigint
   walletReady: boolean
   /**
-   * Issue only — sha256 hex of the off-chain deposit record, committed on-chain
-   * as `bankRef` (R12). Must be a 64-hex digest when given: the raw bank
-   * reference itself must never reach the chain.
+   * Issue only — digest of the off-chain deposit record (`bankRefDigest`),
+   * committed on-chain as `bankRef` (R12). Must be a 64-hex digest when given:
+   * the raw bank reference itself must never reach the chain.
    */
   bankRef?: string
   /** Issue only — refuse a ref-less issue when the deployment mandates a deposit ref. */
   requireBankRef?: boolean
 }
 
-const SHA256_HEX = /^[0-9a-fA-F]{64}$/
+/** 32 bytes as hex: the shape of a bankRefDigest (issuer-keyed HMAC) value. */
+const DIGEST_HEX = /^[0-9a-fA-F]{64}$/
 
 export function guardIssueSubmit(input: IssueRedeemSubmitInput): GuardResult {
   if (!input.walletReady) return fail('Wallet not ready')
@@ -87,8 +88,8 @@ export function guardIssueSubmit(input: IssueRedeemSubmitInput): GuardResult {
   if (ref === '') {
     return input.requireBankRef ? fail('Deposit reference is required') : ok
   }
-  if (!SHA256_HEX.test(ref)) {
-    return fail('Deposit reference must be a sha256 digest (64 hex chars) — hash the bank record, never send it raw')
+  if (!DIGEST_HEX.test(ref)) {
+    return fail('Deposit reference must be a 64-hex digest from bankRefDigest — never send the bank record raw')
   }
   return ok
 }

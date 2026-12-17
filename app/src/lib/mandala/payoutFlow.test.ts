@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
-import { OverlayRefusedError, ReceiptUnavailableError } from '@bsv/mandala'
+import { AcceptedNotDurableError, OverlayRefusedError, ReceiptUnavailableError } from '@bsv/mandala'
 import { BusyError, createSingleFlight } from '@bsv/mandala/singleFlight'
 import {
   describePayoutOutcome, outcomeLocksForm, payoutFailed, payoutSucceeded, runPayout, type PayoutOutcome
@@ -67,6 +67,20 @@ describe('treasury payout flow (B8)', () => {
     expect(o).toMatchObject({ kind: 'committed-no-receipt', txid: TXID })
     expect(outcomeLocksForm(o)).toBe(true)
     expect(everyText(o)).not.toMatch(NOTHING_COMMITTED)
+  })
+
+  // Review P1-2: admitted, no journal entry, not broadcast. The operator must
+  // see the lib's instruction and the full txid to broadcast by hand.
+  it('admitted but not journaled and not broadcast (AcceptedNotDurableError): its own outcome with the message and full txid', async () => {
+    const err = new AcceptedNotDurableError(TXID, new Error('net down'))
+    const o = await runPayout({ flight: createSingleFlight('t'), payout: async () => { throw err } }, {})
+    expect(o).toMatchObject({ kind: 'admitted-not-durable', txid: TXID })
+    expect(outcomeLocksForm(o)).toBe(true)
+    const text = everyText(o)
+    expect(text).toContain(TXID)
+    expect(text).toContain(err.message)
+    expect(text).not.toMatch(/completed automatically/i)
+    expect(text).not.toMatch(NOTHING_COMMITTED)
   })
 
   it('any other failure makes no claim about what was committed', async () => {

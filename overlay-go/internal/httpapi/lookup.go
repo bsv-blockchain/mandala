@@ -4,7 +4,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"log"
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
@@ -13,8 +13,8 @@ import (
 	"github.com/sirdeggen/mandala/overlay-go/internal/mandala"
 )
 
-func registerLookupRoutes(f *fiber.App, l Lookuper) {
-	f.Post("/lookup", lookupHandler(l))
+func registerLookupRoutes(f *fiber.App, l Lookuper, pending TokenPending, discover TokenDiscovery) {
+	f.Post("/lookup", lookupHandler(l, pending, discover))
 }
 
 // lookupRequestBody mirrors the shape the TS overlay validates against
@@ -34,8 +34,11 @@ type lookupRequestBody struct {
 // intentionally never read — we always answer application/json, which is
 // one of the two encodings the TS LookupResolver accepts (switched on
 // response Content-Type), and the binary aggregation mode is out of
-// scope for this port.
-func lookupHandler(l Lookuper) fiber.Handler {
+// scope for this port. A token's ls_color_<id> service answers a retryable 503 while the token is pending its first
+// refold since boot (finding F2). A token's service this replica does not host yet (deployed through the writer
+// since this replica's last topic poll) is looked up in Mongo once before the engine answers unknown-topic; a fault in
+// that look-up answers a retryable 503.
+func lookupHandler(l Lookuper, pending TokenPending, discover TokenDiscovery) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		var req lookupRequestBody
 		if err := json.Unmarshal(c.Body(), &req); err != nil {
@@ -43,6 +46,17 @@ func lookupHandler(l Lookuper) fiber.Handler {
 		}
 		if req.Service == "" || req.Query == nil {
 			return errorResponse(c, fiber.StatusBadRequest, "invalid request: body must contain \"service\" (string) and \"query\" fields")
+		}
+		if id, ok := tokenIDOfLookup(req.Service); ok {
+			if discover != nil {
+				if _, err := discover(c.UserContext(), id); err != nil {
+					log.Printf("httpapi: token topic re-check of %s failed: %v", id, err)
+					return verdictResponse(c, verdictUnavailable, discoveryFailed(id), "")
+				}
+			}
+			if pending != nil && pending(id) {
+				return verdictResponse(c, verdictUnavailable, pendingMessage(id), "")
+			}
 		}
 
 		answer, err := l.Lookup(c.UserContext(), &lookup.LookupQuestion{
@@ -54,11 +68,8 @@ func lookupHandler(l Lookuper) fiber.Handler {
 				return errorResponse(c, fiber.StatusBadRequest, err.Error())
 			}
 			// a store or engine read fault (engine hydration faults come back unwrapped) is retryable, never a
-			// final 400 (contract §6)
-			if !errors.Is(err, mandala.ErrLookupUnavailable) {
-				err = fmt.Errorf("%w: %s: %w", mandala.ErrLookupUnavailable, req.Service, err)
-			}
-			return verdictResponse(c, verdictUnavailable, err.Error(), "")
+			// final 400 (contract §6); its text is logged, the client gets the service name only (S19)
+			return verdictResponse(c, verdictUnavailable, logCause(c, mandala.ErrLookupUnavailable.Error()+": "+req.Service, err), "")
 		}
 
 		wire, err := answerToWire(answer)
@@ -67,6 +78,13 @@ func lookupHandler(l Lookuper) fiber.Handler {
 		}
 		return c.Status(fiber.StatusOK).JSON(wire)
 	}
+}
+
+// tokenIDOfLookup maps "ls_color_<hex>_0" back to its token id ("<hex>_0", 66 bytes).
+func tokenIDOfLookup(service string) (string, bool) {
+	id := service[max(0, len(service)-66):]
+	l, err := mandala.TokenLookup(id)
+	return id, err == nil && l == service
 }
 
 // lookupRefusal classifies a lookup error by type, never by message: a refusal of the question itself (a

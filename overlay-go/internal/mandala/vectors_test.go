@@ -177,6 +177,10 @@ func managerFor(t *testing.T, f rejectVectors, c rejectCase, st *memStore, repai
 	}
 	onRepair := func(outpoint string, _ bool) { *repairs = append(*repairs, outpoint) }
 	eng := engineFor(c.Topic, tx, c.PreviousCoins)
+	if r := c.State.RegistryTokenID; r != nil && c.Topic == KYCTopic {
+		// a claimed registry in a vector is an established one: its deploy is in the engine (S18)
+		eng.coins[strings.TrimSuffix(*r, "_0")+".0"] = []byte{0x51}
+	}
 	deps := TokenTopicDeps{
 		Verifier:       v,
 		TrustedIssuers: f.TrustedIssuers,

@@ -312,3 +312,11 @@ func TestWaitTimeout(t *testing.T) {
 	close(release)
 	require.True(t, waitTimeout(&wg, time.Second))
 }
+
+// Nonce rows are kept at least 600 s (twice the verifier window) and at least
+// twice the reservation TTLs.
+func TestRequestKeep(t *testing.T) {
+	require.Equal(t, 600*time.Second, requestKeep(config.Config{TTLSeconds: 60, ReservingTTLSeconds: 60}))
+	require.Equal(t, 2400*time.Second, requestKeep(config.Config{TTLSeconds: 1200, ReservingTTLSeconds: 60}))
+	require.Equal(t, 1000*time.Second, requestKeep(config.Config{TTLSeconds: 60, ReservingTTLSeconds: 500}))
+}
