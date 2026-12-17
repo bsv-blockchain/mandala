@@ -223,7 +223,8 @@ func newServer(submitter Submitter, lookuper Lookuper, store AdminStore, ping Pi
 	}
 	// Per-client rate limits, then the request deadline, both before the gate: a submit queued behind an exclusive
 	// section is shed at its deadline instead of waiting without bound (P6). The admin, token and activity reads get
-	// both too.
+	// both too. These and the writer gate are app.Use prefix mounts on purpose: on a path such as /submitX they only
+	// add a limit, a deadline or a "not the writer" answer, so a match wider than the route can never skip a check.
 	for _, r := range []struct {
 		prefix    string
 		perMinute int
@@ -236,11 +237,15 @@ func newServer(submitter Submitter, lookuper Lookuper, store AdminStore, ping Pi
 	if o.writerLease != nil {
 		mountWriterGate(f, o.writerLease, o.arcadeEnabled && o.arcCallbackToken != "")
 	}
+	// The topic gate (step 0) and the host rules (steps 2a and 2b) are handlers of POST /submit, not app.Use mounts.
+	// Fiber's route match is the gate: a prefix such as /submitX, another method, or a rewrite that does not hit
+	// this route never enters them. Case folding and trailing-slash trimming stay Fiber's, from the app config.
+	var submitBefore []fiber.Handler
 	if o.submitGate != nil {
-		f.Use("/submit", submitGateMiddleware(o.submitGate))
+		submitBefore = append(submitBefore, submitGateMiddleware(o.submitGate))
 	}
 	if o.tokenRegistrar != nil && o.deployPrecheck != nil && submitter != nil {
-		f.Use("/submit", submitHostRulesMiddleware(hostRules{
+		submitBefore = append(submitBefore, submitHostRulesMiddleware(hostRules{
 			submitter: submitter,
 			registrar: o.tokenRegistrar,
 			precheck:  o.deployPrecheck,
@@ -255,7 +260,7 @@ func newServer(submitter Submitter, lookuper Lookuper, store AdminStore, ping Pi
 		recorder:  o.admissionRecorder,
 		proof:     o.appliedProof,
 		discover:  o.tokenDiscovery,
-	})
+	}, submitBefore...)
 	registerLookupRoutes(f, lookuper, o.tokenPending, o.tokenDiscovery)
 	adminGate := AdminAuthMiddleware(o.adminAPIToken, o.adminVerifier)
 	registerAdminRoutes(f, store, o.outputBeefWhere, adminGate)
