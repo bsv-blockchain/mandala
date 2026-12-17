@@ -35,11 +35,12 @@ var errNilTokenTopic = errors.New("factory returned a nil topic manager or looku
 
 // TokenTopics is the only place token topics come into existence (TT §6.1 + A1.1): it registers a
 // token's lookup and manager on the engine, once, under one mutex. It never touches SyncConfiguration,
-// advertisements or GASP. Registration is in memory; Boot rebuilds it at every start.
+// advertisements or GASP. Registration is in memory; the registry and journal in Mongo are the persisted source Boot
+// rebuilds it from at every start and on every replica's topic poll.
 //
-// Ensure has exactly two call sites (Global Constraints): App.Start's boot union and the /submit deploy
-// hook. A submit calls it while holding its topics' shared slots (lock order: maintenance.Locks ->
-// registrar mutex); an exclusive maintenance section never calls it.
+// Ensure has three call sites: Boot (App.Start's boot union and every replica's topic poll), Discover (an
+// unknown-topic miss) and the /submit deploy hook. A submit calls it while holding its topics' shared slots (lock
+// order: maintenance.Locks -> registrar mutex); an exclusive maintenance section never calls it.
 type TokenTopics struct {
 	mu         sync.Mutex
 	eng        EngineRegistry
@@ -47,6 +48,8 @@ type TokenTopics struct {
 	allow      map[string]bool // deploy txids
 	factory    TokenTopicFactory
 	registered map[string]bool // token ids
+	// known reports whether Mongo holds tokenID's registry record (Discover); Build sets it.
+	known func(ctx context.Context, tokenID string) (bool, error)
 }
 
 // NewTokenTopics: allowlistSet false = follow every token; true = only allowlistTxids (an empty list
@@ -93,6 +96,23 @@ func (r *TokenTopics) Ensure(tokenID string) (registered bool, err error) {
 	r.eng.RegisterTopicManager(topic, tm)
 	r.registered[tokenID] = true
 	return true, nil
+}
+
+// Discover is the unknown-topic miss of a replica that has not polled yet: a token this registrar does not host is
+// looked up once in Mongo (its registry record, written when the writer admitted the deploy) and Ensured if it is there.
+// It reports whether the token is hosted afterwards. One indexed read per miss; a hosted token reads nothing.
+func (r *TokenTopics) Discover(ctx context.Context, tokenID string) (bool, error) {
+	if r.Hosted(tokenID) {
+		return true, nil
+	}
+	if r.known == nil || !mandala.IsTokenID(tokenID) {
+		return false, nil
+	}
+	ok, err := r.known(ctx, tokenID)
+	if err != nil || !ok {
+		return false, err
+	}
+	return r.Ensure(tokenID)
 }
 
 // Hosted reports whether this registrar registered tokenID.
