@@ -41,11 +41,15 @@ func New(app *wiring.App, extra ...ServerOption) *fiber.App {
 		WithSubmitGate(app.SubmitGate),
 		WithActivity(app.Store, app.FindRawTxs),
 		WithTokenHosting(app.Tokens.Hosted),
+		WithTokenDiscovery(app.Tokens.Discover),
+	}
+	if app.Replica != nil {
+		opts = append(opts, WithWriterLease(replicaLease{app.Replica}))
 	}
 	if app.OwnerIndex != nil {
 		opts = append(opts, WithTokenPending(func(tokenID string) bool {
 			topic, err := mandala.TokenTopic(tokenID)
-			return err == nil && app.OwnerIndex.Pending(topic)
+			return err == nil && app.TokenPending(topic)
 		}))
 	}
 	// S4: the console's wallet-signed admin requests. Without a verifier the gated routes accept only the
@@ -108,6 +112,8 @@ type serverOptions struct {
 	activityFindRawTxs  FindRawTxsFunc  // WithActivity (Task 24)
 	tokenHosting        TokenHosting    // WithTokenHosting (Task 24)
 	tokenPending        TokenPending    // WithTokenPending
+	tokenDiscovery      TokenDiscovery  // WithTokenDiscovery
+	writerLease         WriterLease     // WithWriterLease
 	limits              *Limits         // WithLimits; nil = DefaultLimits()
 }
 
@@ -217,7 +223,8 @@ func newServer(submitter Submitter, lookuper Lookuper, store AdminStore, ping Pi
 	}
 	// Per-client rate limits, then the request deadline, both before the gate: a submit queued behind an exclusive
 	// section is shed at its deadline instead of waiting without bound (P6). The admin, token and activity reads get
-	// both too.
+	// both too. These and the writer gate are app.Use prefix mounts on purpose: on a path such as /submitX they only
+	// add a limit, a deadline or a "not the writer" answer, so a match wider than the route can never skip a check.
 	for _, r := range []struct {
 		prefix    string
 		perMinute int
@@ -227,11 +234,18 @@ func newServer(submitter Submitter, lookuper Lookuper, store AdminStore, ping Pi
 		}
 		f.Use(r.prefix, requestDeadline(lim.RequestTimeout))
 	}
+	if o.writerLease != nil {
+		mountWriterGate(f, o.writerLease, o.arcadeEnabled && o.arcCallbackToken != "")
+	}
+	// The topic gate (step 0) and the host rules (steps 2a and 2b) are handlers of POST /submit, not app.Use mounts.
+	// Fiber's route match is the gate: a prefix such as /submitX, another method, or a rewrite that does not hit
+	// this route never enters them. Case folding and trailing-slash trimming stay Fiber's, from the app config.
+	var submitBefore []fiber.Handler
 	if o.submitGate != nil {
-		f.Use("/submit", submitGateMiddleware(o.submitGate))
+		submitBefore = append(submitBefore, submitGateMiddleware(o.submitGate))
 	}
 	if o.tokenRegistrar != nil && o.deployPrecheck != nil && submitter != nil {
-		f.Use("/submit", submitHostRulesMiddleware(hostRules{
+		submitBefore = append(submitBefore, submitHostRulesMiddleware(hostRules{
 			submitter: submitter,
 			registrar: o.tokenRegistrar,
 			precheck:  o.deployPrecheck,
@@ -245,19 +259,20 @@ func newServer(submitter Submitter, lookuper Lookuper, store AdminStore, ping Pi
 		signer:    o.admissionSigner,
 		recorder:  o.admissionRecorder,
 		proof:     o.appliedProof,
-	})
-	registerLookupRoutes(f, lookuper, o.tokenPending)
+		discover:  o.tokenDiscovery,
+	}, submitBefore...)
+	registerLookupRoutes(f, lookuper, o.tokenPending, o.tokenDiscovery)
 	adminGate := AdminAuthMiddleware(o.adminAPIToken, o.adminVerifier)
 	registerAdminRoutes(f, store, o.outputBeefWhere, adminGate)
 	registerAdmissionRoute(f, o.admissionRecorder, o.appliedProof, o.admissionSigner, adminGate)
-	registerTokenRoutes(f, store, o.tokenHosting, o.tokenPending, o.outputBeefWhere) // o.outputBeefWhere: the field WithOutputBeefWhere sets
+	registerTokenRoutes(f, store, o.tokenHosting, o.tokenPending, o.tokenDiscovery, o.outputBeefWhere) // o.outputBeefWhere: the field WithOutputBeefWhere sets
 	if o.activityLinkage != nil {
 		registerActivityRoute(f, o.activityLinkage, o.activityFindRawTxs, adminGate)
 	}
 	registerHealthRoutes(f, ping, []namedReadiness{
 		{ownerIndexCheckName, o.readiness},
 		{sanctionsListCheckName, o.sanctionsReadiness},
-	})
+	}, o.writerLease)
 	if o.arcadeEnabled {
 		// An unauthenticated /arc-ingest would let anyone trigger an eviction: refuse to mount it without a token.
 		if o.arcCallbackToken == "" {

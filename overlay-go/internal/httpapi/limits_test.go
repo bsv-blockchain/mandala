@@ -344,11 +344,11 @@ type ctxCompensation struct {
 	prepareLeft time.Duration
 }
 
-func (c *ctxCompensation) prepare(ctx context.Context, _ []byte, _ []string) (func(context.Context) error, *mandala.RestoreSnapshot, error) {
+func (c *ctxCompensation) prepare(ctx context.Context, _ []byte, _ []string) (func(context.Context, func() bool) error, *mandala.RestoreSnapshot, error) {
 	if d, ok := ctx.Deadline(); ok {
 		c.prepareLeft = time.Until(d)
 	}
-	return func(ctx context.Context) error {
+	return func(ctx context.Context, _ func() bool) error {
 		c.calls++
 		c.ctxErr = ctx.Err()
 		if d, ok := ctx.Deadline(); ok {

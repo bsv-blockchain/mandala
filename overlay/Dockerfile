@@ -1,4 +1,4 @@
-FROM node:24-bookworm@sha256:2eff7bfe375e165896a9398f15ec98647a1882909c9fb31fca16dd3e1dfe3624
+FROM node:26-bookworm@sha256:b355f0cc26c413eda7a4e04be3d14a992b5aa37ee2a5d772f626f01f77c47255
 WORKDIR /app
 COPY package.json package-lock.json ./
 # BRC-162 P2: overlay-topics/templates 2.0.0 are vendored tarballs until published (vendor/README.md).
