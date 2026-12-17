@@ -35,16 +35,19 @@ describe('withArcadeStatusParity over the real ArcadeProvider', () => {
       fetch: (async () => new Response(JSON.stringify(body), { status })) as typeof fetch
     })
 
+  // overlay-express 2.9 accepts SEEN_MULTIPLE_NODES and STUMP_PROCESSING itself; PENDING_RETRY and UNKNOWN still
+  // reach the wrapper, so the string pin uses one of those.
   it('without the wrapper the provider refuses a non-terminal 2xx with exactly UNKNOWN_SUCCESS_STATUS', async () => {
-    const r = await provider(200, { txStatus: 'SEEN_MULTIPLE_NODES' }).broadcast(tx)
+    const r = await provider(200, { txStatus: 'PENDING_RETRY' }).broadcast(tx)
     expect(r).toMatchObject({ status: 'error', code: '500', description: UNKNOWN_SUCCESS_STATUS, more: { terminal: false } })
   })
 
   it.each(['SEEN_MULTIPLE_NODES', 'PENDING_RETRY', 'STUMP_PROCESSING', 'UNKNOWN'])(
     'accepts a 2xx %s echoed on re-submit',
     async (txStatus) => {
+      // a success either way: from the provider itself (overlay-express 2.9+) or from the wrapper
       const b = withArcadeStatusParity(provider(200, { txStatus }))
-      expect(await b.broadcast(tx)).toEqual({ status: 'success', txid: tx.id('hex'), message: 'non-terminal Arcade status accepted (Go parity)' })
+      expect(await b.broadcast(tx)).toMatchObject({ status: 'success', txid: tx.id('hex') })
     }
   )
 
