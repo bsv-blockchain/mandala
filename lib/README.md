@@ -11,7 +11,7 @@ receipts.
   overlay admits it on `/submit`, and only then does `sendWith` broadcast it.
   A journal covers every step, so `reconcile()` can recover after a crash.
 - **Holder hand-overs** (`send`, `receive`) go through a BRC-100 wallet that
-  hosts `@bsv/color-permission-module` 0.2.2 with the Mandala issuer-v1
+  hosts `@bsv/color-permission-module` 0.3 with the Mandala issuer-v1
   profile. The lib builds the recipient output and the BRC-207 plan. The
   wallet's color module adds the inputs, the token change and the Mandala
   envelope.
@@ -188,9 +188,10 @@ versions are still read.
 ## Dependencies
 
 The 1Color stack comes from npm. The `peerDependencies` are `@bsv/sdk ^4.0.1`,
-`@bsv/templates ^2.3.0`, `@bsv/message-box-client ^2.5.4` and the optional
-`@bsv/color-permission-module ^0.2.2`. The `devDependencies` test against the
-latest releases (`@bsv/sdk` 4.2, `@bsv/wallet-toolbox-client` 2.18), and
+`@bsv/templates ^2.4.0`, `@bsv/message-box-client ^2.5.4` and the optional
+`@bsv/color-permission-module ^0.3.0` (which itself depends on
+`@bsv/templates ^2.4.0`). The `devDependencies` test against the latest
+releases (`@bsv/sdk` 4.3, `@bsv/wallet-toolbox-client` 2.19), and
 `overrides` (`"<name>": "$<name>"`) keep one copy of `@bsv/sdk`,
 `@bsv/templates` and the color module in the tree.
 

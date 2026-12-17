@@ -1,6 +1,7 @@
 import type { Transaction } from '@bsv/sdk'
 
-/** Exact description overlay-express 2.7.3 ArcadeProvider.broadcast returns for a non-terminal 2xx outside its success set. */
+/** Exact description overlay-express ArcadeProvider.broadcast returns for a non-terminal 2xx outside its success set
+ * (2.9 still returns it for PENDING_RETRY and UNKNOWN; it accepts SEEN_MULTIPLE_NODES and STUMP_PROCESSING itself). */
 export const UNKNOWN_SUCCESS_STATUS = 'Arcade returned an unknown success status'
 
 export const withArcadeStatusParity = <B extends { broadcast: (tx: Transaction) => Promise<any> }>(inner: B): B => {

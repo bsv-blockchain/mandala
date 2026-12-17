@@ -25,19 +25,19 @@ describe('package manifest', () => {
   it('declares the 1Color peers with the color module optional', () => {
     expect(pkg.peerDependencies).toEqual({
       '@bsv/sdk': '^4.0.1',
-      '@bsv/templates': '^2.3.0',
+      '@bsv/templates': '^2.4.0',
       '@bsv/message-box-client': '^2.5.4',
-      '@bsv/color-permission-module': '^0.2.2'
+      '@bsv/color-permission-module': '^0.3.0'
     })
     expect(pkg.peerDependenciesMeta).toEqual({ '@bsv/color-permission-module': { optional: true } })
   })
 
   it('installs the whole 1Color stack from npm', () => {
-    expect(pkg.devDependencies['@bsv/sdk']).toBe('^4.2.2')
-    expect(pkg.devDependencies['@bsv/wallet-toolbox-client']).toBe('^2.18.2')
-    expect(pkg.devDependencies['@bsv/message-box-client']).toBe('^2.5.4')
-    expect(pkg.devDependencies['@bsv/templates']).toBe('^2.3.0')
-    expect(pkg.devDependencies['@bsv/color-permission-module']).toBe('^0.2.2')
+    expect(pkg.devDependencies['@bsv/sdk']).toBe('^4.3.0')
+    expect(pkg.devDependencies['@bsv/wallet-toolbox-client']).toBe('^2.19.1')
+    expect(pkg.devDependencies['@bsv/message-box-client']).toBe('^2.9.0')
+    expect(pkg.devDependencies['@bsv/templates']).toBe('^2.4.0')
+    expect(pkg.devDependencies['@bsv/color-permission-module']).toBe('^0.3.0')
     expect(Object.values(pkg.devDependencies).filter(spec => spec.startsWith('file:'))).toEqual([])
   })
 
