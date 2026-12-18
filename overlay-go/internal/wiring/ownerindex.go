@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strings"
@@ -150,6 +151,14 @@ func summarizeOwnerIndex(refold []error, sweep, rebuild error, reconcile []topic
 // RunOnce runs one refold + reconcile pass. It never fails the caller, and a call while a run is in flight returns at
 // once without starting another.
 func (m *OwnerIndexMaintenance) RunOnce(ctx context.Context) {
+	defer func() {
+		if r := recover(); r != nil {
+			m.d.Logf("[mandala] owner index panic recovered: %v\n%s", r, debug.Stack())
+			m.mu.Lock()
+			m.status.LastError = fmt.Sprintf("panic: %v", r)
+			m.mu.Unlock()
+		}
+	}()
 	m.mu.Lock()
 	if m.running {
 		m.mu.Unlock()

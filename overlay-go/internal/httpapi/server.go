@@ -5,6 +5,7 @@ package httpapi
 import (
 	"context"
 	"log"
+	"time"
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
@@ -151,7 +152,12 @@ func newServer(submitter Submitter, lookuper Lookuper, store AdminStore, ping Pi
 		opt(&o)
 	}
 
-	f := fiber.New(fiber.Config{BodyLimit: bodyLimit})
+	f := fiber.New(fiber.Config{
+		BodyLimit:    bodyLimit,
+		ReadTimeout:  30 * time.Second,
+		WriteTimeout: 60 * time.Second,
+		IdleTimeout:  120 * time.Second,
+	})
 	f.Use(corsMiddleware(o.adminCORSOrigins))
 	if o.submitGate != nil {
 		f.Use("/submit", submitGateMiddleware(o.submitGate))
