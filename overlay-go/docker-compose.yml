@@ -32,7 +32,7 @@
 # app's VITE_OVERLAY_IDENTITY_KEY.
 services:
   mongodb:
-    image: mongo:7@sha256:9cd8fe3671ece58fce719a18daf16aab516a971f5f5ba59bed330ae10778c20f
+    image: mongo:9@sha256:998193aa1672bb8afd04afd2d1cca5db88e9f2f4a269215e984fbb9ecebcdee5
     # check-env.sh refuses overlay credentials that MONGO_URL would need to
     # escape, then hands over to the image's own entrypoint.
     entrypoint: ["sh", "/mandala/check-env.sh"]
