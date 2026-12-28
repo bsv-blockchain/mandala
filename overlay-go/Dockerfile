@@ -1,6 +1,6 @@
 # Built by overlay-go/docker-compose.yml (local) and
 # .github/workflows/docker-publish.yml (GHCR).
-FROM golang:1.26@sha256:65d5c09dbab15c96ac2601955ba8041a92bebc1ccba60a5a4ddb92565566ce45 AS builder
+FROM golang:1.27@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a AS builder
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
